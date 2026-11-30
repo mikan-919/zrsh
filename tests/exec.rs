@@ -127,3 +127,100 @@ fn stderr_can_be_duplicated_to_stdout() {
     assert_eq!(status, 0);
     assert_eq!(fs::read_to_string(&out).unwrap(), "e\n");
 }
+
+#[test]
+fn array_literals_and_expansion() {
+    let out = path("array");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "a=(my\\ notes.txt 'a b.md'); \
+         printf '<%s>\\n' \"${{a[@]}}\" > {out}; \
+         echo count=${{#a}} >> {out}; \
+         echo second=${{a[2]}} >> {out}; \
+         printf '[%s]\\n' ${{a[1..2]}} >> {out}; \
+         echo joined=\"${{a[*]}}\" >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "<my notes.txt>\n<a b.md>\ncount=2\nsecond=a b.md\n[my notes.txt]\n[a b.md]\njoined=my notes.txt a b.md\n"
+    );
+}
+
+#[test]
+fn array_methods_and_scalar_context_error() {
+    let out = path("array-methods");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "a=(x y); a.push(z); a.set(2 Q); a.insert(1 F); a.remove(3); \
+         printf '%s\\n' \"${{a[*]}}\" > {out}; \
+         a.pop(); echo pop=${{#a}} >> {out}; \
+         export a 2>/dev/null; echo export=$? >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "F x z\npop=2\nexport=1\n");
+}
+
+#[test]
+fn associative_arrays_and_methods() {
+    let out = path("assoc");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "m=([name]=mikan [lang]=rust); : > {out}; \
+         for k in ${{m.keys}}; do echo \"$k=${{m[$k]}}\" >> {out}; done; \
+         printf 'n=%s\\n' \"${{m[name]}}\" >> {out}; \
+         m.set(lang zig); echo lang=${{m[lang]}} >> {out}; \
+         if m.has(name); then echo has >> {out}; fi; \
+         m.remove(name); echo count=${{#m}} >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(text.contains("name=mikan\n"));
+    assert!(text.contains("lang=rust\n"));
+    assert!(text.contains("n=mikan\n"));
+    assert!(text.contains("lang=zig\n"));
+    assert!(text.contains("has\n"));
+    assert!(text.contains("count=1\n"));
+}
+
+#[test]
+fn collect_reads_nul_delimited_stdin() {
+    let out = path("collect");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "printf 'a\\0b\\0' | collect x; printf '<%s>\\n' \"${{x[@]}}\" > {out}; \
+         printf '' | collect y; echo empty=${{#y}} >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "<a>\n<b>\nempty=0\n");
+}
+
+#[test]
+fn multiword_at_sign_preserves_spaces() {
+    let out = path("dollar-at");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "set -- 'a b' c; printf '<%s>\\n' \"$@\" > {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "<a b>\n<c>\n");
+}
+
+#[test]
+fn local_array_is_scoped_to_function() {
+    let out = path("local-array");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "x=global; a=(global); \
+         f() {{ local x=local a=(local); printf '%s:%s\\n' \"$x\" \"${{a[1]}}\" > {out}; }}; \
+         f; printf '%s:%s\\n' \"$x\" \"${{a[1]}}\" >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "local:local\nglobal:global\n");
+}

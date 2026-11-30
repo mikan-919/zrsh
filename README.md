@@ -62,11 +62,15 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
   コメント、`${...}` / `$(...)` / `$((...))` を語内で保持
 - 実行: 変数・位置パラメータ展開、コマンド置換、算術展開、フィールド分割、
   パス名展開、パイプ、リダイレクト（fd 複製を含む）、here-doc、制御構文、
-  関数、動的スコープの `local`、サブシェル、短絡評価
+  関数、動的スコープの `local`、サブシェル、短絡評価、複数語の `"$@"`
+- 配列: `name=(...)` / `local name=(...)`、`${a[1]}` / `${a[2..5]}` /
+  `${#a}` / `${a[@]}` / `${a[*]}`、連想配列 `([key]=val)` と
+  `${m.keys}` / `${m.values}` / `${m[$k]}`、メソッド
+  `push` / `pop` / `set` / `insert` / `remove` / `has`、`collect <var>`
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`, `readonly`,
-  `local`, `unset`, `read`, `test`, `[`, `eval`, `type`, `command`, `trap`,
-  `umask`, `times`, `wait`, `ulimit`（後者 5 つは no-op）
+  `local`, `unset`, `read`, `collect`, `test`, `[`, `eval`, `type`,
+  `command`, `trap`, `umask`, `times`, `wait`, `ulimit`（後者 5 つは no-op）
 - `set -e`, `set -u`, `set -f`, `set -x`, `set -o pipefail`
 
 ## 既知の制限（仕様との差分）
@@ -74,13 +78,11 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 仕様書の全範囲はまだ実装していません。以下は明示的に未対応／簡略化です。
 
 - fd 複製は fd 0/1/2 のみ対応（`3>&1` のような動的 fd 番号は未対応）
-- 配列・連想配列、メソッド呼び出し、グロブ修飾子は未実装（仕様 §3-5）
+- グロブ修飾子（`*(file & size > 10MiB; sort age; take 3)` 等）は未実装（仕様 §4）
 - `{ ... } catch ... always ...` は未実装（仕様 §7）
 - `trap` / `umask` / `times` / `wait` / `ulimit` は no-op
 - 予約語（`if`, `done`, `fi` 等）をコマンド引数に置けない
-- `"$@"` は単一文字列に結合される（複数語展開にならない）
 - 代入値のグロブ抑制や IFS の詳細、動的スコープの厳密な再現は未完了
-- パイプライン中間要素が組み込み関数の場合、大量出力でデッドロックする可能性
 - `echo` は `-n` とバックスラッシュ解釈のみ（仕様の dash 方式に合わせた簡略版）
 - パイプラインは外部コマンドを並列に起動するが、`pipefail` の終了コード選択は
   右端優先の簡略実装

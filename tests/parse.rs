@@ -107,6 +107,27 @@ fn fd_duplication_parses() {
 }
 
 #[test]
+fn array_literals_and_methods_parse_as_single_words() {
+    let program = parse("a=(x 'y z'); m=([k]=v); a.push(q); m.set(k w)").unwrap();
+    assert_eq!(program.stmts.len(), 4);
+    assert_eq!(program.stmts[0].name(), "simple");
+    if let zrsh::ast::Stmt::Simple(cmd) = &program.stmts[0] {
+        assert_eq!(cmd.words.len(), 1);
+        assert_eq!(cmd.words[0].raw, "a=(x 'y z')");
+    }
+}
+
+#[test]
+fn glob_modifier_word_parses_as_single_word() {
+    let program = parse("*.rs(file & size > 10KiB; sort -age; take 2)").unwrap();
+    assert_eq!(program.stmts.len(), 1);
+    if let zrsh::ast::Stmt::Simple(cmd) = &program.stmts[0] {
+        assert_eq!(cmd.words.len(), 1);
+        assert!(cmd.words[0].raw.starts_with("*.rs("));
+    }
+}
+
+#[test]
 fn multi_statement_script() {
     let src = "echo hello\nif true; then echo yes; else echo no; fi\nfor x in a b; do echo $x; done\ncase x in a*) echo aa; ;; *) echo other; esac\ngreet() { echo hi; }\ngreet\n{ echo b; }";
     let names = stmt_names(src);

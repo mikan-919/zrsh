@@ -60,6 +60,10 @@ impl Profile {
 pub struct Shell {
     pub globals: HashMap<String, String>,
     pub locals: Vec<HashMap<String, String>>,
+    pub arrays: HashMap<String, Vec<String>>,
+    pub assocs: HashMap<String, Vec<(String, String)>>,
+    pub local_arrays: Vec<HashMap<String, Vec<String>>>,
+    pub local_assocs: Vec<HashMap<String, Vec<(String, String)>>>,
     pub exported: HashSet<String>,
     pub functions: HashMap<String, Vec<Stmt>>,
     pub positional: Vec<String>,
@@ -74,6 +78,10 @@ impl Default for Shell {
         Shell {
             globals: HashMap::new(),
             locals: Vec::new(),
+            arrays: HashMap::new(),
+            assocs: HashMap::new(),
+            local_arrays: Vec::new(),
+            local_assocs: Vec::new(),
             exported: HashSet::new(),
             functions: HashMap::new(),
             positional: Vec::new(),
@@ -407,18 +415,36 @@ impl Shell {
         }
         self.profile.flows += 1;
         let n = cmds.len();
-        let mut pipes: Vec<(UnixStream, UnixStream)> = Vec::with_capacity(n - 1);
-        for _ in 0..n - 1 {
-            pipes.push(UnixStream::pair().expect("create pipe"));
-        }
+        // Keep pipe ends only until each stage has cloned them. Dropping the
+        // parent's write end early is what lets a builtin at the end of a
+        // pipeline (e.g. `collect`) observe EOF instead of blocking forever.
+        let mut pipes: Vec<(Option<UnixStream>, Option<UnixStream>)> =
+            (0..n - 1).map(|_| {
+                let (read, write) = UnixStream::pair().expect("create pipe");
+                (Some(read), Some(write))
+            }).collect();
         let mut children: Vec<Option<Child>> = Vec::with_capacity(n);
         for (i, cmd) in cmds.iter().enumerate() {
             let stage = Io {
-                stdin: if i == 0 { io.stdin.clone() } else { pipes[i - 1].0.try_clone().unwrap().into() },
-                stdout: if i + 1 == n { io.stdout.clone() } else { pipes[i].1.try_clone().unwrap().into() },
+                stdin: if i == 0 {
+                    io.stdin.clone()
+                } else {
+                    pipes[i - 1].0.as_ref().unwrap().try_clone().unwrap().into()
+                },
+                stdout: if i + 1 == n {
+                    io.stdout.clone()
+                } else {
+                    pipes[i].1.as_ref().unwrap().try_clone().unwrap().into()
+                },
                 stderr: io.stderr.clone(),
             };
             let prepared = self.prepare_simple(cmd, &stage, ctx);
+            if i > 0 {
+                pipes[i - 1].0 = None;
+            }
+            if i + 1 < n {
+                pipes[i].1 = None;
+            }
             children.push(prepared.child);
             if prepared.flow.kind != FlowKind::Normal {
                 for c in children.iter_mut().flatten() {
@@ -511,6 +537,32 @@ impl Shell {
     /// spawn an external command. External children are returned un-waited so
     /// pipelines can start every stage before blocking on any of them.
     fn prepare_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Prepared {
+        if cmd.words.len() == 1 {
+            if let Some((name, assoc, items)) = array_literal_parts(&cmd.words[0].raw) {
+                self.profile.commands += 1;
+                let mut cmd_io = io.clone();
+                if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
+                    return Prepared { flow, child: None };
+                }
+                return self.assign_array(&name, assoc, &items, io);
+            }
+        }
+        if cmd.words.len() >= 2 {
+            let decl = cmd.words[0].raw.as_str();
+            if matches!(decl, "local" | "readonly" | "export") {
+                if let Some(flow) = self.prepare_declaration(decl, &cmd.words[1..], &cmd.redirects, io) {
+                    return Prepared { flow, child: None };
+                }
+            }
+        }
+        if let Some((var, method, args)) = cmd.words.first().and_then(|w| method_parts(&w.raw)) {
+            self.profile.commands += 1;
+            let mut cmd_io = io.clone();
+            if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
+                return Prepared { flow, child: None };
+            }
+            return self.run_method(&var, &method, &args, &cmd_io);
+        }
         let mut assignments: Vec<(String, String)> = Vec::new();
         let mut words: Vec<String> = Vec::new();
         let mut saw_command = false;
@@ -518,7 +570,7 @@ impl Shell {
             if !saw_command && is_assignment_word(w) {
                 match assignment_parts(w) {
                     Ok((k, v)) => {
-                        let expanded = self.expand_text(&v, w.quoted).unwrap_or_default().join("");
+                        let expanded = self.expand_text(&v, w.quoted, true).unwrap_or_default().join("");
                         assignments.push((k, expanded));
                         continue;
                     }
@@ -556,6 +608,8 @@ impl Shell {
         if let Some(body) = self.functions.get(&name).cloned() {
             let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
             self.locals.push(HashMap::new());
+            self.local_arrays.push(HashMap::new());
+            self.local_assocs.push(HashMap::new());
             for (k, v) in &assignments {
                 self.set_var(k, v.clone());
             }
@@ -564,6 +618,8 @@ impl Shell {
             let flow = self.exec_list(&body, &cmd_io, ctx);
             ctx.in_function = saved;
             self.locals.pop();
+            self.local_arrays.pop();
+            self.local_assocs.pop();
             self.positional = saved_positional;
             self.status = flow.status;
             return Prepared { flow, child: None };
@@ -584,6 +640,173 @@ impl Shell {
                 Prepared::normal(127)
             }
         }
+    }
+
+    /// `local x=1 a=(...) m=([k]=v)`: array literals mixed with scalar
+    /// assignments in a single declaration command.
+    fn prepare_declaration(
+        &mut self,
+        decl: &str,
+        words: &[Word],
+        redirects: &[Redirect],
+        io: &Io,
+    ) -> Option<Flow> {
+        if !words.iter().any(|w| array_literal_parts(&w.raw).is_some()) {
+            return None;
+        }
+        self.profile.commands += 1;
+        let mut cmd_io = io.clone();
+        if let Some(flow) = self.apply_redirects(redirects, &mut cmd_io) {
+            return Some(flow);
+        }
+        for w in words {
+            if let Some((name, assoc, items)) = array_literal_parts(&w.raw) {
+                if decl == "export" {
+                    self.error("export: arrays cannot be exported", &cmd_io);
+                    return Some(Flow::normal(1));
+                }
+                let prepared = self.assign_array(&name, assoc, &items, &cmd_io);
+                if prepared.flow.status != 0 {
+                    return Some(prepared.flow);
+                }
+            } else {
+                let (k, v) = match assignment_parts(w) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.error(&e, &cmd_io);
+                        return Some(Flow::normal(1));
+                    }
+                };
+                let v = match self.expand_text(&v, w.quoted, true) {
+                    Ok(fields) => fields.join(" "),
+                    Err(e) => {
+                        self.error(&e, &cmd_io);
+                        return Some(Flow::normal(1));
+                    }
+                };
+                self.set_var(&k, v);
+            }
+        }
+        Some(Flow::normal(0))
+    }
+
+    fn assign_array(&mut self, name: &str, assoc: bool, items: &[Word], io: &Io) -> Prepared {
+        if assoc {
+            let mut entries: Vec<(String, String)> = Vec::new();
+            for item in items {
+                let Some(rest) = item.raw.strip_prefix('[') else {
+                    self.error("associative array items must be [key]=value", io);
+                    return Prepared::normal(1);
+                };
+                let Some((key, value)) = rest.split_once("]=") else {
+                    self.error("associative array items must be [key]=value", io);
+                    return Prepared::normal(1);
+                };
+                let key_word = Word { raw: key.to_string(), quoted: item.quoted };
+                let value_word = Word { raw: value.to_string(), quoted: item.quoted };
+                let (key, value) = match (self.expand_scalar_word(&key_word), self.expand_scalar_word(&value_word)) {
+                    (Ok(k), Ok(v)) => (k, v),
+                    (Err(e), _) | (_, Err(e)) => {
+                        self.error(&e, io);
+                        return Prepared::normal(1);
+                    }
+                };
+                if let Some(pair) = entries.iter_mut().find(|(k, _)| *k == key) {
+                    pair.1 = value;
+                } else {
+                    entries.push((key, value));
+                }
+            }
+            self.set_assoc(name, entries);
+        } else {
+            let mut values = Vec::new();
+            for item in items {
+                match self.expand_word(item) {
+                    Ok(mut v) => values.append(&mut v),
+                    Err(e) => {
+                        self.error(&e, io);
+                        return Prepared::normal(1);
+                    }
+                }
+            }
+            self.set_array(name, values);
+        }
+        Prepared::normal(0)
+    }
+
+    fn run_method(&mut self, var: &str, method: &str, args: &[Word], io: &Io) -> Prepared {
+        let mut values = Vec::new();
+        for arg in args {
+            match self.expand_word(arg) {
+                Ok(mut v) => values.append(&mut v),
+                Err(e) => {
+                    self.error(&e, io);
+                    return Prepared::normal(1);
+                }
+            }
+        }
+        let fail = |shell: &Self, msg: &str, io: &Io| {
+            shell.error(msg, io);
+            Prepared::normal(1)
+        };
+        let index = || values.first().and_then(|s| s.parse::<usize>().ok());
+        if let Some(mut vals) = self.array_values(var) {
+            let status = match method {
+                "push" if !values.is_empty() => {
+                    vals.extend(values);
+                    self.set_array(var, vals);
+                    0
+                }
+                "pop" => match vals.pop() {
+                    Some(_) => {
+                        self.set_array(var, vals);
+                        0
+                    }
+                    None => return fail(self, "pop: empty array", io),
+                },
+                "set" | "insert" => match (index(), values.get(1)) {
+                    (Some(idx), Some(value)) if idx > 0 && idx <= vals.len() + 1 => {
+                        if method == "set" {
+                            vals[idx - 1] = value.clone();
+                        } else {
+                            vals.insert(idx - 1, value.clone());
+                        }
+                        self.set_array(var, vals);
+                        0
+                    }
+                    _ => return fail(self, "array index out of range", io),
+                },
+                "remove" => match index() {
+                    Some(idx) if idx > 0 && idx <= vals.len() => {
+                        vals.remove(idx - 1);
+                        self.set_array(var, vals);
+                        0
+                    }
+                    _ => return fail(self, "array index out of range", io),
+                },
+                _ => return fail(self, &format!("unknown array method '{}'", method), io),
+            };
+            return Prepared::normal(status);
+        }
+        if let Some(mut entries) = self.assoc_entries(var) {
+            let status = match method {
+                "set" if values.len() >= 2 => {
+                    self.assoc_set(var, &values[0], &values[1]);
+                    0
+                }
+                "remove" if !values.is_empty() => {
+                    entries.retain(|(k, _)| *k != values[0]);
+                    self.set_assoc(var, entries);
+                    0
+                }
+                "has" if !values.is_empty() => {
+                    if entries.iter().any(|(k, _)| *k == values[0]) { 0 } else { 1 }
+                }
+                _ => return fail(self, &format!("unknown associative array method '{}'", method), io),
+            };
+            return Prepared::normal(status);
+        }
+        fail(self, &format!("{}: not an array", var), io)
     }
 
     fn apply_redirects(&mut self, redirects: &[Redirect], io: &mut Io) -> Option<Flow> {
@@ -710,14 +933,70 @@ impl Shell {
         }
     }
 
+    fn array_values(&self, name: &str) -> Option<Vec<String>> {
+        for frame in self.local_arrays.iter().rev() {
+            if let Some(v) = frame.get(name) {
+                return Some(v.clone());
+            }
+        }
+        self.arrays.get(name).cloned()
+    }
+
+    fn set_array(&mut self, name: &str, values: Vec<String>) {
+        if let Some(frame) = self.local_arrays.last_mut() {
+            frame.insert(name.to_string(), values);
+        } else {
+            self.arrays.insert(name.to_string(), values);
+        }
+    }
+
+    fn assoc_entries(&self, name: &str) -> Option<Vec<(String, String)>> {
+        for frame in self.local_assocs.iter().rev() {
+            if let Some(v) = frame.get(name) {
+                return Some(v.clone());
+            }
+        }
+        self.assocs.get(name).cloned()
+    }
+
+    fn set_assoc(&mut self, name: &str, entries: Vec<(String, String)>) {
+        if let Some(frame) = self.local_assocs.last_mut() {
+            frame.insert(name.to_string(), entries);
+        } else {
+            self.assocs.insert(name.to_string(), entries);
+        }
+    }
+
+    fn assoc_set(&mut self, name: &str, key: &str, value: &str) {
+        let mut entries = self.assoc_entries(name).unwrap_or_default();
+        if let Some(pair) = entries.iter_mut().find(|(k, _)| k == key) {
+            pair.1 = value.to_string();
+        } else {
+            entries.push((key.to_string(), value.to_string()));
+        }
+        self.set_assoc(name, entries);
+    }
+
     // ---------- expansion ----------
 
     fn expand_word(&mut self, word: &Word) -> Result<Vec<String>, String> {
-        self.expand_text(&word.raw, word.quoted)
+        self.expand_text(&word.raw, word.quoted, false)
     }
 
-    /// Returns fields. Each field keeps whether pathname expansion is allowed.
-    fn expand_text(&mut self, raw: &str, quoted: QuoteKind) -> Result<Vec<String>, String> {
+    fn expand_scalar_word(&mut self, word: &Word) -> Result<String, String> {
+        let fields = self.expand_text(&word.raw, word.quoted, true)?;
+        Ok(fields.join(" "))
+    }
+
+    /// Returns fields. Array expansions produce one field per element,
+    /// including empty elements; literals and scalar expansions follow the
+    /// usual IFS split and glob rules.
+    fn expand_text(
+        &mut self,
+        raw: &str,
+        quoted: QuoteKind,
+        scalar: bool,
+    ) -> Result<Vec<String>, String> {
         self.profile.expansions += 1;
         let chars: Vec<char> = raw.chars().collect();
         let mut pieces: Vec<Piece> = Vec::new();
@@ -756,8 +1035,8 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
-                        let (text, next) = self.expand_dollar(&chars, i + 1)?;
-                        pieces.push(Piece::quoted(text));
+                        let (exp, next) = self.expand_dollar(&chars, i + 1)?;
+                        self.push_expansion(&mut pieces, exp, true, scalar)?;
                         i = next;
                     } else if c == '`' {
                         if !literal.is_empty() {
@@ -788,8 +1067,8 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
-                        let (text, next) = self.expand_dollar(&chars, i + 1)?;
-                        pieces.push(Piece::expansion(text));
+                        let (exp, next) = self.expand_dollar(&chars, i + 1)?;
+                        self.push_expansion(&mut pieces, exp, false, scalar)?;
                         i = next;
                     }
                     '`' => {
@@ -815,6 +1094,9 @@ impl Shell {
                 Piece::literal(literal)
             });
         }
+        if pieces.len() > 1 && pieces.iter().any(|p| p.array.is_some()) {
+            return Err("array expansion must occupy a whole word (use ${a[*]} to join)".into());
+        }
         let fields = split_fields(&pieces, &self.var("IFS").unwrap_or_else(|| " \t\n".into()));
         if self.opts.noglob || quoted == QuoteKind::Single {
             return Ok(fields.into_iter().map(|f| f.text).collect());
@@ -830,9 +1112,31 @@ impl Shell {
         Ok(out)
     }
 
-    fn expand_dollar(&mut self, chars: &[char], start: usize) -> Result<(String, usize), String> {
+    fn push_expansion(
+        &self,
+        pieces: &mut Vec<Piece>,
+        exp: Expansion,
+        quoted: bool,
+        scalar: bool,
+    ) -> Result<(), String> {
+        match exp {
+            Expansion::Scalar(text) => {
+                pieces.push(if quoted { Piece::quoted(text) } else { Piece::expansion(text) });
+            }
+            Expansion::Multi(values) => {
+                if scalar {
+                    return Err("array expansion in scalar context (use ${a[*]})".into());
+                }
+                let _ = quoted; // array elements are never split or globbed
+                pieces.push(Piece::array(values));
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_dollar(&mut self, chars: &[char], start: usize) -> Result<(Expansion, usize), String> {
         if start >= chars.len() {
-            return Ok(("$".into(), start));
+            return Ok((Expansion::Scalar("$".into()), start));
         }
         match chars[start] {
             '{' => {
@@ -866,7 +1170,7 @@ impl Shell {
                     end += 1;
                 }
                 let expr: String = chars[start + 2..end.saturating_sub(1)].iter().collect();
-                Ok((eval_arith(&expr, self).to_string(), end))
+                Ok((Expansion::Scalar(eval_arith(&expr, self).to_string()), end))
             }
             '(' => {
                 let mut end = start + 1;
@@ -880,7 +1184,7 @@ impl Shell {
                     end += 1;
                 }
                 let src: String = chars[start + 1..end.saturating_sub(1)].iter().collect();
-                Ok((self.command_substitution(&src), end))
+                Ok((Expansion::Scalar(self.command_substitution(&src)), end))
             }
             c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
                 Ok((self.expand_parameter(&c.to_string())?, start + 1))
@@ -893,40 +1197,139 @@ impl Shell {
                 let name: String = chars[start..end].iter().collect();
                 Ok((self.expand_parameter(&name)?, end))
             }
-            _ => Ok(("$".into(), start)),
+            _ => Ok((Expansion::Scalar("$".into()), start)),
         }
     }
 
-    fn expand_parameter(&self, name: &str) -> Result<String, String> {
-        if let Some(rest) = name.strip_prefix('#') {
-            if !rest.is_empty() {
-                return Ok(self.var(rest).unwrap_or_default().chars().count().to_string());
+    fn ifs_delim(&self) -> char {
+        self.var("IFS").unwrap_or_default().chars().next().unwrap_or(' ')
+    }
+
+    fn resolve_key(&self, s: &str) -> String {
+        if let Some(rest) = s.strip_prefix('$') {
+            self.var(rest.trim_start_matches('{').trim_end_matches('}')).unwrap_or_default()
+        } else {
+            s.to_string()
+        }
+    }
+
+    fn indexed_expansion(&self, name: &str, spec: &str) -> Result<Expansion, String> {
+        if let Some(vals) = self.array_values(name) {
+            if spec == "@" {
+                return Ok(Expansion::Multi(vals));
+            }
+            if spec == "*" {
+                return Ok(Expansion::Scalar(vals.join(&self.ifs_delim().to_string())));
+            }
+            let parse = |s: &str| -> Result<usize, String> {
+                let s = self.resolve_key(s);
+                s.parse::<usize>().map_err(|_| format!("bad array index '{}'", s))
+            };
+            if let Some((a, b)) = spec.split_once("..") {
+                let lo = parse(a)?;
+                let hi = parse(b)?;
+                let out = if lo == 0 || lo > hi {
+                    Vec::new()
+                } else {
+                    vals.get(lo - 1..hi.min(vals.len() + 1)).unwrap_or_default().to_vec()
+                };
+                return Ok(Expansion::Multi(out));
+            }
+            let idx = parse(spec)?;
+            if idx == 0 {
+                return Ok(Expansion::Scalar(String::new()));
+            }
+            match vals.get(idx - 1) {
+                Some(v) => Ok(Expansion::Scalar(v.clone())),
+                None if self.opts.nounset => Err(format!("{}[{}]: unbound array index", name, idx)),
+                None => Ok(Expansion::Scalar(String::new())),
+            }
+        } else if let Some(entries) = self.assoc_entries(name) {
+            let key = self.resolve_key(spec);
+            if key == "keys" {
+                return Ok(Expansion::Multi(entries.into_iter().map(|(k, _)| k).collect()));
+            }
+            if key == "values" {
+                return Ok(Expansion::Multi(entries.into_iter().map(|(_, v)| v).collect()));
+            }
+            match entries.iter().find(|(k, _)| *k == key) {
+                Some((_, v)) => Ok(Expansion::Scalar(v.clone())),
+                None if self.opts.nounset => Err(format!("{}[{}]: unbound key", name, key)),
+                None => Ok(Expansion::Scalar(String::new())),
+            }
+        } else if self.opts.nounset {
+            Err(format!("{}: unbound array", name))
+        } else {
+            Ok(Expansion::Multi(Vec::new()))
+        }
+    }
+
+    fn expand_parameter(&self, name: &str) -> Result<Expansion, String> {
+        if let Some(base) = name.strip_suffix(".keys") {
+            if let Some(entries) = self.assoc_entries(base) {
+                return Ok(Expansion::Multi(entries.into_iter().map(|(k, _)| k).collect()));
             }
         }
-        let value = match name {
-            "?" => self.status.to_string(),
-            "#" => self.positional.len().to_string(),
-            "$" => std::process::id().to_string(),
-            "!" => String::new(),
-            "-" => String::new(),
-            "@" | "*" => self.positional.join(" "),
+        if let Some(base) = name.strip_suffix(".values") {
+            if let Some(entries) = self.assoc_entries(base) {
+                return Ok(Expansion::Multi(entries.into_iter().map(|(_, v)| v).collect()));
+            }
+        }
+        if let Some(rest) = name.strip_prefix('#') {
+            if rest.is_empty() {
+                return Ok(Expansion::Scalar(self.positional.len().to_string()));
+            }
+            if let Some((base, spec)) = rest.split_once('[') {
+                let spec = spec.trim_end_matches(']');
+                let exp = self.indexed_expansion(base, spec)?;
+                let len = match exp {
+                    Expansion::Scalar(s) => s.chars().count(),
+                    Expansion::Multi(v) => v.len(),
+                };
+                return Ok(Expansion::Scalar(len.to_string()));
+            }
+            if let Some(vals) = self.array_values(rest) {
+                return Ok(Expansion::Scalar(vals.len().to_string()));
+            }
+            if let Some(entries) = self.assoc_entries(rest) {
+                return Ok(Expansion::Scalar(entries.len().to_string()));
+            }
+            return Ok(Expansion::Scalar(self.var(rest).unwrap_or_default().chars().count().to_string()));
+        }
+        if let Some((base, spec)) = name.split_once('[') {
+            let spec = spec.trim_end_matches(']');
+            return self.indexed_expansion(base, spec);
+        }
+        let exp = match name {
+            "?" => Expansion::Scalar(self.status.to_string()),
+            "#" => Expansion::Scalar(self.positional.len().to_string()),
+            "$" => Expansion::Scalar(std::process::id().to_string()),
+            "!" | "-" => Expansion::Scalar(String::new()),
+            "@" => Expansion::Multi(self.positional.clone()),
+            "*" => Expansion::Scalar(self.positional.join(&self.ifs_delim().to_string())),
             n if n.chars().all(|c| c.is_ascii_digit()) => {
                 let idx: usize = n.parse().unwrap_or(0);
-                if idx == 0 {
+                Expansion::Scalar(if idx == 0 {
                     self.script.clone()
                 } else {
                     self.positional.get(idx - 1).cloned().unwrap_or_default()
-                }
+                })
             }
             n => {
-                let v = self.var(n);
-                if self.opts.nounset && v.is_none() {
-                    return Err(format!("{}: unbound variable", n));
+                if let Some(vals) = self.array_values(n) {
+                    Expansion::Multi(vals)
+                } else if let Some(entries) = self.assoc_entries(n) {
+                    Expansion::Multi(entries.into_iter().map(|(k, _)| k).collect())
+                } else {
+                    let v = self.var(n);
+                    if self.opts.nounset && v.is_none() {
+                        return Err(format!("{}: unbound variable", n));
+                    }
+                    Expansion::Scalar(v.unwrap_or_default())
                 }
-                v.unwrap_or_default()
             }
         };
-        Ok(value)
+        Ok(exp)
     }
 
     fn command_substitution(&mut self, src: &str) -> String {
@@ -1025,6 +1428,10 @@ impl Shell {
             "export" | "readonly" => {
                 for a in args {
                     let key = a.split('=').next().unwrap_or(a);
+                    if self.array_values(key).is_some() || self.assoc_entries(key).is_some() {
+                        self.error(&format!("{}: arrays cannot be exported", key), io);
+                        return Flow::normal(1);
+                    }
                     if let Some((k, v)) = a.split_once('=') {
                         self.set_var(k, v);
                     }
@@ -1048,11 +1455,20 @@ impl Shell {
                     for frame in &mut self.locals {
                         frame.remove(a);
                     }
+                    self.arrays.remove(a);
+                    self.assocs.remove(a);
+                    for frame in &mut self.local_arrays {
+                        frame.remove(a);
+                    }
+                    for frame in &mut self.local_assocs {
+                        frame.remove(a);
+                    }
                     self.exported.remove(a);
                 }
                 Flow::normal(0)
             }
             "read" => self.builtin_read(args, io),
+            "collect" => self.builtin_collect(args, io),
             "test" | "[" => {
                 let mut a = args.to_vec();
                 if name == "[" && a.last().map(|s| s.as_str()) == Some("]") {
@@ -1126,6 +1542,51 @@ impl Shell {
         Flow::normal(0)
     }
 
+    /// NUL-delimited stdin → array. A trailing NUL terminates the last field
+    /// and does not create an extra empty element; empty input yields [].
+    fn builtin_collect(&mut self, args: &[String], io: &Io) -> Flow {
+        let Some(name) = args.first() else {
+            self.error("collect: missing variable name", io);
+            return Flow::normal(1);
+        };
+        if !valid_name(name) {
+            self.error(&format!("collect: invalid variable name '{}'", name), io);
+            return Flow::normal(1);
+        }
+        let mut input = io.stdin.clone();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = match &mut input {
+                InputStream::Inherit => io::stdin().read(&mut chunk),
+                InputStream::File(f) => f.read(&mut chunk),
+                InputStream::Pipe(s) => s.read(&mut chunk),
+                InputStream::Bytes(c) => c.read(&mut chunk),
+            };
+            match n {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.error(&format!("collect: {}", e), io);
+                    return Flow::normal(1);
+                }
+            }
+        }
+        let mut values: Vec<String> = buf
+            .split(|&b| b == 0)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if buf.ends_with(&[0]) {
+            values.pop();
+        }
+        if buf.is_empty() {
+            values.clear();
+        }
+        self.set_array(name, values);
+        Flow::normal(0)
+    }
+
     fn builtin_read(&mut self, args: &[String], io: &Io) -> Flow {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
@@ -1193,21 +1654,31 @@ impl Shell {
 }
 
 #[derive(Clone)]
+enum Expansion {
+    Scalar(String),
+    Multi(Vec<String>),
+}
+
+#[derive(Clone)]
 struct Piece {
     text: String,
     split: bool,
     glob: bool,
+    array: Option<Vec<String>>,
 }
 
 impl Piece {
     fn literal(text: String) -> Self {
-        Piece { text, split: false, glob: true }
+        Piece { text, split: false, glob: true, array: None }
     }
     fn quoted(text: String) -> Self {
-        Piece { text, split: false, glob: false }
+        Piece { text, split: false, glob: false, array: None }
     }
     fn expansion(text: String) -> Self {
-        Piece { text, split: true, glob: true }
+        Piece { text, split: true, glob: true, array: None }
+    }
+    fn array(values: Vec<String>) -> Self {
+        Piece { text: String::new(), split: false, glob: false, array: Some(values) }
     }
 }
 
@@ -1224,6 +1695,18 @@ fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
     let mut have = false;
     let is_ifs = |c: char| ifs.chars().any(|x| x == c);
     for p in pieces {
+        if let Some(values) = &p.array {
+            if have {
+                fields.push(Field { text: std::mem::take(&mut cur), glob });
+                have = false;
+                glob = false;
+            }
+            // Array elements are fields on their own, even when empty.
+            for v in values {
+                fields.push(Field { text: v.clone(), glob: false });
+            }
+            continue;
+        }
         if !p.split {
             cur.push_str(&p.text);
             glob |= p.glob;
@@ -1255,6 +1738,55 @@ fn is_name_start(c: char) -> bool {
 }
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn array_literal_parts(raw: &str) -> Option<(String, bool, Vec<Word>)> {
+    let body = raw.strip_suffix(')')?;
+    let (lhs, inner) = body.split_once('(')?;
+    if !lhs.ends_with('=') {
+        return None;
+    }
+    let name = &lhs[..lhs.len() - 1];
+    if !valid_name(name) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for tok in crate::parser::token_stream(inner) {
+        match tok {
+            crate::parser::Tok::Word(w) => items.push(w),
+            crate::parser::Tok::Nl => {}
+            _ => return None,
+        }
+    }
+    let assoc = items.first().is_some_and(|w| w.raw.starts_with('[') && w.raw.contains("]="));
+    Some((name.to_string(), assoc, items))
+}
+
+fn method_parts(raw: &str) -> Option<(String, String, Vec<Word>)> {
+    let body = raw.strip_suffix(')')?;
+    let (lhs, inner) = body.split_once('(')?;
+    let (var, method) = lhs.split_once('.')?;
+    if !valid_name(var) || !valid_name(method) {
+        return None;
+    }
+    let mut args = Vec::new();
+    for tok in crate::parser::token_stream(inner) {
+        match tok {
+            crate::parser::Tok::Word(w) => args.push(w),
+            crate::parser::Tok::Nl => {}
+            _ => return None,
+        }
+    }
+    Some((var.to_string(), method.to_string(), args))
+}
+
+fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if is_name_start(c) => {}
+        _ => return false,
+    }
+    chars.all(is_name_char)
 }
 
 fn is_assignment_word(w: &Word) -> bool {
@@ -1289,7 +1821,7 @@ fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect"
     )
 }
 

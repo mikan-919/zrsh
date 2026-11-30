@@ -57,6 +57,86 @@ fn redirect_op_of(op: &str) -> RedirectOp {
     }
 }
 
+fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_array_prefix(s: &str) -> bool {
+    s.strip_suffix('=').is_some_and(valid_name)
+}
+
+fn is_method_prefix(s: &str) -> bool {
+    s.split_once('.').is_some_and(|(var, method)| valid_name(var) && valid_name(method))
+}
+
+fn is_glob_prefix(s: &str) -> bool {
+    !s.contains(['\'', '"', '\\']) && s.contains(['*', '?', '['])
+}
+
+/// Consume a parenthesised group into a single word. Quotes, escapes and
+/// nested `$(...)` are kept verbatim so the executor can parse the contents.
+fn scan_paren_group(chars: &[char], open: usize) -> Option<(usize, String)> {
+    let mut depth = 1usize;
+    let mut i = open + 1;
+    let mut inner = String::new();
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            inner.push(c);
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 1;
+                inner.push(chars[i]);
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                inner.push(c);
+                i += 1;
+            }
+            '\\' if i + 1 < chars.len() => {
+                inner.push(c);
+                inner.push(chars[i + 1]);
+                i += 2;
+            }
+            '$' if matches!(chars.get(i + 1), Some('(')) => {
+                inner.push(c);
+                inner.push(chars[i + 1]);
+                depth += 1;
+                i += 2;
+            }
+            '(' => {
+                depth += 1;
+                inner.push(c);
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i + 1, inner));
+                }
+                inner.push(c);
+                i += 1;
+            }
+            _ => {
+                inner.push(c);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 pub fn token_stream(src: &str) -> Vec<Tok> {
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
@@ -306,6 +386,18 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 raw.push(ch);
                 i += 1;
                 continue;
+            }
+            if ch == '(' && !raw.is_empty()
+                && (is_array_prefix(&raw) || is_method_prefix(&raw) || is_glob_prefix(&raw))
+            {
+                if let Some((end, inner)) = scan_paren_group(&chars, i) {
+                    raw.push('(');
+                    raw.push_str(&inner);
+                    raw.push(')');
+                    i = end;
+                    mixed = true;
+                    continue;
+                }
             }
             if ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == ')'
                 || ch == '<' || ch == '>' || ch == '{' || ch == '}' || ch == '!' {
@@ -670,8 +762,9 @@ impl Parser {
             }
             match self.peek().cloned() {
                 Some(Tok::Word(w)) => {
-                    let is_reserved_word = is_reserved(w.raw.as_str());
-                    if is_reserved_word {
+                    // Reserved words terminate a command only in command
+                    // position; after a command name they are ordinary args.
+                    if words.is_empty() && is_reserved(w.raw.as_str()) {
                         break;
                     }
                     // descriptor + redirect: digit followed by a redirect op
