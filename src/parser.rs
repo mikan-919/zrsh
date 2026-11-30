@@ -1,0 +1,667 @@
+//! POSIX.1-2024 shell grammar tokenizer + parser (skeleton).
+//!
+//! Scope: simple commands, pipelines, `if`/`elif`/`else`/`fi`, `while`/`do`/`done`,
+//! `for var in list`/`done`, `case word in` item/`;;`/`;&`/`esac`, `name() func` definitions,
+//! `{ ... }` brace blocks, redirects (`<`, `>`, `>>`, `<<` here-doc), comments (`#` at word start
+//! through newline).
+//!
+//! Rejected: `!` negation, grouped `( ... )`, `{ ... }` extensions (catch/always).
+
+use crate::ast::{
+    Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Word(Word),
+    Op(String),
+    Nl,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseError {
+    pub message: String,
+}
+
+impl ParseError {
+    pub fn new(message: impl Into<String>) -> Self {
+        ParseError { message: message.into() }
+    }
+}
+
+const RESERVED: &[&str] = &[
+    "if", "then", "else", "elif", "fi",
+    "while", "do", "done", "until",
+    "for", "in", "case", "esac",
+    "function", "catch", "always",
+];
+
+fn is_reserved(name: &str) -> bool {
+    RESERVED.contains(&name)
+}
+
+fn is_digit(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+}
+
+fn redirect_op_of(op: &str) -> RedirectOp {
+    match op {
+        ">" => RedirectOp::Output,
+        ">>" => RedirectOp::Append,
+        "<" => RedirectOp::Input,
+        _ => unreachable!("unknown redirect op: {}", op),
+    }
+}
+
+pub fn token_stream(src: &str) -> Vec<Tok> {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        if c == ' ' || c == '\t' {
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            tokens.push(Tok::Nl);
+            i += 1;
+            continue;
+        }
+        if c == '#' {
+            // comment: skip through newline
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == ';' {
+            if i + 1 < n && chars[i + 1] == '&' {
+                tokens.push(Tok::Op(";&".into()));
+                i += 2;
+                continue;
+            }
+            if i + 1 < n && chars[i + 1] == ';' {
+                tokens.push(Tok::Op(";;".into()));
+                i += 2;
+                continue;
+            }
+            tokens.push(Tok::Op(";".into()));
+            i += 1;
+            continue;
+        }
+        if c == '&' {
+            if i + 1 < n && chars[i + 1] == '&' {
+                tokens.push(Tok::Op("&&".into()));
+                i += 2;
+                continue;
+            }
+            tokens.push(Tok::Op("&".into()));
+            i += 1;
+            continue;
+        }
+        if c == '|' {
+            if i + 1 < n && chars[i + 1] == '|' {
+                tokens.push(Tok::Op("||".into()));
+                i += 2;
+                continue;
+            }
+            tokens.push(Tok::Op("|".into()));
+            i += 1;
+            continue;
+        }
+        if c == '!' {
+            tokens.push(Tok::Op("!".into()));
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            tokens.push(Tok::Op("(".into()));
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            tokens.push(Tok::Op(")".into()));
+            i += 1;
+            continue;
+        }
+        if c == '{' {
+            tokens.push(Tok::Op("{".into()));
+            i += 1;
+            continue;
+        }
+        if c == '}' {
+            tokens.push(Tok::Op("}".into()));
+            i += 1;
+            continue;
+        }
+        if c == '<' {
+            if i + 1 < n && chars[i + 1] == '<' {
+                // here-doc: emit `<<`, a delimiter word; the body is skipped
+                tokens.push(Tok::Op("<<".into()));
+                i += 2;
+                while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+                    i += 1;
+                }
+                let mut delim = String::new();
+                while i < n && chars[i] != '\n' && chars[i] != ' ' && chars[i] != '\t' {
+                    delim.push(chars[i]);
+                    i += 1;
+                }
+                tokens.push(Tok::Word(Word {
+                    raw: delim.clone(),
+                    quoted: QuoteKind::Unquoted,
+                }));
+                // skip the body lines until we reach the delimiter line
+                while i < n {
+                    if chars[i] == '\n' {
+                        i += 1;
+                        let mut line = String::new();
+                        let mut k = i;
+                        while k < n && chars[k] != '\n' {
+                            line.push(chars[k]);
+                            k += 1;
+                        }
+                        if line == delim {
+                            i = k + 1;
+                            break;
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            tokens.push(Tok::Op("<".into()));
+            i += 1;
+            continue;
+        }
+        if c == '>' {
+            if i + 1 < n && chars[i + 1] == '>' {
+                tokens.push(Tok::Op(">>".into()));
+                i += 2;
+                continue;
+            }
+            tokens.push(Tok::Op(">".into()));
+            i += 1;
+            continue;
+        }
+        // word scanning
+        let start = i;
+        let mut raw = String::new();
+        let full_start = chars[i] == '"' || chars[i] == '\'';
+        let mut quote: Option<QuoteKind> = if full_start {
+            Some(if chars[i] == '"' { QuoteKind::Double } else { QuoteKind::Single })
+        } else {
+            None
+        };
+        if full_start {
+            raw.push(chars[i]);
+            i += 1;
+        }
+        let mut mixed = false;
+        while i < n {
+            let ch = chars[i];
+            if quote == Some(QuoteKind::Single) {
+                if ch == '\'' {
+                    raw.push(ch);
+                    quote = None;
+                    i += 1;
+                    continue;
+                }
+                raw.push(ch);
+                i += 1;
+                continue;
+            }
+            if quote == Some(QuoteKind::Double) {
+                if ch == '"' {
+                    raw.push(ch);
+                    quote = None;
+                    i += 1;
+                    continue;
+                }
+                if ch == '\\' && i + 1 < n {
+                    let next = chars[i + 1];
+                    if next == '$' || next == '"' || next == '\\' || next == '`' {
+                        raw.push(ch);
+                        raw.push(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                raw.push(ch);
+                i += 1;
+                continue;
+            }
+            // unquoted mode
+            if ch == ' ' || ch == '\t' || ch == '\n' {
+                break;
+            }
+            if ch == '\\' && i + 1 < n {
+                raw.push(ch);
+                raw.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                mixed = true;
+                quote = Some(if ch == '"' { QuoteKind::Double } else { QuoteKind::Single });
+                raw.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == ')'
+                || ch == '<' || ch == '>' || ch == '{' || ch == '}' || ch == '!' {
+                break;
+            }
+            raw.push(ch);
+            i += 1;
+        }
+        let quote_count = raw.chars().filter(|c| *c == '"' || *c == '\'').count();
+        let q = if chars[start] == '"' { '"' } else { '\'' };
+        let ends_with_quote = full_start && raw.chars().last() == Some(q);
+        let kind = if full_start && quote_count == 2 && !mixed && ends_with_quote {
+            match chars[start] {
+                '"' => QuoteKind::Double,
+                '\'' => QuoteKind::Single,
+                _ => QuoteKind::Unquoted,
+            }
+        } else if quote_count == 0 && !mixed {
+            QuoteKind::Unquoted
+        } else {
+            QuoteKind::Mixed
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        tokens.push(Tok::Word(Word { raw, quoted: kind }));
+    }
+    tokens
+}
+
+#[derive(Debug, Clone)]
+pub struct Parser {
+    tokens: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    pub fn new(tokens: Vec<Tok>) -> Self {
+        Parser { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<&Tok> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_at(&self, i: usize) -> Option<&Tok> {
+        self.tokens.get(self.pos + i)
+    }
+
+    fn next(&mut self) -> Option<Tok> {
+        if self.pos >= self.tokens.len() {
+            return None;
+        }
+        let tok = self.tokens[self.pos].clone();
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn peek_op_at(&self, i: usize, expected: &str) -> bool {
+        matches!(self.peek_at(i), Some(Tok::Op(o)) if o == expected)
+    }
+
+    fn peek_op(&self, expected: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Op(o)) if o == expected)
+    }
+
+    fn expect_op(&mut self, expected: &str) -> Result<(), ParseError> {
+        match self.next() {
+            Some(Tok::Op(o)) => {
+                if o == expected {
+                    Ok(())
+                } else {
+                    Err(ParseError::new(format!("expected operator '{}', got '{}'", expected, o)))
+                }
+            },
+            Some(Tok::Word(w)) => Err(ParseError::new(format!("expected operator '{}', got word '{}'", expected, w.raw))),
+            _ => Err(ParseError::new(format!("expected operator '{}'", expected))),
+        }
+    }
+
+    fn expect_word(&mut self, expected: &str) -> Result<(), ParseError> {
+        match self.next() {
+            Some(Tok::Word(w)) => {
+                if w.raw == expected {
+                    Ok(())
+                } else {
+                    Err(ParseError::new(format!("expected '{}', got '{}'", expected, w.raw)))
+                }
+            },
+            _ => Err(ParseError::new(format!("expected '{}'", expected))),
+        }
+    }
+
+    fn consume_terminators(&mut self) {
+        // consume separators: newlines and list separators (;;/;& are NOT consumed here)
+        loop {
+            match self.peek() {
+                Some(Tok::Nl) => self.pos += 1,
+                Some(Tok::Op(op))
+                    if op == ";" || op == "&&" || op == "||" || op == "&" => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn skip_nl(&mut self) {
+        while matches!(self.peek(), Some(Tok::Nl)) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Program, ParseError> {
+        let mut stmts: Vec<Stmt> = Vec::new();
+        loop {
+            self.skip_nl();
+            self.consume_terminators();
+            if self.peek().is_none() {
+                break;
+            }
+            let stmt = self.parse_stmt()?;
+            stmts.push(stmt);
+            self.consume_terminators();
+            if self.peek().is_none() {
+                break;
+            }
+        }
+        Ok(Program { stmts })
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        match self.peek().cloned() {
+            Some(Tok::Op(op)) if op == "{" => {
+                self.next(); // consume '{'
+                let body = self.parse_body(&[], &["}"])?;
+                self.expect_op("}")?;
+                Ok(Stmt::Braced { body })
+            },
+            Some(Tok::Op(op)) if op == "!" => Err(ParseError::new("unsupported operator '!'")),
+            Some(Tok::Op(op)) if op == "(" => Err(ParseError::new("unsupported grouped command '(...)'")),
+            Some(Tok::Op(op)) if op == ")" => Err(ParseError::new("unexpected ')'")),
+            Some(Tok::Op(op)) if op == "}" => Err(ParseError::new("unexpected '}'")),
+            Some(Tok::Word(w)) if w.raw == "if" => {
+                self.next();
+                self.parse_if()
+            },
+            Some(Tok::Word(w)) if w.raw == "while" => {
+                self.next();
+                self.parse_while()
+            },
+            Some(Tok::Word(w)) if w.raw == "for" => {
+                self.next();
+                self.parse_for()
+            },
+            Some(Tok::Word(w)) if w.raw == "case" => {
+                self.next();
+                self.parse_case()
+            },
+            Some(Tok::Word(w)) if w.raw == "function" => Err(ParseError::new(
+                "unsupported 'function' keyword (use 'name()')",
+            )),
+            Some(Tok::Word(w)) => {
+                let name = w.raw.clone();
+                if !is_reserved(name.as_str())
+                    && self.peek_op_at(1, "(")
+                    && self.peek_op_at(2, ")")
+                {
+                    self.next(); // consume name
+                    self.next(); // consume '('
+                    self.next(); // consume ')'
+                    self.expect_op("{")?;
+                    let body = self.parse_body(&[], &["}"])?;
+                    self.expect_op("}")?;
+                    return Ok(Stmt::FunctionDef { name, body });
+                }
+                self.parse_simple()
+            },
+            _ => Err(ParseError::new("unexpected token at statement start")),
+        }
+    }
+
+    fn parse_body(&mut self, stop_words: &[&str], stop_ops: &[&str]) -> Result<Vec<Stmt>, ParseError> {
+        let mut body: Vec<Stmt> = Vec::new();
+        loop {
+            self.skip_nl();
+            self.consume_terminators();
+            if self.peek().is_none() {
+                break;
+            }
+            if let Some(Tok::Op(o)) = self.peek() {
+                if stop_ops.contains(&o.as_str()) {
+                    break;
+                }
+            }
+            if let Some(Tok::Word(w)) = self.peek() {
+                if stop_words.contains(&w.raw.as_str()) {
+                    break;
+                }
+            }
+            let stmt = self.parse_stmt()?;
+            body.push(stmt);
+        }
+        Ok(body)
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, ParseError> {
+        // 'if' already consumed by caller
+        let cond = self.parse_body(&["then", "elif", "else", "fi"], &[])?;
+        self.consume_terminators();
+        self.expect_word("then")?;
+        let then_body = self.parse_body(&["elif", "else", "fi"], &[])?;
+        let mut elif: Vec<(Vec<Stmt>, Vec<Stmt>)> = Vec::new();
+        let mut else_body: Option<Vec<Stmt>> = None;
+        loop {
+            if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "elif") {
+                self.next();
+                let cond2 = self.parse_body(&["then", "elif", "else", "fi"], &[])?;
+                self.expect_word("then")?;
+                let body2 = self.parse_body(&["elif", "else", "fi"], &[])?;
+                elif.push((cond2, body2));
+                continue;
+            }
+            if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "else") {
+                self.next();
+                else_body = Some(self.parse_body(&["fi"], &[])?);
+                break;
+            }
+            break;
+        }
+        self.expect_word("fi")?;
+        Ok(Stmt::If { cond, then_body, elif, else_body })
+    }
+
+    fn parse_while(&mut self) -> Result<Stmt, ParseError> {
+        let cond = self.parse_body(&["do"], &[])?;
+        self.consume_terminators();
+        self.expect_word("do")?;
+        let body = self.parse_body(&["done"], &[])?;
+        self.expect_word("done")?;
+        Ok(Stmt::While { cond: Some(cond), body })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, ParseError> {
+        // 'for' already consumed
+        let var = match self.next() {
+            Some(Tok::Word(w)) => w.raw,
+            _ => return Err(ParseError::new("expected variable after 'for'")),
+        };
+        let list = if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "in") {
+            self.next();
+            let mut list_words: Vec<Word> = Vec::new();
+            while let Some(Tok::Word(w)) = self.peek() {
+                if w.raw == "do" {
+                    break;
+                }
+                list_words.push(w.clone());
+                self.next();
+            }
+            Some(list_words)
+        } else {
+            None
+        };
+        // the list may be followed by a `;` before `do`
+        self.consume_terminators();
+        self.expect_word("do")?;
+        let body = self.parse_body(&["done"], &[])?;
+        self.expect_word("done")?;
+        Ok(Stmt::For { var, list, body })
+    }
+
+    fn parse_case(&mut self) -> Result<Stmt, ParseError> {
+        // 'case' already consumed
+        let word = match self.next() {
+            Some(Tok::Word(w)) => w.raw,
+            _ => return Err(ParseError::new("expected case variable")),
+        };
+        self.expect_word("in")?;
+        let mut items: Vec<(Vec<String>, Vec<Stmt>)> = Vec::new();
+        let mut other: Option<Vec<Stmt>> = None;
+        loop {
+            self.skip_nl();
+            self.consume_terminators();
+            if self.peek().is_none() {
+                return Err(ParseError::new("expected esac"));
+            }
+            if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "esac") {
+                self.next();
+                break;
+            }
+            let Some(Tok::Word(w)) = self.peek() else {
+                return Err(ParseError::new("expected case pattern or esac"));
+            };
+            let pattern = w.raw.clone();
+            self.next();
+            self.expect_op(")")?;
+            let body = self.parse_body(&["esac"], &[";;", ";&"])?;
+            // consume terminator op
+            if matches!(self.peek(), Some(Tok::Op(o)) if o == ";;" || o == ";&") {
+                self.next();
+            }
+            if pattern == "*" {
+                other = Some(body);
+            } else {
+                items.push((vec![pattern], body));
+            }
+        }
+        Ok(Stmt::Case { word, items, other })
+    }
+
+    fn parse_simple(&mut self) -> Result<Stmt, ParseError> {
+        let simple = self.parse_simple_nopipe()?;
+        if simple.words.is_empty() && simple.redirects.is_empty() {
+            return Err(ParseError::new("empty command"));
+        }
+        let mut commands = vec![simple];
+        while self.peek_op("|") {
+            self.next();
+            commands.push(self.parse_simple_nopipe()?);
+        }
+        if commands.len() == 1 {
+            Ok(Stmt::Simple(commands.pop().unwrap()))
+        } else {
+            Ok(Stmt::Pipeline(commands))
+        }
+    }
+
+    fn parse_simple_nopipe(&mut self) -> Result<SimpleCommand, ParseError> {
+        let mut words: Vec<Word> = Vec::new();
+        let mut redirects: Vec<Redirect> = Vec::new();
+        loop {
+            if self.peek().is_none() {
+                break;
+            }
+            if matches!(self.peek(), Some(Tok::Nl)) {
+                break;
+            }
+            match self.peek().cloned() {
+                Some(Tok::Word(w)) => {
+                    let is_reserved_word = is_reserved(w.raw.as_str());
+                    if is_reserved_word {
+                        break;
+                    }
+                    // descriptor + redirect: digit followed by a redirect op
+                    if is_digit(w.raw.as_str()) {
+                        let next_op = self.peek_at(1).cloned();
+                        if let Some(Tok::Op(o)) = next_op {
+                            if o == ">" || o == ">>" || o == "<" {
+                                let d = w.raw.parse::<u8>().unwrap();
+                                self.next(); // consume digit
+                                self.next(); // consume op
+                                if let Some(Tok::Word(t)) = self.peek().cloned() {
+                                    self.next();
+                                    redirects.push(Redirect {
+                                        descriptor: Some(d),
+                                        op: redirect_op_of(&o),
+                                        target: RedirectTarget::Word(t.raw.clone()),
+                                    });
+                                    continue;
+                                } else {
+                                    return Err(ParseError::new("redirect requires target"));
+                                }
+                            }
+                        }
+                    }
+                    words.push(w.clone());
+                    self.next();
+                    continue;
+                },
+                Some(Tok::Op(op)) => {
+                    if op == ">" || op == ">>" || op == "<" {
+                        self.next();
+                        if let Some(Tok::Word(t)) = self.peek().cloned() {
+                            self.next();
+                            redirects.push(Redirect {
+                                descriptor: None,
+                                op: redirect_op_of(&op),
+                                target: RedirectTarget::Word(t.raw.clone()),
+                            });
+                            continue;
+                        } else {
+                            return Err(ParseError::new("redirect requires target"));
+                        }
+                    }
+                    if op == "<<" {
+                        self.next();
+                        if let Some(Tok::Word(d)) = self.peek().cloned() {
+                            self.next();
+                            redirects.push(Redirect {
+                                descriptor: None,
+                                op: RedirectOp::InputHereDoc,
+                                target: RedirectTarget::HereDoc(d.raw.clone()),
+                            });
+                            continue;
+                        } else {
+                            return Err(ParseError::new("'<<' requires a delimiter word"));
+                        }
+                    }
+                    if op == "|" {
+                        break;
+                    }
+                    break;
+                },
+                _ => break,
+            }
+        }
+        Ok(SimpleCommand { words, redirects })
+    }
+}
+
+/// Parse a script source into a Program.
+pub fn parse(src: &str) -> Result<Program, ParseError> {
+    let tokens = token_stream(src);
+    let mut parser = Parser::new(tokens);
+    parser.parse_program()
+}

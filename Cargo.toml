@@ -1,0 +1,13 @@
+[package]
+name = "zrsh"
+version = "0.1.0"
+edition = "2021"
+description = "POSIX.1-2024 compliant shell (Rust)"
+
+[lib]
+name = "zrsh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zrsh"
+path = "src/main.rs"

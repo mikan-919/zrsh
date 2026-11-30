@@ -1,0 +1,95 @@
+//! AST types for the zrsh parser layer (skeleton).
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub raw: String,
+    pub quoted: QuoteKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum QuoteKind {
+    Unquoted,
+    Mixed,
+    Double,
+    Single,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RedirectOp {
+    Input,   // `<`
+    Output,  // `>`
+    Append,  // `>>`
+    InputHereDoc, // `<<`
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RedirectTarget {
+    Word(String),
+    HereDoc(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Redirect {
+    pub descriptor: Option<u8>,
+    pub op: RedirectOp,
+    pub target: RedirectTarget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimpleCommand {
+    pub words: Vec<Word>,
+    pub redirects: Vec<Redirect>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Simple(SimpleCommand),
+    Pipeline(Vec<SimpleCommand>),
+    If {
+        cond: Vec<Stmt>,
+        then_body: Vec<Stmt>,
+        elif: Vec<(Vec<Stmt>, Vec<Stmt>)>,
+        else_body: Option<Vec<Stmt>>,
+    },
+    While {
+        cond: Option<Vec<Stmt>>,
+        body: Vec<Stmt>,
+    },
+    For {
+        var: String,
+        list: Option<Vec<Word>>,
+        body: Vec<Stmt>,
+    },
+    Case {
+        word: String,
+        items: Vec<(Vec<String>, Vec<Stmt>)>,
+        other: Option<Vec<Stmt>>,
+    },
+    FunctionDef {
+        name: String,
+        body: Vec<Stmt>,
+    },
+    Braced {
+        body: Vec<Stmt>,
+    },
+}
+
+impl Stmt {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Stmt::Simple(_) => "simple",
+            Stmt::Pipeline(_) => "pipeline",
+            Stmt::If { .. } => "if",
+            Stmt::While { .. } => "while",
+            Stmt::For { .. } => "for",
+            Stmt::Case { .. } => "case",
+            Stmt::FunctionDef { .. } => "function-def",
+            Stmt::Braced { .. } => "braced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub stmts: Vec<Stmt>,
+}
