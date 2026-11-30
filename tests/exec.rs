@@ -212,6 +212,60 @@ fn multiword_at_sign_preserves_spaces() {
 }
 
 #[test]
+fn glob_modifiers_filter_sort_and_take() {
+    let prefix = format!("/tmp/zrsh-test-{}-glob", std::process::id());
+    let a = format!("{}-a.rs", prefix);
+    let b = format!("{}-b.rs", prefix);
+    let hidden = format!("{}-.hidden.rs", prefix);
+    let txt = format!("{}-c.txt", prefix);
+    fs::write(&a, "short\n").unwrap();
+    fs::write(&b, "x".repeat(2000)).unwrap();
+    fs::write(&hidden, "hidden\n").unwrap();
+    fs::write(&txt, "text\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let pattern = format!("{}*.rs(", prefix);
+    let out = path("glob-mod");
+    let _ = fs::remove_file(&out);
+
+    let src = format!(
+        "printf '[%s]\\n' {pattern}file; sort -size; take 1) > {out}; \
+         printf '[%s]\\n' {pattern}file & exec) >> {out}; \
+         printf '[%s]\\n' {pattern}file & size > 1KiB) >> {out}; \
+         printf '[%s]\\n' {pattern}file; dotfiles) >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let text = fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], format!("[{}]", b));
+    assert_eq!(lines[1], format!("[{}]", b));
+    assert_eq!(lines[2], format!("[{}]", b));
+    assert!(lines[3..].iter().any(|l| *l == format!("[{}]", a)));
+    assert!(lines[3..].iter().any(|l| *l == format!("[{}]", b)));
+    assert!(lines[3..].iter().any(|l| *l == format!("[{}]", hidden)));
+    assert!(!text.contains("c.txt"));
+
+    let no_match = format!("printf '[%s]\\n' {prefix}zzz*.rs(file)");
+    let (status, _) = run(&no_match);
+    assert_eq!(status, 1);
+
+    let out2 = path("glob-nomatch");
+    let _ = fs::remove_file(&out2);
+    let empty = format!("printf '[%s]\\n' {prefix}zzz*.rs(file; nomatch: empty) > {out2}");
+    let (status, _) = run(&empty);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out2).unwrap(), "[]\n");
+
+    for f in [&a, &b, &hidden, &txt] {
+        let _ = fs::remove_file(f);
+    }
+}
+
+#[test]
 fn local_array_is_scoped_to_function() {
     let out = path("local-array");
     let _ = fs::remove_file(&out);

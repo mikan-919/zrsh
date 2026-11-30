@@ -63,6 +63,10 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - 実行: 変数・位置パラメータ展開、コマンド置換、算術展開、フィールド分割、
   パス名展開、パイプ、リダイレクト（fd 複製を含む）、here-doc、制御構文、
   関数、動的スコープの `local`、サブシェル、短絡評価、複数語の `"$@"`
+- グロブ修飾子: `<glob>(条件; 操作)` — 条件 `file` / `dir` / `link` / `exec` /
+  `fifo` / `socket` / `empty` / `readable` / `writable` / `owner:` /
+  `size` / `age`（`!` / `&` / `|` / 括弧）、操作 `dotfiles` / `sort` /
+  `take` / `nomatch: empty`
 - 配列: `name=(...)` / `local name=(...)`、`${a[1]}` / `${a[2..5]}` /
   `${#a}` / `${a[@]}` / `${a[*]}`、連想配列 `([key]=val)` と
   `${m.keys}` / `${m.values}` / `${m[$k]}`、メソッド
@@ -78,7 +82,6 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 仕様書の全範囲はまだ実装していません。以下は明示的に未対応／簡略化です。
 
 - fd 複製は fd 0/1/2 のみ対応（`3>&1` のような動的 fd 番号は未対応）
-- グロブ修飾子（`*(file & size > 10MiB; sort age; take 3)` 等）は未実装（仕様 §4）
 - `{ ... } catch ... always ...` は未実装（仕様 §7）
 - `trap` / `umask` / `times` / `wait` / `ulimit` は no-op
 - 予約語（`if`, `done`, `fi` 等）をコマンド引数に置けない
