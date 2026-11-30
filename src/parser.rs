@@ -8,7 +8,8 @@
 //! Rejected: `!` negation, grouped `( ... )`, `{ ... }` extensions (catch/always).
 
 use crate::ast::{
-    AndOrOp, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
+    AndOrOp, CatchClause, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand,
+    Stmt, Word,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,7 +36,7 @@ const RESERVED: &[&str] = &[
     "if", "then", "else", "elif", "fi",
     "while", "do", "done", "until",
     "for", "in", "case", "esac",
-    "function", "catch", "always",
+    "function",
 ];
 
 fn is_reserved(name: &str) -> bool {
@@ -529,12 +530,7 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         match self.peek().cloned() {
-            Some(Tok::Op(op)) if op == "{" => {
-                self.next(); // consume '{'
-                let body = self.parse_body(&[], &["}"])?;
-                self.expect_op("}")?;
-                Ok(Stmt::Braced { body })
-            },
+            Some(Tok::Op(op)) if op == "{" => self.parse_braced(),
             Some(Tok::Op(op)) if op == "!" => {
                 self.next();
                 let inner = self.parse_stmt()?;
@@ -588,6 +584,40 @@ impl Parser {
             },
             _ => Err(ParseError::new("unexpected token at statement start")),
         }
+    }
+
+    /// `{ body } [catch [var] { handler }] [always { cleanup }]`.
+    /// `catch`/`always` must touch the closing `}` with no newline or `;`.
+    fn parse_braced(&mut self) -> Result<Stmt, ParseError> {
+        self.next(); // consume '{'
+        let body = self.parse_body(&[], &["}"])?;
+        self.expect_op("}")?;
+
+        let mut catch = None;
+        if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "catch") {
+            self.next();
+            let var = match self.peek().cloned() {
+                Some(Tok::Op(op)) if op == "{" => None,
+                Some(Tok::Word(w)) => {
+                    self.next();
+                    Some(w.raw)
+                }
+                other => return Err(ParseError::new(format!("expected catch body, got {:?}", other))),
+            };
+            self.expect_op("{")?;
+            let catch_body = self.parse_body(&[], &["}"])?;
+            self.expect_op("}")?;
+            catch = Some(CatchClause { var, body: catch_body });
+        }
+
+        let mut always = None;
+        if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "always") {
+            self.next();
+            self.expect_op("{")?;
+            always = Some(self.parse_body(&[], &["}"])?);
+            self.expect_op("}")?;
+        }
+        Ok(Stmt::Braced { body, catch, always })
     }
 
     fn parse_and_or(&mut self) -> Result<Stmt, ParseError> {

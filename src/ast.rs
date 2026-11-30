@@ -50,6 +50,12 @@ pub enum AndOrOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CatchClause {
+    pub var: Option<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Simple(SimpleCommand),
     Pipeline(Vec<SimpleCommand>),
@@ -86,6 +92,8 @@ pub enum Stmt {
     },
     Braced {
         body: Vec<Stmt>,
+        catch: Option<CatchClause>,
+        always: Option<Vec<Stmt>>,
     },
 }
 

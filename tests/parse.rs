@@ -118,6 +118,27 @@ fn array_literals_and_methods_parse_as_single_words() {
 }
 
 #[test]
+fn catch_always_parse_only_when_adjacent() {
+    let program = parse("{ echo a; } catch e { echo b; } always { echo c; }").unwrap();
+    assert_eq!(program.stmts.len(), 1);
+    if let zrsh::ast::Stmt::Braced { catch, always, .. } = &program.stmts[0] {
+        assert!(catch.is_some());
+        assert_eq!(catch.as_ref().unwrap().var.as_deref(), Some("e"));
+        assert!(always.is_some());
+    } else {
+        panic!("expected braced statement");
+    }
+
+    let separated = parse("{ echo a; }\ncatch e { echo b; }").unwrap();
+    if let zrsh::ast::Stmt::Braced { catch, always, .. } = &separated.stmts[0] {
+        assert!(catch.is_none());
+        assert!(always.is_none());
+    } else {
+        panic!("expected braced statement");
+    }
+}
+
+#[test]
 fn glob_modifier_word_parses_as_single_word() {
     let program = parse("*.rs(file & size > 10KiB; sort -age; take 2)").unwrap();
     assert_eq!(program.stmts.len(), 1);

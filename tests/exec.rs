@@ -212,6 +212,76 @@ fn multiword_at_sign_preserves_spaces() {
 }
 
 #[test]
+fn catch_receives_error_info_and_always_runs() {
+    let out = path("catch");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "{{ echo nope > {out}; false; echo later >> {out}; }} \
+         catch e {{ printf 'cmd=%s status=%s line=%s\\n' \"${{e[cmd]}}\" \"${{e[status]}}\" \"${{e[line]}}\" > {out}; }} \
+         always {{ echo cleanup >> {out}; }}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(text.contains("cmd=false status=1 line="), "{}", text);
+    assert!(text.contains("cleanup\n"), "{}", text);
+    assert!(!text.contains("later"));
+}
+
+#[test]
+fn always_runs_on_success_but_not_on_exit() {
+    let out = path("always");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "{{ true; }} always {{ echo first > {out}; }}; \
+         {{ exit 7; }} always {{ echo skipped > {out}; }}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 7);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "first\n");
+}
+
+#[test]
+fn catch_block_forces_nounset_and_pipefail() {
+    let out = path("catch-strict");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "{{ echo $undefined; }} catch e {{ echo nounset >> {out}; }}; \
+         {{ false | true; }} catch e {{ echo pipefail >> {out}; }}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "nounset\npipefail\n");
+}
+
+#[test]
+fn condition_failures_do_not_enter_catch() {
+    let out = path("catch-cond");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "{{ if false; then echo bad; fi; false && echo no; ! true; \
+           echo ok > {out}; }} catch e {{ echo caught >> {out}; }}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "ok\n");
+}
+
+#[test]
+fn nested_catch_and_always_on_return() {
+    let out = path("catch-nested");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "f() {{ {{ {{ false; }} catch e {{ echo inner > {out}; }}; return 5; }} \
+         always {{ echo cleanup >> {out}; }}; }}; \
+         f; echo f=$? >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "inner\ncleanup\nf=5\n");
+}
+
+#[test]
 fn glob_modifiers_filter_sort_and_take() {
     let prefix = format!("/tmp/zrsh-test-{}-glob", std::process::id());
     let a = format!("{}-a.rs", prefix);

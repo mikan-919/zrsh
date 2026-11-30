@@ -70,6 +70,10 @@ pub struct Shell {
     pub positional: Vec<String>,
     pub script: String,
     pub status: i32,
+    /// Dynamic strict mode for `{ ... } catch ... always ...` bodies.
+    pub strict: bool,
+    pub error_cmd: String,
+    pub error_status: i32,
     pub opts: Options,
     pub profile: Profile,
 }
@@ -88,6 +92,9 @@ impl Default for Shell {
             positional: Vec::new(),
             script: String::new(),
             status: 0,
+            strict: false,
+            error_cmd: String::new(),
+            error_status: 0,
             opts: Options::default(),
             profile: Profile::default(),
         }
@@ -101,6 +108,8 @@ pub enum FlowKind {
     Break,
     Continue,
     Return,
+    /// A failure that must jump to the nearest `catch` handler.
+    Catch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,10 +302,14 @@ impl Shell {
                 self.profile.redirects += sub.profile.redirects;
                 self.profile.flows += sub.profile.flows;
                 self.profile.exec_ns += sub.profile.exec_ns;
+                if flow.kind == FlowKind::Catch {
+                    return flow;
+                }
                 let status = match flow.kind {
                     FlowKind::Normal => sub.status,
                     FlowKind::Exit | FlowKind::Return => flow.status,
                     FlowKind::Break | FlowKind::Continue => sub.status,
+                    FlowKind::Catch => unreachable!(),
                 };
                 self.status = status;
                 self.check_errexit(Flow::normal(status), ctx)
@@ -406,7 +419,60 @@ impl Shell {
                 self.functions.insert(name.clone(), body.clone());
                 Flow::normal(0)
             }
-            Stmt::Braced { body } => self.exec_list(body, io, ctx),
+            Stmt::Braced { body, catch, always } => {
+                self.profile.flows += 1;
+                let saved_opts = self.opts.clone();
+                let saved_strict = self.strict;
+                self.opts.nounset = true;
+                self.opts.pipefail = true;
+                self.strict = true;
+                let mut flow = self.exec_list(body, io, ctx);
+                self.opts = saved_opts;
+                self.strict = saved_strict;
+
+                if flow.kind == FlowKind::Catch {
+                    if let Some(handler) = catch {
+                        let mut pushed = false;
+                        if let Some(name) = &handler.var {
+                            let entries = vec![
+                                ("cmd".to_string(), self.error_cmd.clone()),
+                                ("status".to_string(), self.error_status.to_string()),
+                                ("file".to_string(), self.script.clone()),
+                                ("line".to_string(), self.error_line()),
+                            ];
+                            self.local_assocs.push(HashMap::from([(name.clone(), entries)]));
+                            pushed = true;
+                        }
+                        self.strict = saved_strict;
+                        let handled = self.exec_list(&handler.body, io, ctx);
+                        self.strict = saved_strict;
+                        self.status = handled.status;
+                        flow = handled;
+                        if pushed {
+                            self.local_assocs.pop();
+                        }
+                    }
+                }
+
+                if flow.kind != FlowKind::Exit {
+                    if let Some(cleanup) = always {
+                        self.strict = saved_strict;
+                        let done = self.exec_list(cleanup, io, ctx);
+                        self.strict = saved_strict;
+                        if done.kind == FlowKind::Exit {
+                            return done;
+                        }
+                        if done.kind == FlowKind::Catch {
+                            return done;
+                        }
+                        if flow.kind == FlowKind::Normal {
+                            flow = done;
+                        }
+                    }
+                }
+                self.status = flow.status;
+                flow
+            }
         }
     }
 
@@ -425,6 +491,7 @@ impl Shell {
                 (Some(read), Some(write))
             }).collect();
         let mut children: Vec<Option<Child>> = Vec::with_capacity(n);
+        let mut stage_status: Vec<i32> = Vec::with_capacity(n);
         for (i, cmd) in cmds.iter().enumerate() {
             let stage = Io {
                 stdin: if i == 0 {
@@ -446,6 +513,7 @@ impl Shell {
             if i + 1 < n {
                 pipes[i].1 = None;
             }
+            stage_status.push(prepared.flow.status);
             children.push(prepared.child);
             if prepared.flow.kind != FlowKind::Normal {
                 for c in children.iter_mut().flatten() {
@@ -454,19 +522,21 @@ impl Shell {
                 return prepared.flow;
             }
         }
-        let mut status = self.status;
         for (i, child) in children.iter_mut().enumerate() {
             if let Some(c) = child {
-                match c.wait() {
-                    Ok(s) => {
-                        if i + 1 == n || self.opts.pipefail {
-                            status = s.code().unwrap_or(1);
-                        }
-                    }
-                    Err(_) => status = 1,
-                }
+                stage_status[i] = match c.wait() {
+                    Ok(s) => s.code().unwrap_or(1),
+                    Err(_) => 1,
+                };
             }
         }
+        // POSIX: without pipefail only the last stage decides. With pipefail,
+        // the rightmost non-zero stage decides (zsh-compatible with §2).
+        let status = if self.opts.pipefail {
+            stage_status.iter().rev().find(|&&s| s != 0).copied().unwrap_or(0)
+        } else {
+            stage_status[n - 1]
+        };
         self.status = status;
         let flow = Flow::normal(status);
         self.check_errexit(flow, ctx)
@@ -490,12 +560,31 @@ impl Shell {
         self.check_errexit(flow, ctx)
     }
 
-    fn check_errexit(&self, flow: Flow, ctx: &ExecCtx) -> Flow {
-        if self.opts.errexit && !ctx.suppress_errexit && flow.status != 0 {
-            Flow { kind: FlowKind::Exit, status: flow.status }
-        } else {
-            flow
+    fn check_errexit(&mut self, flow: Flow, ctx: &ExecCtx) -> Flow {
+        if flow.kind != FlowKind::Normal {
+            return flow;
         }
+        if !ctx.suppress_errexit && flow.status != 0 {
+            if self.strict {
+                self.error_status = flow.status;
+                return Flow { kind: FlowKind::Catch, status: flow.status };
+            }
+            if self.opts.errexit {
+                return Flow { kind: FlowKind::Exit, status: flow.status };
+            }
+        }
+        flow
+    }
+
+    /// Best-effort line number: the first occurrence of the failing command
+    /// text in the source script (AST nodes do not carry positions).
+    fn error_line(&self) -> String {
+        let pos = if self.error_cmd.is_empty() {
+            0
+        } else {
+            self.script.find(&self.error_cmd).unwrap_or(0)
+        };
+        (self.script[..pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string()
     }
 
     fn dup_output(&self, src: u8, target: &str, io: &mut Io) -> Result<(), String> {
@@ -538,6 +627,9 @@ impl Shell {
     /// spawn an external command. External children are returned un-waited so
     /// pipelines can start every stage before blocking on any of them.
     fn prepare_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Prepared {
+        if !cmd.words.is_empty() {
+            self.error_cmd = cmd.words.iter().map(|w| w.raw.clone()).collect::<Vec<_>>().join(" ");
+        }
         if cmd.words.len() == 1 {
             if let Some((name, assoc, items)) = array_literal_parts(&cmd.words[0].raw) {
                 self.profile.commands += 1;
@@ -623,6 +715,13 @@ impl Shell {
             self.local_assocs.pop();
             self.positional = saved_positional;
             self.status = flow.status;
+            // `return` ends the function; it must not escape to the caller's
+            // statement list. Catches and loop controls keep propagating.
+            let flow = if flow.kind == FlowKind::Return {
+                Flow::normal(flow.status)
+            } else {
+                flow
+            };
             return Prepared { flow, child: None };
         }
         if is_builtin(&name) {
