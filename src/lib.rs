@@ -1,7 +1,9 @@
-//! zrsh — POSIX.1-2024 shell (skeleton).
+//! zrsh — POSIX.1-2024 shell (first execution slice).
 
 pub mod ast;
+pub mod exec;
 pub mod parser;
 
-pub use parser::parse;
 pub use ast::{Program, Stmt};
+pub use exec::{Flow, FlowKind, Options, Profile, Shell};
+pub use parser::parse;

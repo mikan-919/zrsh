@@ -1,7 +1,89 @@
 # zrsh
 
-POSIX.1-2024準拠シェル。Rustで実装する。
+POSIX.1-2024 を目指す Rust 製シェル。現在は `spec/spec.md` v0.2 に基づく
+**最初の実行スライス** まで実装済みです。
 
-- 軸は正しさ：POSIX 仕様を誰よりも正確に実装する
-- 気持ちよさと安全構文は対話層に載せる
-- 設計仕様書：`spec/spec.md`
+## ビルドと実行
+
+```sh
+cargo build --release
+target/release/zrsh script.sh ARG...
+target/release/zrsh -c 'echo hello'
+target/release/zrsh --parse-only script.sh   # パースだけ
+target/release/zrsh --profile -c 'echo hi'   # プロファイルを stderr に出力
+ZRSH_PROFILE=1 target/release/zrsh script.sh  # 環境変数でも有効
+```
+
+## プロファイラ
+
+`--profile`（または `ZRSH_PROFILE=1`）で以下を stderr に出力します。
+
+- parse / exec の所要時間（マイクロ秒）
+- 実行したコマンド数、組み込み数、fork 数、展開回数、リダイレクト回数、制御構文数
+
+パーサ単体のマイクロベンチ:
+
+```sh
+cargo run --release --example bench_parse 500
+```
+
+## ベンチマーク
+
+`hyperfine` が必要です。`dash` は `PATH` または Nix store から自動検出し、
+見つからない場合は比較から除外します。
+
+```sh
+benches/run.sh                 # 既定: warmup 2 / runs 20
+benches/run.sh --runs 50 --warmup 5
+```
+
+比較対象: zrsh / dash / bash / zsh。測定項目は起動（`:`）、パースのみ
+（`--parse-only` と `sh -n`）、組み込みループ、パイプライン、外部コマンドの
+fork です。結果は `benches/results-*.md` に出力されます（git 管理外）。
+
+3 runs の予備測定による平均（参考値、環境依存）:
+
+| 項目 | zrsh | dash | bash | zsh |
+| --- | --- | --- | --- | --- |
+| 起動 | 1.2 ms | 1.1 ms | 2.7 ms | 85.8 ms |
+| パースのみ | 0.81 ms | 0.89 ms | 2.23 ms | 2.66 ms |
+| 組み込みループ | 6.5 ms | 2.3 ms | 4.6 ms | 106 ms |
+| パイプライン | 4.9 ms | 104.8 ms | 91.3 ms | 316 ms |
+| 外部 fork | 52.4 ms | 43.9 ms | 109.9 ms | 173.8 ms |
+
+起動・パースは dash と同等以上だが、組み込みループと fork はまだ dash より
+遅い（仕様の原則2「速さも正しさの一部」は未達）。
+
+## 実装済みの範囲
+
+- トークナイズ + パース: 単純コマンド、パイプ、`if`/`elif`/`else`、`while`、
+  `for var in ...`、`case`（`;;` / `;&`）、`name() { ... }` 関数、`{ ... }`、
+  リダイレクト（`<`, `>`, `>>`, `<<`）、コメント、`${...}` / `$(...)` /
+  `$((...))` を語内で保持
+- 実行: 変数・位置パラメータ展開、コマンド置換、算術展開、フィールド分割、
+  パス名展開、パイプ、リダイレクト、here-doc、制御構文、関数、動的スコープの
+  `local`
+- 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
+  `return`, `break`, `continue`, `set`, `shift`, `export`, `readonly`,
+  `local`, `unset`, `read`, `test`, `[`, `eval`, `type`, `command`, `trap`,
+  `umask`, `times`, `wait`, `ulimit`（後者 5 つは no-op）
+- `set -e`, `set -u`, `set -f`, `set -x`, `set -o pipefail`
+
+## 既知の制限（仕様との差分）
+
+仕様書の全範囲はまだ実装していません。以下は明示的に未対応／簡略化です。
+
+- `&&`, `||`, `!`, グループコマンド `( ... )` は構文エラー（初期スケルトン方針）
+- `2>&1` のような fd 複製、動的な fd 番号は未対応（`2>file` は可）
+- 配列・連想配列、メソッド呼び出し、グロブ修飾子は未実装（仕様 §3-5）
+- `{ ... } catch ... always ...` は未実装（仕様 §7）
+- `trap` / `umask` / `times` / `wait` / `ulimit` は no-op
+- 予約語（`if`, `done`, `fi` 等）をコマンド引数に置けない
+- `"$@"` は単一文字列に結合される（複数語展開にならない）
+- 代入値のグロブ抑制や IFS の詳細、動的スコープの厳密な再現は未完了
+- パイプライン中間要素が組み込み関数の場合、大量出力でデッドロックする可能性
+- `echo` は `-n` とバックスラッシュ解釈のみ（仕様の dash 方式に合わせた簡略版）
+- パイプラインは外部コマンドを並列に起動するが、`pipefail` の終了コード選択は
+  右端優先の簡略実装
+
+POSIX 適合テスト基盤（仕様 §8）はこれからの作業です。

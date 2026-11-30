@@ -16,6 +16,8 @@ pub enum Tok {
     Word(Word),
     Op(String),
     Nl,
+    /// Here-document body that follows the delimiter word emitted for `<<`.
+    HereDoc(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,7 +140,7 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
         }
         if c == '<' {
             if i + 1 < n && chars[i + 1] == '<' {
-                // here-doc: emit `<<`, a delimiter word; the body is skipped
+                // here-doc: emit `<<`, a delimiter word, then a HereDoc token with the body
                 tokens.push(Tok::Op("<<".into()));
                 i += 2;
                 while i < n && (chars[i] == ' ' || chars[i] == '\t') {
@@ -153,7 +155,21 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                     raw: delim.clone(),
                     quoted: QuoteKind::Unquoted,
                 }));
-                // skip the body lines until we reach the delimiter line
+                // The here-doc body starts on the line *after* the command
+                // line. Tokenize any redirects that follow `<<DELIM` on that
+                // line first, then scan the body from the next newline.
+                let mut eol = i;
+                while eol < n && chars[eol] != '\n' {
+                    eol += 1;
+                }
+                let rest_of_line: String = chars[i..eol].iter().collect();
+                let trailing_tokens = if rest_of_line.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    token_stream(&rest_of_line)
+                };
+                i = eol;
+                let mut body = String::new();
                 while i < n {
                     if chars[i] == '\n' {
                         i += 1;
@@ -167,11 +183,17 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                             i = k + 1;
                             break;
                         }
-                        i = k + 1;
+                        body.push_str(&line);
+                        body.push('\n');
+                        // Leave the cursor on the newline before the next
+                        // line so the next iteration reads that line as well.
+                        i = k;
                         continue;
                     }
                     i += 1;
                 }
+                tokens.push(Tok::HereDoc(body));
+                tokens.extend(trailing_tokens);
                 continue;
             }
             tokens.push(Tok::Op("<".into()));
@@ -202,6 +224,9 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             i += 1;
         }
         let mut mixed = false;
+        // Nesting depth of `${...}`, `$(...)` and `$((...))` inside this word.
+        // POSIX substitutions are part of a word, not control operators.
+        let mut subst = 0u32;
         while i < n {
             let ch = chars[i];
             if quote == Some(QuoteKind::Single) {
@@ -235,7 +260,25 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 i += 1;
                 continue;
             }
-            // unquoted mode
+            // unquoted mode: substitutions are scanned before delimiters so
+            // spaces and operators inside `$(...)` stay part of the word.
+            if ch == '$' && matches!(chars.get(i + 1), Some('(' | '{')) {
+                raw.push(ch);
+                raw.push(chars[i + 1]);
+                i += 2;
+                subst += 1;
+                continue;
+            }
+            if subst > 0 {
+                match ch {
+                    '(' | '{' => subst += 1,
+                    ')' | '}' if subst > 0 => subst -= 1,
+                    _ => {}
+                }
+                raw.push(ch);
+                i += 1;
+                continue;
+            }
             if ch == ' ' || ch == '\t' || ch == '\n' {
                 break;
             }
@@ -637,10 +680,20 @@ impl Parser {
                         self.next();
                         if let Some(Tok::Word(d)) = self.peek().cloned() {
                             self.next();
+                            let body = match self.peek().cloned() {
+                                Some(Tok::HereDoc(body)) => {
+                                    self.next();
+                                    body
+                                }
+                                _ => String::new(),
+                            };
                             redirects.push(Redirect {
                                 descriptor: None,
                                 op: RedirectOp::InputHereDoc,
-                                target: RedirectTarget::HereDoc(d.raw.clone()),
+                                target: RedirectTarget::HereDoc {
+                                    delim: d.raw.clone(),
+                                    body,
+                                },
                             });
                             continue;
                         } else {

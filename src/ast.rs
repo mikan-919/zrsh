@@ -25,7 +25,7 @@ pub enum RedirectOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedirectTarget {
     Word(String),
-    HereDoc(String),
+    HereDoc { delim: String, body: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]

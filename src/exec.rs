@@ -1,0 +1,1513 @@
+//! POSIX execution engine (first slice) and lightweight profiler.
+//!
+//! This module executes the AST produced by [`crate::parser`]. It covers
+//! simple commands, pipelines, control flow, functions, redirections, the
+//! common POSIX builtins, parameter/command/arithmetic expansion, field
+//! splitting and pathname expansion. See `README`/spec for the known gaps.
+
+use crate::ast::{
+    Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
+};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::io::IntoRawFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::time::Instant;
+
+#[derive(Default, Clone, Debug)]
+pub struct Options {
+    pub errexit: bool,
+    pub nounset: bool,
+    pub noglob: bool,
+    pub xtrace: bool,
+    pub pipefail: bool,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Profile {
+    pub commands: u64,
+    pub builtins: u64,
+    pub forks: u64,
+    pub expansions: u64,
+    pub redirects: u64,
+    pub flows: u64,
+    pub parse_ns: u128,
+    pub exec_ns: u128,
+}
+
+impl Profile {
+    /// Human-readable counter/phase report used by `zrsh --profile`.
+    pub fn report(&self) -> String {
+        let mut out = String::from("zrsh profile\n");
+        out.push_str(&format!("  parse:      {:>9} us\n", self.parse_ns / 1_000));
+        out.push_str(&format!("  exec:       {:>9} us\n", self.exec_ns / 1_000));
+        out.push_str(&format!("  commands:   {:>9}\n", self.commands));
+        out.push_str(&format!("  builtins:   {:>9}\n", self.builtins));
+        out.push_str(&format!("  forks:      {:>9}\n", self.forks));
+        out.push_str(&format!("  expansions: {:>9}\n", self.expansions));
+        out.push_str(&format!("  redirects:  {:>9}\n", self.redirects));
+        out.push_str(&format!("  flow stmts: {:>9}\n", self.flows));
+        out
+    }
+}
+
+#[derive(Clone)]
+pub struct Shell {
+    pub globals: HashMap<String, String>,
+    pub locals: Vec<HashMap<String, String>>,
+    pub exported: HashSet<String>,
+    pub functions: HashMap<String, Vec<Stmt>>,
+    pub positional: Vec<String>,
+    pub script: String,
+    pub status: i32,
+    pub opts: Options,
+    pub profile: Profile,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Shell {
+            globals: HashMap::new(),
+            locals: Vec::new(),
+            exported: HashSet::new(),
+            functions: HashMap::new(),
+            positional: Vec::new(),
+            script: String::new(),
+            status: 0,
+            opts: Options::default(),
+            profile: Profile::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlowKind {
+    Normal,
+    Exit,
+    Break,
+    Continue,
+    Return,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Flow {
+    pub kind: FlowKind,
+    pub status: i32,
+}
+
+impl Flow {
+    fn normal(status: i32) -> Self {
+        Flow { kind: FlowKind::Normal, status }
+    }
+}
+
+type Capture = Rc<RefCell<Vec<u8>>>;
+
+enum InputStream {
+    Inherit,
+    File(File),
+    Pipe(UnixStream),
+    Bytes(Cursor<Vec<u8>>),
+}
+
+enum OutputStream {
+    Inherit,
+    File(File),
+    Pipe(UnixStream),
+    Capture(Capture),
+}
+
+impl Clone for InputStream {
+    fn clone(&self) -> Self {
+        match self {
+            InputStream::Inherit => InputStream::Inherit,
+            InputStream::File(f) => InputStream::File(f.try_clone().expect("clone file")),
+            InputStream::Pipe(s) => InputStream::Pipe(s.try_clone().expect("clone pipe")),
+            InputStream::Bytes(c) => InputStream::Bytes(c.clone()),
+        }
+    }
+}
+
+impl Clone for OutputStream {
+    fn clone(&self) -> Self {
+        match self {
+            OutputStream::Inherit => OutputStream::Inherit,
+            OutputStream::File(f) => OutputStream::File(f.try_clone().expect("clone file")),
+            OutputStream::Pipe(s) => OutputStream::Pipe(s.try_clone().expect("clone pipe")),
+            OutputStream::Capture(buf) => OutputStream::Capture(buf.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Io {
+    stdin: InputStream,
+    stdout: OutputStream,
+    stderr: OutputStream,
+}
+
+impl Default for Io {
+    fn default() -> Self {
+        Io {
+            stdin: InputStream::Inherit,
+            stdout: OutputStream::Inherit,
+            stderr: OutputStream::Inherit,
+        }
+    }
+}
+
+impl From<UnixStream> for InputStream {
+    fn from(stream: UnixStream) -> Self {
+        InputStream::Pipe(stream)
+    }
+}
+
+impl From<UnixStream> for OutputStream {
+    fn from(stream: UnixStream) -> Self {
+        OutputStream::Pipe(stream)
+    }
+}
+
+fn stream_stdio(stream: &UnixStream) -> Stdio {
+    let fd = stream.try_clone().expect("clone pipe").into_raw_fd();
+    Stdio::from(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn out_stdio(stream: &OutputStream) -> Stdio {
+    match stream {
+        OutputStream::Inherit => Stdio::inherit(),
+        OutputStream::File(f) => Stdio::from(f.try_clone().expect("clone output file")),
+        OutputStream::Pipe(s) => stream_stdio(s),
+        OutputStream::Capture(_) => Stdio::piped(),
+    }
+}
+
+struct ExecCtx {
+    suppress_errexit: bool,
+    in_function: bool,
+}
+
+struct Prepared {
+    flow: Flow,
+    child: Option<Child>,
+}
+
+impl Prepared {
+    fn normal(status: i32) -> Self {
+        Prepared { flow: Flow::normal(status), child: None }
+    }
+}
+
+impl Shell {
+    /// Run a parsed program. Returns the script exit status.
+    pub fn run(&mut self, program: &Program, script_args: &[String]) -> i32 {
+        self.positional = script_args.to_vec();
+        let started = Instant::now();
+        let io = Io::default();
+        let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+        let flow = self.exec_list(&program.stmts, &io, &mut ctx);
+        self.profile.exec_ns = started.elapsed().as_nanos();
+        match flow.kind {
+            FlowKind::Exit => flow.status,
+            _ => self.status,
+        }
+    }
+
+    fn exec_list(&mut self, stmts: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
+        let mut flow = Flow::normal(self.status);
+        for stmt in stmts {
+            flow = self.exec_stmt(stmt, io, ctx);
+            if flow.kind != FlowKind::Normal {
+                return flow;
+            }
+        }
+        flow
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt, io: &Io, ctx: &mut ExecCtx) -> Flow {
+        match stmt {
+            Stmt::Simple(cmd) => self.exec_simple(cmd, io, ctx),
+            Stmt::Pipeline(cmds) => self.exec_pipeline(cmds, io, ctx),
+            Stmt::If { cond, then_body, elif, else_body } => {
+                self.profile.flows += 1;
+                let saved = ctx.suppress_errexit;
+                ctx.suppress_errexit = true;
+                let flow = self.exec_list(cond, io, ctx);
+                ctx.suppress_errexit = saved;
+                if flow.kind != FlowKind::Normal {
+                    return flow;
+                }
+                if self.status == 0 {
+                    return self.exec_list(then_body, io, ctx);
+                }
+                for (c, b) in elif {
+                    ctx.suppress_errexit = true;
+                    let flow = self.exec_list(c, io, ctx);
+                    ctx.suppress_errexit = saved;
+                    if flow.kind != FlowKind::Normal {
+                        return flow;
+                    }
+                    if self.status == 0 {
+                        return self.exec_list(b, io, ctx);
+                    }
+                }
+                match else_body {
+                    Some(b) => self.exec_list(b, io, ctx),
+                    None => Flow::normal(0),
+                }
+            }
+            Stmt::While { cond, body } => {
+                self.profile.flows += 1;
+                let saved = ctx.suppress_errexit;
+                let mut last_status = 0;
+                loop {
+                    ctx.suppress_errexit = true;
+                    let flow = self.exec_list(cond.as_deref().unwrap_or(&[]), io, ctx);
+                    ctx.suppress_errexit = saved;
+                    if flow.kind != FlowKind::Normal {
+                        return flow;
+                    }
+                    if self.status != 0 {
+                        break;
+                    }
+                    let body_flow = self.exec_list(body, io, ctx);
+                    match body_flow.kind {
+                        FlowKind::Normal => last_status = body_flow.status,
+                        FlowKind::Break => break,
+                        FlowKind::Continue => continue,
+                        other => {
+                            return Flow { kind: other, status: body_flow.status };
+                        }
+                    }
+                }
+                self.status = last_status;
+                Flow::normal(last_status)
+            }
+            Stmt::For { var, list, body } => {
+                self.profile.flows += 1;
+                let items: Vec<String> = match list {
+                    Some(words) => {
+                        let mut all = Vec::new();
+                        for w in words {
+                            match self.expand_word(w) {
+                                Ok(mut v) => all.append(&mut v),
+                                Err(e) => {
+                                    self.error(&e, io);
+                                    return Flow::normal(1);
+                                }
+                            }
+                        }
+                        all
+                    }
+                    None => self.positional.clone(),
+                };
+                let mut last_status = 0;
+                for item in items {
+                    self.set_var(var, item);
+                    let body_flow = self.exec_list(body, io, ctx);
+                    match body_flow.kind {
+                        FlowKind::Normal => last_status = body_flow.status,
+                        FlowKind::Break => break,
+                        FlowKind::Continue => continue,
+                        other => return Flow { kind: other, status: body_flow.status },
+                    }
+                }
+                self.status = last_status;
+                Flow::normal(last_status)
+            }
+            Stmt::Case { word, items, other } => {
+                self.profile.flows += 1;
+                let w = Word { raw: word.clone(), quoted: QuoteKind::Unquoted };
+                let value = self.expand_word(&w).unwrap_or_default().join(" ");
+                for (patterns, body) in items {
+                    if patterns.iter().any(|p| glob_match(p, &value)) {
+                        return self.exec_list(body, io, ctx);
+                    }
+                }
+                match other {
+                    Some(b) => self.exec_list(b, io, ctx),
+                    None => Flow::normal(0),
+                }
+            }
+            Stmt::FunctionDef { name, body } => {
+                self.functions.insert(name.clone(), body.clone());
+                Flow::normal(0)
+            }
+            Stmt::Braced { body } => self.exec_list(body, io, ctx),
+        }
+    }
+
+    fn exec_pipeline(&mut self, cmds: &[SimpleCommand], io: &Io, ctx: &mut ExecCtx) -> Flow {
+        if cmds.len() == 1 {
+            return self.exec_simple(&cmds[0], io, ctx);
+        }
+        self.profile.flows += 1;
+        let n = cmds.len();
+        let mut pipes: Vec<(UnixStream, UnixStream)> = Vec::with_capacity(n - 1);
+        for _ in 0..n - 1 {
+            pipes.push(UnixStream::pair().expect("create pipe"));
+        }
+        let mut children: Vec<Option<Child>> = Vec::with_capacity(n);
+        for (i, cmd) in cmds.iter().enumerate() {
+            let stage = Io {
+                stdin: if i == 0 { io.stdin.clone() } else { pipes[i - 1].0.try_clone().unwrap().into() },
+                stdout: if i + 1 == n { io.stdout.clone() } else { pipes[i].1.try_clone().unwrap().into() },
+                stderr: io.stderr.clone(),
+            };
+            let prepared = self.prepare_simple(cmd, &stage, ctx);
+            children.push(prepared.child);
+            if prepared.flow.kind != FlowKind::Normal {
+                for c in children.iter_mut().flatten() {
+                    let _ = c.wait();
+                }
+                return prepared.flow;
+            }
+        }
+        let mut status = self.status;
+        for (i, child) in children.iter_mut().enumerate() {
+            if let Some(c) = child {
+                match c.wait() {
+                    Ok(s) => {
+                        if i + 1 == n || self.opts.pipefail {
+                            status = s.code().unwrap_or(1);
+                        }
+                    }
+                    Err(_) => status = 1,
+                }
+            }
+        }
+        self.status = status;
+        let flow = Flow::normal(status);
+        self.check_errexit(flow, ctx)
+    }
+
+    fn exec_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Flow {
+        let prepared = self.prepare_simple(cmd, io, ctx);
+        let mut flow = prepared.flow;
+        if let Some(child) = prepared.child {
+            match child.wait_with_output() {
+                Ok(out) => {
+                    if let OutputStream::Capture(buf) = &io.stdout {
+                        buf.borrow_mut().extend_from_slice(&out.stdout);
+                    }
+                    flow = Flow::normal(out.status.code().unwrap_or(1));
+                }
+                Err(_) => flow = Flow::normal(1),
+            }
+        }
+        self.status = flow.status;
+        self.check_errexit(flow, ctx)
+    }
+
+    fn check_errexit(&self, flow: Flow, ctx: &ExecCtx) -> Flow {
+        if self.opts.errexit && !ctx.suppress_errexit && flow.status != 0 {
+            Flow { kind: FlowKind::Exit, status: flow.status }
+        } else {
+            flow
+        }
+    }
+
+    /// Expand words, apply redirections and either run a builtin/function or
+    /// spawn an external command. External children are returned un-waited so
+    /// pipelines can start every stage before blocking on any of them.
+    fn prepare_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Prepared {
+        let mut assignments: Vec<(String, String)> = Vec::new();
+        let mut words: Vec<String> = Vec::new();
+        let mut saw_command = false;
+        for w in &cmd.words {
+            if !saw_command && is_assignment_word(w) {
+                match assignment_parts(w) {
+                    Ok((k, v)) => {
+                        let expanded = self.expand_text(&v, w.quoted).unwrap_or_default().join("");
+                        assignments.push((k, expanded));
+                        continue;
+                    }
+                    Err(e) => {
+                        self.error(&e, io);
+                        return Prepared::normal(1);
+                    }
+                }
+            }
+            saw_command = true;
+            match self.expand_word(w) {
+                Ok(mut v) => words.append(&mut v),
+                Err(e) => {
+                    self.error(&e, io);
+                    return Prepared::normal(1);
+                }
+            }
+        }
+        self.profile.commands += 1;
+        if self.opts.xtrace && !words.is_empty() {
+            self.error(&format!("+ {}", words.join(" ")), io);
+        }
+        let mut cmd_io = io.clone();
+        if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
+            return Prepared { flow, child: None };
+        }
+        if words.is_empty() {
+            for (k, v) in assignments {
+                self.set_var(&k, v);
+            }
+            return Prepared::normal(0);
+        }
+        let name = words[0].clone();
+        let args = &words[1..];
+        if let Some(body) = self.functions.get(&name).cloned() {
+            let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
+            self.locals.push(HashMap::new());
+            for (k, v) in &assignments {
+                self.set_var(k, v.clone());
+            }
+            let saved = ctx.in_function;
+            ctx.in_function = true;
+            let flow = self.exec_list(&body, &cmd_io, ctx);
+            ctx.in_function = saved;
+            self.locals.pop();
+            self.positional = saved_positional;
+            self.status = flow.status;
+            return Prepared { flow, child: None };
+        }
+        if is_builtin(&name) {
+            self.profile.builtins += 1;
+            for (k, v) in assignments {
+                self.set_var(&k, v);
+            }
+            let flow = self.builtin(&name, args, &cmd_io);
+            self.status = flow.status;
+            return Prepared { flow, child: None };
+        }
+        match self.spawn_external(&words, &assignments, &cmd_io) {
+            Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
+            Err(e) => {
+                self.error(&e, &cmd_io);
+                Prepared::normal(127)
+            }
+        }
+    }
+
+    fn apply_redirects(&mut self, redirects: &[Redirect], io: &mut Io) -> Option<Flow> {
+        for r in redirects {
+            self.profile.redirects += 1;
+            let target = match &r.target {
+                RedirectTarget::Word(w) => w.clone(),
+                RedirectTarget::HereDoc { body, .. } => body.clone(),
+            };
+            match r.op {
+                RedirectOp::Input => match File::open(&target) {
+                    Ok(f) => io.stdin = InputStream::File(f),
+                    Err(e) => {
+                        self.error(&format!("cannot open {}: {}", target, e), io);
+                        return Some(Flow::normal(1));
+                    }
+                },
+                RedirectOp::Output | RedirectOp::Append => {
+                    let res = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .append(r.op == RedirectOp::Append)
+                        .truncate(r.op != RedirectOp::Append)
+                        .open(&target);
+                    match res {
+                        Ok(f) => {
+                            if r.descriptor == Some(2) {
+                                io.stderr = OutputStream::File(f);
+                            } else {
+                                io.stdout = OutputStream::File(f);
+                            }
+                        }
+                        Err(e) => {
+                            self.error(&format!("cannot open {}: {}", target, e), io);
+                            return Some(Flow::normal(1));
+                        }
+                    }
+                }
+                RedirectOp::InputHereDoc => {
+                    io.stdin = InputStream::Bytes(Cursor::new(target.into_bytes()));
+                }
+            }
+        }
+        None
+    }
+
+    fn spawn_external(
+        &mut self,
+        words: &[String],
+        assignments: &[(String, String)],
+        io: &Io,
+    ) -> Result<Child, String> {
+        let mut cmd = Command::new(&words[0]);
+        cmd.args(&words[1..]);
+        for (k, v) in self.env_vars() {
+            cmd.env(k, v);
+        }
+        for (k, v) in assignments {
+            cmd.env(k, v);
+        }
+        match &io.stdin {
+            InputStream::Inherit => cmd.stdin(Stdio::inherit()),
+            InputStream::File(f) => cmd.stdin(Stdio::from(f.try_clone().map_err(|e| e.to_string())?)),
+            InputStream::Pipe(s) => cmd.stdin(stream_stdio(s)),
+            InputStream::Bytes(_) => cmd.stdin(Stdio::piped()),
+        };
+        cmd.stdout(out_stdio(&io.stdout));
+        cmd.stderr(out_stdio(&io.stderr));
+        let mut child = cmd.spawn().map_err(|e| format!("{}: {}", words[0], e))?;
+        self.profile.forks += 1;
+        if let InputStream::Bytes(data) = &io.stdin {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&data.clone().into_inner());
+            }
+        }
+        Ok(child)
+    }
+
+    fn env_vars(&self) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        for k in &self.exported {
+            if let Some(v) = self.var(k) {
+                if let Some(pair) = env.iter_mut().find(|(ek, _)| ek == k) {
+                    pair.1 = v;
+                } else {
+                    env.push((k.clone(), v));
+                }
+            }
+        }
+        env
+    }
+
+    pub fn var(&self, name: &str) -> Option<String> {
+        for frame in self.locals.iter().rev() {
+            if let Some(v) = frame.get(name) {
+                return Some(v.clone());
+            }
+        }
+        if let Some(v) = self.globals.get(name) {
+            return Some(v.clone());
+        }
+        std::env::var(name).ok()
+    }
+
+    pub fn set_var(&mut self, name: &str, value: impl Into<String>) {
+        if let Some(frame) = self.locals.last_mut() {
+            frame.insert(name.to_string(), value.into());
+        } else {
+            self.globals.insert(name.to_string(), value.into());
+        }
+    }
+
+    // ---------- expansion ----------
+
+    fn expand_word(&mut self, word: &Word) -> Result<Vec<String>, String> {
+        self.expand_text(&word.raw, word.quoted)
+    }
+
+    /// Returns fields. Each field keeps whether pathname expansion is allowed.
+    fn expand_text(&mut self, raw: &str, quoted: QuoteKind) -> Result<Vec<String>, String> {
+        self.profile.expansions += 1;
+        let chars: Vec<char> = raw.chars().collect();
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut i = 0;
+        let mut quote: Option<char> = None;
+        let mut literal = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            match quote {
+                Some('\'') => {
+                    if c == '\'' {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::quoted(std::mem::take(&mut literal)));
+                        }
+                        quote = None;
+                    } else {
+                        literal.push(c);
+                    }
+                    i += 1;
+                }
+                Some('"') => {
+                    if c == '"' {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::quoted(std::mem::take(&mut literal)));
+                        }
+                        quote = None;
+                        i += 1;
+                    } else if c == '\\'
+                        && matches!(chars.get(i + 1), Some('$' | '`' | '"' | '\\' | '\n'))
+                    {
+                        if chars[i + 1] != '\n' {
+                            literal.push(chars[i + 1]);
+                        }
+                        i += 2;
+                    } else if c == '$' {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::quoted(std::mem::take(&mut literal)));
+                        }
+                        let (text, next) = self.expand_dollar(&chars, i + 1)?;
+                        pieces.push(Piece::quoted(text));
+                        i = next;
+                    } else if c == '`' {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::quoted(std::mem::take(&mut literal)));
+                        }
+                        let end = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1).unwrap_or(chars.len());
+                        let src: String = chars[i + 1..end].iter().collect();
+                        pieces.push(Piece::quoted(self.command_substitution(&src)));
+                        i = end + 1;
+                    } else {
+                        literal.push(c);
+                        i += 1;
+                    }
+                }
+                _ => match c {
+                    '\'' | '"' => {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::literal(std::mem::take(&mut literal)));
+                        }
+                        quote = Some(c);
+                        i += 1;
+                    }
+                    '\\' if i + 1 < chars.len() => {
+                        literal.push(chars[i + 1]);
+                        i += 2;
+                    }
+                    '$' => {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::literal(std::mem::take(&mut literal)));
+                        }
+                        let (text, next) = self.expand_dollar(&chars, i + 1)?;
+                        pieces.push(Piece::expansion(text));
+                        i = next;
+                    }
+                    '`' => {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::literal(std::mem::take(&mut literal)));
+                        }
+                        let end = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1).unwrap_or(chars.len());
+                        let src: String = chars[i + 1..end].iter().collect();
+                        pieces.push(Piece::expansion(self.command_substitution(&src)));
+                        i = end + 1;
+                    }
+                    _ => {
+                        literal.push(c);
+                        i += 1;
+                    }
+                },
+            }
+        }
+        if !literal.is_empty() {
+            pieces.push(if quote == Some('\'') || quote == Some('"') {
+                Piece::quoted(literal)
+            } else {
+                Piece::literal(literal)
+            });
+        }
+        let fields = split_fields(&pieces, &self.var("IFS").unwrap_or_else(|| " \t\n".into()));
+        if self.opts.noglob || quoted == QuoteKind::Single {
+            return Ok(fields.into_iter().map(|f| f.text).collect());
+        }
+        let mut out = Vec::new();
+        for f in fields {
+            if f.glob && contains_glob(&f.text) {
+                out.extend(glob_expand(&f.text));
+            } else {
+                out.push(f.text);
+            }
+        }
+        Ok(out)
+    }
+
+    fn expand_dollar(&mut self, chars: &[char], start: usize) -> Result<(String, usize), String> {
+        if start >= chars.len() {
+            return Ok(("$".into(), start));
+        }
+        match chars[start] {
+            '{' => {
+                let mut end = start + 1;
+                let mut depth = 1;
+                while end < chars.len() && depth > 0 {
+                    if chars[end] == '{' {
+                        depth += 1;
+                    } else if chars[end] == '}' {
+                        depth -= 1;
+                    }
+                    end += 1;
+                }
+                if depth != 0 {
+                    return Err("unmatched '{'".into());
+                }
+                let inner: String = chars[start + 1..end - 1].iter().collect();
+                Ok((self.expand_parameter(&inner)?, end))
+            }
+            '(' if chars.get(start + 1) == Some(&'(') => {
+                // `start` points at the first '('; the second '(' must also be
+                // counted, otherwise the first ')' would close the expression.
+                let mut end = start + 1;
+                let mut depth = 1;
+                while end < chars.len() && depth > 0 {
+                    if chars[end] == '(' {
+                        depth += 1;
+                    } else if chars[end] == ')' {
+                        depth -= 1;
+                    }
+                    end += 1;
+                }
+                let expr: String = chars[start + 2..end.saturating_sub(1)].iter().collect();
+                Ok((eval_arith(&expr, self).to_string(), end))
+            }
+            '(' => {
+                let mut end = start + 1;
+                let mut depth = 1;
+                while end < chars.len() && depth > 0 {
+                    if chars[end] == '(' {
+                        depth += 1;
+                    } else if chars[end] == ')' {
+                        depth -= 1;
+                    }
+                    end += 1;
+                }
+                let src: String = chars[start + 1..end.saturating_sub(1)].iter().collect();
+                Ok((self.command_substitution(&src), end))
+            }
+            c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
+                Ok((self.expand_parameter(&c.to_string())?, start + 1))
+            }
+            c if is_name_start(c) => {
+                let mut end = start + 1;
+                while end < chars.len() && is_name_char(chars[end]) {
+                    end += 1;
+                }
+                let name: String = chars[start..end].iter().collect();
+                Ok((self.expand_parameter(&name)?, end))
+            }
+            _ => Ok(("$".into(), start)),
+        }
+    }
+
+    fn expand_parameter(&self, name: &str) -> Result<String, String> {
+        if let Some(rest) = name.strip_prefix('#') {
+            if !rest.is_empty() {
+                return Ok(self.var(rest).unwrap_or_default().chars().count().to_string());
+            }
+        }
+        let value = match name {
+            "?" => self.status.to_string(),
+            "#" => self.positional.len().to_string(),
+            "$" => std::process::id().to_string(),
+            "!" => String::new(),
+            "-" => String::new(),
+            "@" | "*" => self.positional.join(" "),
+            n if n.chars().all(|c| c.is_ascii_digit()) => {
+                let idx: usize = n.parse().unwrap_or(0);
+                if idx == 0 {
+                    self.script.clone()
+                } else {
+                    self.positional.get(idx - 1).cloned().unwrap_or_default()
+                }
+            }
+            n => {
+                let v = self.var(n);
+                if self.opts.nounset && v.is_none() {
+                    return Err(format!("{}: unbound variable", n));
+                }
+                v.unwrap_or_default()
+            }
+        };
+        Ok(value)
+    }
+
+    fn command_substitution(&mut self, src: &str) -> String {
+        let program = match crate::parse(src) {
+            Ok(p) => p,
+            Err(_) => return String::new(),
+        };
+        let buf: Capture = Rc::new(RefCell::new(Vec::new()));
+        let io = Io {
+            stdin: InputStream::Inherit,
+            stdout: OutputStream::Capture(buf.clone()),
+            stderr: OutputStream::Inherit,
+        };
+        let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
+        self.exec_list(&program.stmts, &io, &mut ctx);
+        let mut out = String::from_utf8_lossy(&buf.borrow()).into_owned();
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        out
+    }
+
+    // ---------- builtins ----------
+
+    fn builtin(&mut self, name: &str, args: &[String], io: &Io) -> Flow {
+        match name {
+            ":" | "true" => Flow::normal(0),
+            "false" => Flow::normal(1),
+            "echo" => {
+                let mut newline = true;
+                let mut start = 0;
+                if args.first().map(|s| s.as_str()) == Some("-n") {
+                    newline = false;
+                    start = 1;
+                }
+                let mut out = String::new();
+                for (i, a) in args[start..].iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&expand_escapes(a));
+                }
+                if newline {
+                    out.push('\n');
+                }
+                self.write_out(io, out.as_bytes());
+                Flow::normal(0)
+            }
+            "printf" => {
+                if args.is_empty() {
+                    return Flow::normal(0);
+                }
+                let out = printf_format(&args[0], &args[1..]);
+                self.write_out(io, out.as_bytes());
+                Flow::normal(0)
+            }
+            "cd" => {
+                let dir = args.first().cloned().unwrap_or_else(|| self.var("HOME").unwrap_or_default());
+                match std::env::set_current_dir(&dir) {
+                    Ok(_) => {
+                        self.set_var("PWD", std::env::current_dir().unwrap().to_string_lossy().into_owned());
+                        Flow::normal(0)
+                    }
+                    Err(e) => {
+                        self.error(&format!("cd: {}: {}", dir, e), io);
+                        Flow::normal(1)
+                    }
+                }
+            }
+            "pwd" => {
+                let line = format!("{}\n", std::env::current_dir().unwrap().display());
+                self.write_out(io, line.as_bytes());
+                Flow::normal(0)
+            }
+            "exit" => {
+                let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
+                Flow { kind: FlowKind::Exit, status: code }
+            }
+            "return" => {
+                let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
+                Flow { kind: FlowKind::Return, status: code }
+            }
+            "break" => Flow { kind: FlowKind::Break, status: 0 },
+            "continue" => Flow { kind: FlowKind::Continue, status: 0 },
+            "set" => self.builtin_set(args),
+            "shift" => {
+                let n: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(1);
+                if n > self.positional.len() {
+                    self.error("shift: shift count out of range", io);
+                    Flow::normal(1)
+                } else {
+                    self.positional.drain(0..n);
+                    Flow::normal(0)
+                }
+            }
+            "export" | "readonly" => {
+                for a in args {
+                    let key = a.split('=').next().unwrap_or(a);
+                    if let Some((k, v)) = a.split_once('=') {
+                        self.set_var(k, v);
+                    }
+                    self.exported.insert(key.to_string());
+                }
+                Flow::normal(0)
+            }
+            "local" => {
+                for a in args {
+                    if let Some((k, v)) = a.split_once('=') {
+                        self.set_var(k, v);
+                    } else if self.var(a).is_none() {
+                        self.set_var(a, "");
+                    }
+                }
+                Flow::normal(0)
+            }
+            "unset" => {
+                for a in args {
+                    self.globals.remove(a);
+                    for frame in &mut self.locals {
+                        frame.remove(a);
+                    }
+                    self.exported.remove(a);
+                }
+                Flow::normal(0)
+            }
+            "read" => self.builtin_read(args, io),
+            "test" | "[" => {
+                let mut a = args.to_vec();
+                if name == "[" && a.last().map(|s| s.as_str()) == Some("]") {
+                    a.pop();
+                }
+                Flow::normal(if test_expr(&a, self) { 0 } else { 1 })
+            }
+            "eval" => {
+                let src = args.join(" ");
+                match crate::parse(&src) {
+                    Ok(p) => {
+                        let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+                        self.exec_list(&p.stmts, io, &mut ctx)
+                    }
+                    Err(e) => {
+                        self.error(&format!("eval: {}", e.message), io);
+                        Flow::normal(1)
+                    }
+                }
+            }
+            "type" => {
+                for a in args {
+                    let kind = if is_builtin(a) {
+                        "a shell builtin"
+                    } else if self.functions.contains_key(a) {
+                        "a function"
+                    } else {
+                        "not found"
+                    };
+                    let line = format!("{} is {}\n", a, kind);
+                    self.write_out(io, line.as_bytes());
+                }
+                Flow::normal(0)
+            }
+            "command" => {
+                self.error("command: builtin form only (use an external path)", io);
+                Flow::normal(1)
+            }
+            "trap" | "umask" | "times" | "wait" | "ulimit" => Flow::normal(0),
+            _ => Flow::normal(0),
+        }
+    }
+
+    fn builtin_set(&mut self, args: &[String]) -> Flow {
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--" {
+                self.positional = args[i + 1..].to_vec();
+                return Flow::normal(0);
+            }
+            let enable = !a.starts_with('+');
+            let flag = a.trim_start_matches(['-', '+']);
+            for c in flag.chars() {
+                match c {
+                    'e' => self.opts.errexit = enable,
+                    'u' => self.opts.nounset = enable,
+                    'f' => self.opts.noglob = enable,
+                    'x' => self.opts.xtrace = enable,
+                    'o' => {
+                        i += 1;
+                        if args.get(i).map(|s| s.as_str()) == Some("pipefail") {
+                            self.opts.pipefail = enable;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        Flow::normal(0)
+    }
+
+    fn builtin_read(&mut self, args: &[String], io: &Io) -> Flow {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        let mut input = io.stdin.clone();
+        loop {
+            let n = match &mut input {
+                InputStream::Inherit => io::stdin().read(&mut byte),
+                InputStream::File(f) => f.read(&mut byte),
+                InputStream::Pipe(s) => s.read(&mut byte),
+                InputStream::Bytes(c) => c.read(&mut byte),
+            };
+            match n {
+                Ok(0) => break,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                }
+                Err(_) => return Flow::normal(1),
+            }
+        }
+        let text = String::from_utf8_lossy(&line);
+        let fields: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
+        for (i, name) in args.iter().enumerate() {
+            self.set_var(name, fields.get(i).cloned().unwrap_or_default());
+        }
+        Flow::normal(if fields.len() >= args.len() { 0 } else { 1 })
+    }
+
+    fn write_out(&self, io: &Io, bytes: &[u8]) {
+        match &io.stdout {
+            OutputStream::Inherit => {
+                let _ = io::stdout().write_all(bytes);
+            }
+            OutputStream::File(f) => {
+                let mut f = f.try_clone().expect("clone output file");
+                let _ = f.write_all(bytes);
+            }
+            OutputStream::Pipe(s) => {
+                let mut s = s.try_clone().expect("clone pipe");
+                let _ = s.write_all(bytes);
+            }
+            OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(bytes),
+        }
+    }
+
+    fn error(&self, msg: &str, io: &Io) {
+        let line = format!("zrsh: {}\n", msg);
+        match &io.stderr {
+            OutputStream::Inherit => {
+                let _ = io::stderr().write_all(line.as_bytes());
+            }
+            OutputStream::File(f) => {
+                let mut f = f.try_clone().expect("clone error file");
+                let _ = f.write_all(line.as_bytes());
+            }
+            OutputStream::Pipe(s) => {
+                let mut s = s.try_clone().expect("clone error pipe");
+                let _ = s.write_all(line.as_bytes());
+            }
+            OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(line.as_bytes()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Piece {
+    text: String,
+    split: bool,
+    glob: bool,
+}
+
+impl Piece {
+    fn literal(text: String) -> Self {
+        Piece { text, split: false, glob: true }
+    }
+    fn quoted(text: String) -> Self {
+        Piece { text, split: false, glob: false }
+    }
+    fn expansion(text: String) -> Self {
+        Piece { text, split: true, glob: true }
+    }
+}
+
+#[derive(Clone)]
+struct Field {
+    text: String,
+    glob: bool,
+}
+
+fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
+    let mut fields: Vec<Field> = Vec::new();
+    let mut cur = String::new();
+    let mut glob = false;
+    let mut have = false;
+    let is_ifs = |c: char| ifs.chars().any(|x| x == c);
+    for p in pieces {
+        if !p.split {
+            cur.push_str(&p.text);
+            glob |= p.glob;
+            have = true;
+            continue;
+        }
+        for c in p.text.chars() {
+            if is_ifs(c) {
+                if have {
+                    fields.push(Field { text: std::mem::take(&mut cur), glob });
+                    have = false;
+                    glob = false;
+                }
+            } else {
+                cur.push(c);
+                glob |= p.glob;
+                have = true;
+            }
+        }
+    }
+    if have || !cur.is_empty() {
+        fields.push(Field { text: cur, glob });
+    }
+    fields
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_assignment_word(w: &Word) -> bool {
+    let chars: Vec<char> = w.raw.chars().collect();
+    if chars.is_empty() || !is_name_start(chars[0]) {
+        return false;
+    }
+    let mut i = 1;
+    while i < chars.len() && is_name_char(chars[i]) {
+        i += 1;
+    }
+    i >= 1 && chars.get(i) == Some(&'=')
+}
+
+fn assignment_parts(w: &Word) -> Result<(String, String), String> {
+    let chars: Vec<char> = w.raw.chars().collect();
+    let mut i = 1;
+    while i < chars.len() && is_name_char(chars[i]) {
+        i += 1;
+    }
+    let key: String = chars[..i].iter().collect();
+    let value: String = chars[i + 1..].iter().collect();
+    if value.is_empty() {
+        return Ok((key, value));
+    }
+    Ok((key, value))
+}
+
+fn is_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
+            | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
+            | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command"
+    )
+}
+
+fn expand_escapes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match chars[i + 1] {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'a' => out.push('\x07'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                'v' => out.push('\x0b'),
+                '\\' => out.push('\\'),
+                '0' => {
+                    let mut val = 0u32;
+                    let mut j = i + 2;
+                    while j < chars.len() && j < i + 5 && chars[j].is_digit(8) {
+                        val = val * 8 + chars[j].to_digit(8).unwrap();
+                        j += 1;
+                    }
+                    if let Some(ch) = char::from_u32(val) {
+                        out.push(ch);
+                    }
+                    i = j;
+                    continue;
+                }
+                c => {
+                    out.push('\\');
+                    out.push(c);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn printf_format(fmt: &str, args: &[String]) -> String {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut argi = 0;
+    let mut consumed = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let pair: String = chars[i..i + 2].iter().collect();
+            let e = expand_escapes(&pair);
+            out.push_str(&e);
+            i += 2;
+            continue;
+        }
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < chars.len() && chars[i] == '%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        while i < chars.len() && "+-#0 123456789.*".contains(chars[i]) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let conv = chars[i];
+        i += 1;
+        let arg = args.get(argi).cloned().unwrap_or_default();
+        argi += 1;
+        consumed += 1;
+        match conv {
+            's' => out.push_str(&arg),
+            'c' => out.push(arg.chars().next().unwrap_or('\0')),
+            'd' | 'i' => out.push_str(&arg.parse::<i64>().unwrap_or(0).to_string()),
+            'o' => out.push_str(&format!("{:o}", arg.parse::<i64>().unwrap_or(0))),
+            'x' => out.push_str(&format!("{:x}", arg.parse::<i64>().unwrap_or(0))),
+            'X' => out.push_str(&format!("{:X}", arg.parse::<i64>().unwrap_or(0))),
+            _ => out.push(conv),
+        }
+    }
+    if consumed > 0 && argi < args.len() {
+        out.push_str(&printf_format(fmt, &args[argi..]));
+    }
+    out
+}
+
+fn contains_glob(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+fn glob_expand(pattern: &str) -> Vec<String> {
+    let (dir, base) = match pattern.rfind('/') {
+        Some(i) => (&pattern[..i + 1], &pattern[i + 1..]),
+        None => ("", pattern),
+    };
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && !base.starts_with('.') {
+                continue;
+            }
+            if glob_match(base, &name) {
+                out.push(format!("{}{}", dir, name));
+            }
+        }
+    }
+    out.sort();
+    if out.is_empty() {
+        vec![pattern.to_string()]
+    } else {
+        out
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    fn m(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        match p[0] {
+            '*' => m(&p[1..], t) || (!t.is_empty() && m(p, &t[1..])),
+            '?' => !t.is_empty() && m(&p[1..], &t[1..]),
+            '[' => {
+                if t.is_empty() {
+                    return false;
+                }
+                let mut end = 1;
+                while end < p.len() && p[end] != ']' {
+                    end += 1;
+                }
+                if end >= p.len() {
+                    return p[0] == t[0] && m(&p[1..], &t[1..]);
+                }
+                let neg = matches!(p.get(1), Some('!') | Some('^'));
+                let start = if neg { 2 } else { 1 };
+                let mut hit = false;
+                let mut k = start;
+                while k < end {
+                    if k + 2 < end && p[k + 1] == '-' {
+                        if t[0] >= p[k] && t[0] <= p[k + 2] {
+                            hit = true;
+                        }
+                        k += 3;
+                    } else {
+                        if p[k] == t[0] {
+                            hit = true;
+                        }
+                        k += 1;
+                    }
+                }
+                (hit != neg) && m(&p[end + 1..], &t[1..])
+            }
+            c => !t.is_empty() && c == t[0] && m(&p[1..], &t[1..]),
+        }
+    }
+    m(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>())
+}
+
+fn num(s: &str, shell: &Shell) -> i64 {
+    s.parse().unwrap_or_else(|_| shell.var(s).and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn test_expr(args: &[String], shell: &Shell) -> bool {
+    fn go(a: &[&str], shell: &Shell) -> bool {
+        match a {
+            [] => false,
+            [x] => !x.is_empty(),
+            ["!", rest @ ..] => !go(rest, shell),
+            [x, "-n"] | ["-n", x] => !x.is_empty(),
+            [x, "-z"] | ["-z", x] => x.is_empty(),
+            [x, "-e"] | ["-e", x] => std::path::Path::new(x).exists(),
+            [x, "-f"] | ["-f", x] => std::path::Path::new(x).is_file(),
+            [x, "-d"] | ["-d", x] => std::path::Path::new(x).is_dir(),
+            [x, "-r"] | ["-r", x] => std::path::Path::new(x).exists(),
+            [x, "-w"] | ["-w", x] => std::path::Path::new(x).exists(),
+            [x, "-x"] | ["-x", x] => std::path::Path::new(x).exists(),
+            [x, "-eq", y] => num(x, shell) == num(y, shell),
+            [x, "-ne", y] => num(x, shell) != num(y, shell),
+            [x, "-lt", y] => num(x, shell) < num(y, shell),
+            [x, "-le", y] => num(x, shell) <= num(y, shell),
+            [x, "-gt", y] => num(x, shell) > num(y, shell),
+            [x, "-ge", y] => num(x, shell) >= num(y, shell),
+            [x, "=", y] | [x, "==", y] => x == y,
+            [x, "!=", y] => x != y,
+            _ => false,
+        }
+    }
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    go(&refs, shell)
+}
+
+struct Arith<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    shell: &'a Shell,
+}
+
+impl Arith<'_> {
+    fn peek(&mut self) -> Option<char> {
+        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
+            self.pos += 1;
+        }
+        self.chars.get(self.pos).copied()
+    }
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expr(&mut self) -> i64 {
+        let mut v = self.term();
+        loop {
+            match self.peek() {
+                Some('+') => {
+                    self.pos += 1;
+                    v += self.term();
+                }
+                Some('-') => {
+                    self.pos += 1;
+                    v -= self.term();
+                }
+                _ => return v,
+            }
+        }
+    }
+    fn term(&mut self) -> i64 {
+        let mut v = self.factor();
+        loop {
+            match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    v *= self.factor();
+                }
+                Some('/') => {
+                    self.pos += 1;
+                    let d = self.factor();
+                    if d != 0 {
+                        v /= d;
+                    }
+                }
+                Some('%') => {
+                    self.pos += 1;
+                    let d = self.factor();
+                    if d != 0 {
+                        v %= d;
+                    }
+                }
+                _ => return v,
+            }
+        }
+    }
+    fn factor(&mut self) -> i64 {
+        if self.eat('(') {
+            let v = self.expr();
+            self.eat(')');
+            return v;
+        }
+        let mut val = 0i64;
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                val = val * 10 + (c as i64 - '0' as i64);
+                self.pos += 1;
+            } else if is_name_char(c) {
+                name.push(c);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if name.is_empty() {
+            val
+        } else {
+            self.shell.var(&name).and_then(|v| v.parse().ok()).unwrap_or(0)
+        }
+    }
+}
+
+fn eval_arith(expr: &str, shell: &Shell) -> i64 {
+    let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell };
+    a.expr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_escape_and_printf() {
+        assert_eq!(expand_escapes("a\\nb"), "a\nb");
+        assert_eq!(printf_format("%s-%d\n", &["x".into(), "3".into()]), "x-3\n");
+    }
+
+    #[test]
+    fn glob_matching() {
+        assert!(glob_match("*.rs", "main.rs"));
+        assert!(!glob_match("*.rs", "main.txt"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(glob_match("[a-c]bc", "bbc"));
+    }
+
+    #[test]
+    fn arithmetic() {
+        let shell = Shell::default();
+        assert_eq!(eval_arith("1+2*3", &shell), 7);
+        assert_eq!(eval_arith("(1+2)*3", &shell), 9);
+    }
+
+    #[test]
+    fn field_splitting() {
+        let pieces = vec![Piece::expansion("a b".into()), Piece::literal("c".into())];
+        let fields = split_fields(&pieces, " \t\n");
+        assert_eq!(fields.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), vec!["a", "bc"]);
+    }
+}
