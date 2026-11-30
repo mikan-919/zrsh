@@ -81,3 +81,49 @@ fn errexit_stops_script() {
     assert_eq!(status, 1);
     assert!(!std::path::Path::new(&out).exists());
 }
+
+#[test]
+fn and_or_short_circuit_and_negation() {
+    let out = path("and-or");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "false && echo bad > {out} || echo ok > {out}; \
+         ! false && echo not >> {out}; \
+         true || echo bad2 >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "ok\nnot\n");
+}
+
+#[test]
+fn errexit_ignores_short_circuited_and_or() {
+    let out = path("errexit-and-or");
+    let _ = fs::remove_file(&out);
+    let (status, _) = run(&format!("set -e; false && echo bad > {out}; echo ok > {out}"));
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "ok\n");
+}
+
+#[test]
+fn grouped_command_runs_in_subshell() {
+    let out = path("group");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "x=outer; ( x=inner; echo sub:$x > {out} ); echo main:$x >> {out}"
+    );
+    let (status, shell) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "sub:inner\nmain:outer\n");
+    assert_eq!(shell.var("x").as_deref(), Some("outer"));
+}
+
+#[test]
+fn stderr_can_be_duplicated_to_stdout() {
+    let out = path("dup-fd");
+    let _ = fs::remove_file(&out);
+    let src = format!("sh -c 'echo e >&2' > {out} 2>&1");
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "e\n");
+}

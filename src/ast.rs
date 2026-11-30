@@ -1,4 +1,4 @@
-//! AST types for the zrsh parser layer (skeleton).
+//! AST types for the zrsh parser.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Word {
@@ -16,10 +16,12 @@ pub enum QuoteKind {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RedirectOp {
-    Input,   // `<`
-    Output,  // `>`
-    Append,  // `>>`
+    Input,        // `<`
+    Output,       // `>`
+    Append,       // `>>`
     InputHereDoc, // `<<`
+    DuplicateOut, // `>&`
+    DuplicateIn,  // `<&`
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,9 +44,22 @@ pub struct SimpleCommand {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum AndOrOp {
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Simple(SimpleCommand),
     Pipeline(Vec<SimpleCommand>),
+    AndOr {
+        left: Box<Stmt>,
+        op: AndOrOp,
+        right: Box<Stmt>,
+    },
+    Not(Box<Stmt>),
+    Group(Vec<Stmt>),
     If {
         cond: Vec<Stmt>,
         then_body: Vec<Stmt>,
@@ -79,6 +94,9 @@ impl Stmt {
         match self {
             Stmt::Simple(_) => "simple",
             Stmt::Pipeline(_) => "pipeline",
+            Stmt::AndOr { .. } => "and-or",
+            Stmt::Not(_) => "not",
+            Stmt::Group(_) => "group",
             Stmt::If { .. } => "if",
             Stmt::While { .. } => "while",
             Stmt::For { .. } => "for",

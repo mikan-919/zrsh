@@ -6,7 +6,7 @@
 //! splitting and pathname expansion. See `README`/spec for the known gaps.
 
 use crate::ast::{
-    Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
+    AndOrOp, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -233,6 +233,65 @@ impl Shell {
         match stmt {
             Stmt::Simple(cmd) => self.exec_simple(cmd, io, ctx),
             Stmt::Pipeline(cmds) => self.exec_pipeline(cmds, io, ctx),
+            Stmt::AndOr { left, op, right } => {
+                self.profile.flows += 1;
+                let saved = ctx.suppress_errexit;
+                ctx.suppress_errexit = true;
+                let left_flow = self.exec_stmt(left, io, ctx);
+                ctx.suppress_errexit = saved;
+                if left_flow.kind != FlowKind::Normal {
+                    return left_flow;
+                }
+                let take_right = match op {
+                    AndOrOp::And => self.status == 0,
+                    AndOrOp::Or => self.status != 0,
+                };
+                if !take_right {
+                    // POSIX: a short-circuited AND/OR list does not trigger
+                    // errexit, even when its left side failed.
+                    return Flow::normal(self.status);
+                }
+                self.exec_stmt(right, io, ctx)
+            }
+            Stmt::Not(inner) => {
+                self.profile.flows += 1;
+                let saved = ctx.suppress_errexit;
+                ctx.suppress_errexit = true;
+                let flow = self.exec_stmt(inner, io, ctx);
+                ctx.suppress_errexit = saved;
+                if flow.kind != FlowKind::Normal {
+                    return flow;
+                }
+                let status = if flow.status == 0 { 1 } else { 0 };
+                self.status = status;
+                Flow::normal(status)
+            }
+            Stmt::Group(body) => {
+                self.profile.flows += 1;
+                // Parenthesised commands run in a subshell: mutations stay
+                // local, but work done there still counts toward the profile.
+                let mut sub = self.clone();
+                sub.profile = Profile::default();
+                let mut sub_ctx = ExecCtx {
+                    suppress_errexit: ctx.suppress_errexit,
+                    in_function: ctx.in_function,
+                };
+                let flow = sub.exec_list(body, io, &mut sub_ctx);
+                self.profile.commands += sub.profile.commands;
+                self.profile.builtins += sub.profile.builtins;
+                self.profile.forks += sub.profile.forks;
+                self.profile.expansions += sub.profile.expansions;
+                self.profile.redirects += sub.profile.redirects;
+                self.profile.flows += sub.profile.flows;
+                self.profile.exec_ns += sub.profile.exec_ns;
+                let status = match flow.kind {
+                    FlowKind::Normal => sub.status,
+                    FlowKind::Exit | FlowKind::Return => flow.status,
+                    FlowKind::Break | FlowKind::Continue => sub.status,
+                };
+                self.status = status;
+                self.check_errexit(Flow::normal(status), ctx)
+            }
             Stmt::If { cond, then_body, elif, else_body } => {
                 self.profile.flows += 1;
                 let saved = ctx.suppress_errexit;
@@ -412,6 +471,42 @@ impl Shell {
         }
     }
 
+    fn dup_output(&self, src: u8, target: &str, io: &mut Io) -> Result<(), String> {
+        let source = if target == "-" {
+            OutputStream::File(
+                File::open("/dev/null").map_err(|e| format!("cannot close fd {}: {}", src, e))?,
+            )
+        } else {
+            let fd: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
+            match fd {
+                1 => io.stdout.clone(),
+                2 => io.stderr.clone(),
+                _ => return Err(format!("unsupported fd duplication target {}", fd)),
+            }
+        };
+        match src {
+            1 => io.stdout = source,
+            2 => io.stderr = source,
+            _ => return Err(format!("unsupported fd duplication source {}", src)),
+        }
+        Ok(())
+    }
+
+    fn dup_input(&self, src: u8, target: &str, io: &mut Io) -> Result<(), String> {
+        if src != 0 {
+            return Err(format!("unsupported fd duplication source {}", src));
+        }
+        if target == "-" {
+            io.stdin = InputStream::Bytes(Cursor::new(Vec::new()));
+        } else {
+            let fd: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
+            if fd != 0 {
+                return Err(format!("unsupported fd duplication target {}", fd));
+            }
+        }
+        Ok(())
+    }
+
     /// Expand words, apply redirections and either run a builtin/function or
     /// spawn an external command. External children are returned un-waited so
     /// pipelines can start every stage before blocking on any of them.
@@ -529,6 +624,20 @@ impl Shell {
                 }
                 RedirectOp::InputHereDoc => {
                     io.stdin = InputStream::Bytes(Cursor::new(target.into_bytes()));
+                }
+                RedirectOp::DuplicateOut => {
+                    let src = r.descriptor.unwrap_or(1);
+                    if let Err(e) = self.dup_output(src, &target, io) {
+                        self.error(&e, io);
+                        return Some(Flow::normal(1));
+                    }
+                }
+                RedirectOp::DuplicateIn => {
+                    let src = r.descriptor.unwrap_or(0);
+                    if let Err(e) = self.dup_input(src, &target, io) {
+                        self.error(&e, io);
+                        return Some(Flow::normal(1));
+                    }
                 }
             }
         }

@@ -85,15 +85,25 @@ fn comments_skipped() {
 }
 
 #[test]
-fn negation_rejected() {
-    let err = parse("! echo hi").unwrap_err();
-    assert!(err.message.contains("!"));
+fn negation_parses() {
+    assert_eq!(stmt_names("! echo hi"), vec!["not"]);
 }
 
 #[test]
-fn grouped_command_rejected() {
-    let err = parse("( echo hi )").unwrap_err();
-    assert!(err.message.contains("grouped") || err.message.contains("("));
+fn grouped_command_parses() {
+    assert_eq!(stmt_names("( echo hi; echo bye )"), vec!["group"]);
+}
+
+#[test]
+fn and_or_lists_parse() {
+    assert_eq!(stmt_names("false && echo yes || echo no"), vec!["and-or"]);
+    assert_eq!(stmt_names("if true; then echo a && echo b; fi"), vec!["if"]);
+}
+
+#[test]
+fn fd_duplication_parses() {
+    let program = parse("echo err >&2; echo out 2>&1").unwrap();
+    assert_eq!(program.stmts.len(), 2);
 }
 
 #[test]

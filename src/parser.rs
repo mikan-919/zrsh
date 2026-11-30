@@ -8,7 +8,7 @@
 //! Rejected: `!` negation, grouped `( ... )`, `{ ... }` extensions (catch/always).
 
 use crate::ast::{
-    Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
+    AndOrOp, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +51,8 @@ fn redirect_op_of(op: &str) -> RedirectOp {
         ">" => RedirectOp::Output,
         ">>" => RedirectOp::Append,
         "<" => RedirectOp::Input,
+        ">&" => RedirectOp::DuplicateOut,
+        "<&" => RedirectOp::DuplicateIn,
         _ => unreachable!("unknown redirect op: {}", op),
     }
 }
@@ -139,6 +141,11 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             continue;
         }
         if c == '<' {
+            if i + 1 < n && chars[i + 1] == '&' {
+                tokens.push(Tok::Op("<&".into()));
+                i += 2;
+                continue;
+            }
             if i + 1 < n && chars[i + 1] == '<' {
                 // here-doc: emit `<<`, a delimiter word, then a HereDoc token with the body
                 tokens.push(Tok::Op("<<".into()));
@@ -201,6 +208,11 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             continue;
         }
         if c == '>' {
+            if i + 1 < n && chars[i + 1] == '&' {
+                tokens.push(Tok::Op(">&".into()));
+                i += 2;
+                continue;
+            }
             if i + 1 < n && chars[i + 1] == '>' {
                 tokens.push(Tok::Op(">>".into()));
                 i += 2;
@@ -388,12 +400,12 @@ impl Parser {
     }
 
     fn consume_terminators(&mut self) {
-        // consume separators: newlines and list separators (;;/;& are NOT consumed here)
+        // Consume list separators only. `&&` / `||` belong to an AND-OR list
+        // and are handled by parse_and_or before reaching this point.
         loop {
             match self.peek() {
                 Some(Tok::Nl) => self.pos += 1,
-                Some(Tok::Op(op))
-                    if op == ";" || op == "&&" || op == "||" || op == "&" => self.pos += 1,
+                Some(Tok::Op(op)) if op == ";" || op == "&" => self.pos += 1,
                 _ => break,
             }
         }
@@ -413,7 +425,7 @@ impl Parser {
             if self.peek().is_none() {
                 break;
             }
-            let stmt = self.parse_stmt()?;
+            let stmt = self.parse_and_or()?;
             stmts.push(stmt);
             self.consume_terminators();
             if self.peek().is_none() {
@@ -431,8 +443,20 @@ impl Parser {
                 self.expect_op("}")?;
                 Ok(Stmt::Braced { body })
             },
-            Some(Tok::Op(op)) if op == "!" => Err(ParseError::new("unsupported operator '!'")),
-            Some(Tok::Op(op)) if op == "(" => Err(ParseError::new("unsupported grouped command '(...)'")),
+            Some(Tok::Op(op)) if op == "!" => {
+                self.next();
+                let inner = self.parse_stmt()?;
+                Ok(Stmt::Not(Box::new(inner)))
+            },
+            Some(Tok::Op(op)) if op == "(" => {
+                self.next();
+                let body = self.parse_body(&[], &[")"])?;
+                self.expect_op(")")?;
+                if body.is_empty() {
+                    return Err(ParseError::new("empty grouped command"));
+                }
+                Ok(Stmt::Group(body))
+            },
             Some(Tok::Op(op)) if op == ")" => Err(ParseError::new("unexpected ')'")),
             Some(Tok::Op(op)) if op == "}" => Err(ParseError::new("unexpected '}'")),
             Some(Tok::Word(w)) if w.raw == "if" => {
@@ -474,6 +498,21 @@ impl Parser {
         }
     }
 
+    fn parse_and_or(&mut self) -> Result<Stmt, ParseError> {
+        let mut left = self.parse_stmt()?;
+        while self.peek_op("&&") || self.peek_op("||") {
+            let op = if self.next() == Some(Tok::Op("&&".into())) {
+                AndOrOp::And
+            } else {
+                AndOrOp::Or
+            };
+            self.skip_nl();
+            let right = self.parse_stmt()?;
+            left = Stmt::AndOr { left: Box::new(left), op, right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
     fn parse_body(&mut self, stop_words: &[&str], stop_ops: &[&str]) -> Result<Vec<Stmt>, ParseError> {
         let mut body: Vec<Stmt> = Vec::new();
         loop {
@@ -492,7 +531,7 @@ impl Parser {
                     break;
                 }
             }
-            let stmt = self.parse_stmt()?;
+            let stmt = self.parse_and_or()?;
             body.push(stmt);
         }
         Ok(body)
@@ -639,7 +678,7 @@ impl Parser {
                     if is_digit(w.raw.as_str()) {
                         let next_op = self.peek_at(1).cloned();
                         if let Some(Tok::Op(o)) = next_op {
-                            if o == ">" || o == ">>" || o == "<" {
+                            if matches!(o.as_str(), ">" | ">>" | "<" | ">&" | "<&") {
                                 let d = w.raw.parse::<u8>().unwrap();
                                 self.next(); // consume digit
                                 self.next(); // consume op
@@ -662,7 +701,7 @@ impl Parser {
                     continue;
                 },
                 Some(Tok::Op(op)) => {
-                    if op == ">" || op == ">>" || op == "<" {
+                    if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&") {
                         self.next();
                         if let Some(Tok::Word(t)) = self.peek().cloned() {
                             self.next();
