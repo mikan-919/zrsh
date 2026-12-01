@@ -665,3 +665,29 @@ fn read_splits_by_ifs_and_fields_keep_empty_nonwhitespace_splits() {
         "[p][q:r]\nst=0 [solo][][]\n[raw\\ value]\nk=l1 v=a\nk=l2 v=\n3 [a][][b]\nzz=[]\n"
     );
 }
+
+#[test]
+fn subshells_isolate_state_and_posix_syntax_details() {
+    let dir = path("subshell-syntax");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // A child process: these change cwd and umask, which are per-process.
+    let script = format!(
+        "cd {dir}\n\
+         x=1; y=$(x=2; cd /; echo in); echo \"x=$x y=$y $(pwd | grep -c subshell)\" > out\n\
+         z=$(exit 3); echo \"st=$?\" >> out\n\
+         (trap 'echo sub-exit >> out' EXIT; :)\n\
+         for i in 1 2; do for j in a b; do [ $j = b ] && break 2; echo $i$j >> out; done; done\n\
+         echo \"$(echo \"in \\\"q\\\"\")\" $'t\\x41b' >> out\n\
+         echo con\\\n\
+         tinued >> out\n\
+         set -C; echo a > f; echo b > f 2>/dev/null || echo clobber-blocked >> out; echo c >| f; cat f >> out\n\
+         set -o | grep -c 'noclobber *on' >> out; set a b; echo \"$# $-\" >> out\n"
+    );
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", &script]).status().unwrap();
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(format!("{dir}/out")).unwrap(),
+        "x=1 y=in 1\nst=3\nsub-exit\n1a\nin \"q\" tAb\ncontinued\nclobber-blocked\nc\n1\n2 C\n"
+    );
+}

@@ -41,6 +41,10 @@ const RESERVED: &[&str] = &[
     "function",
 ];
 
+pub fn is_reserved_word(name: &str) -> bool {
+    is_reserved(name) || matches!(name, "!" | "{" | "}")
+}
+
 fn is_reserved(name: &str) -> bool {
     RESERVED.contains(&name)
 }
@@ -61,6 +65,8 @@ fn redirect_op_of(op: &str) -> RedirectOp {
         "<" => RedirectOp::Input,
         ">&" => RedirectOp::DuplicateOut,
         "<&" => RedirectOp::DuplicateIn,
+        ">|" => RedirectOp::Clobber,
+        "<>" => RedirectOp::ReadWrite,
         _ => unreachable!("unknown redirect op: {}", op),
     }
 }
@@ -152,6 +158,10 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
     let mut i = 0usize;
     while i < n {
         let c = chars[i];
+        if c == '\\' && chars.get(i + 1) == Some(&'\n') {
+            i += 2; // line continuation between words
+            continue;
+        }
         if c == ' ' || c == '\t' {
             i += 1;
             continue;
@@ -228,6 +238,11 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 i += 2;
                 continue;
             }
+            if i + 1 < n && chars[i + 1] == '>' {
+                tokens.push(Tok::Op("<>".into()));
+                i += 2;
+                continue;
+            }
             if i + 1 < n && chars[i + 1] == '<' {
                 // here-doc: emit `<<`, a delimiter word, then a HereDoc token with the body
                 tokens.push(Tok::Op("<<".into()));
@@ -270,6 +285,9 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 while i < n {
                     if chars[i] == '\n' {
                         i += 1;
+                        if i >= n {
+                            break; // input ended: no further body line
+                        }
                         let mut line = String::new();
                         let mut k = i;
                         while k < n && chars[k] != '\n' {
@@ -312,6 +330,11 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 i += 2;
                 continue;
             }
+            if i + 1 < n && chars[i + 1] == '|' {
+                tokens.push(Tok::Op(">|".into()));
+                i += 2;
+                continue;
+            }
             tokens.push(Tok::Op(">".into()));
             i += 1;
             continue;
@@ -330,9 +353,6 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             i += 1;
         }
         let mut mixed = false;
-        // Nesting depth of `${...}`, `$(...)` and `$((...))` inside this word.
-        // POSIX substitutions are part of a word, not control operators.
-        let mut subst = 0u32;
         while i < n {
             let ch = chars[i];
             if quote == Some(QuoteKind::Single) {
@@ -347,6 +367,12 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 continue;
             }
             if quote == Some(QuoteKind::Double) {
+                if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
+                    let end = subst_end(&chars, i).unwrap_or(n);
+                    raw.extend(&chars[i..end]);
+                    i = end;
+                    continue;
+                }
                 if ch == '"' {
                     raw.push(ch);
                     quote = None;
@@ -355,6 +381,10 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 }
                 if ch == '\\' && i + 1 < n {
                     let next = chars[i + 1];
+                    if next == '\n' {
+                        i += 2; // line continuation
+                        continue;
+                    }
                     if next == '$' || next == '"' || next == '\\' || next == '`' {
                         raw.push(ch);
                         raw.push(next);
@@ -366,32 +396,36 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 i += 1;
                 continue;
             }
-            // unquoted mode: substitutions are scanned before delimiters so
-            // spaces and operators inside `$(...)` stay part of the word.
-            if ch == '$' && matches!(chars.get(i + 1), Some('(' | '{')) {
-                raw.push(ch);
-                raw.push(chars[i + 1]);
-                i += 2;
-                subst += 1;
+            // `$'...'`: `\'` does not end it.
+            if ch == '$' && chars.get(i + 1) == Some(&'\'') {
+                let mut j = i + 2;
+                while j < n && chars[j] != '\'' {
+                    j += if chars[j] == '\\' { 2 } else { 1 };
+                }
+                let end = (j + 1).min(n);
+                raw.extend(&chars[i..end]);
+                i = end;
+                mixed = true;
                 continue;
             }
-            if subst > 0 {
-                match ch {
-                    '(' | '{' => subst += 1,
-                    ')' | '}' if subst > 0 => subst -= 1,
-                    _ => {}
-                }
-                raw.push(ch);
-                i += 1;
+            // unquoted mode: substitutions are scanned before delimiters so
+            // spaces and operators inside `$(...)` stay part of the word.
+            if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
+                let end = subst_end(&chars, i).unwrap_or(n);
+                raw.extend(&chars[i..end]);
+                i = end;
+                mixed = true;
                 continue;
             }
             if ch == ' ' || ch == '\t' || ch == '\n' {
                 break;
             }
             if ch == '\\' && i + 1 < n {
-                raw.push(ch);
-                raw.push(chars[i + 1]);
-                i += 2;
+                if chars[i + 1] != '\n' {
+                    raw.push(ch);
+                    raw.push(chars[i + 1]);
+                }
+                i += 2; // `\<newline>` is a line continuation
                 continue;
             }
             if ch == '"' || ch == '\'' {
@@ -565,7 +599,7 @@ impl Parser {
         match self.peek().cloned() {
             Some(Tok::Op(op)) if op == "{" => self.parse_braced(),
             // Redirects may come before the command name: `>out echo hi`.
-            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<") => {
+            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<" | ">|" | "<>") => {
                 self.parse_simple()
             }
             Some(Tok::Op(op)) if op == "(" => {
@@ -890,7 +924,7 @@ impl Parser {
             _ => None,
         };
         let op = match self.peek().cloned() {
-            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<") => op,
+            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<" | ">|" | "<>") => op,
             _ if descriptor.is_some() => return Err(ParseError::new("redirect requires operator")),
             _ => return Ok(None),
         };
@@ -932,4 +966,70 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
     let tokens = token_stream(src);
     let mut parser = Parser::new(tokens);
     parser.parse_program()
+}
+
+/// End (exclusive) of the substitution starting at `start`: `$(...)`,
+/// `$((...))`, `${...}` or a backquoted command. Quotes, escapes and nested
+/// substitutions inside are skipped, so `"$(echo ")")"` stays one word.
+pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    if chars[start] == '`' {
+        let mut i = start + 1;
+        while i < n {
+            match chars[i] {
+                '\\' => i += 2,
+                '`' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    let open = *chars.get(start + 1)?;
+    let close = if open == '(' { ')' } else { '}' };
+    let mut depth = 1;
+    let mut i = start + 2;
+    while i < n {
+        match chars[i] {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '\'' if open == '(' => {
+                i += 1;
+                while i < n && chars[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < n && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 2;
+                    } else if (chars[i] == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || chars[i] == '`' {
+                        i = subst_end(chars, i)?;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
+                i = subst_end(chars, i)?;
+                continue;
+            }
+            '`' => {
+                i = subst_end(chars, i)?;
+                continue;
+            }
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }

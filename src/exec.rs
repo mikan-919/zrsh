@@ -28,6 +28,10 @@ pub struct Options {
     pub noglob: bool,
     pub xtrace: bool,
     pub pipefail: bool,
+    pub allexport: bool,
+    pub noclobber: bool,
+    pub noexec: bool,
+    pub verbose: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -73,7 +77,9 @@ pub struct Shell {
     /// Error from an assignment the current statement could not make
     /// (readonly variable); raised after the statement.
     pending_error: Option<String>,
-    pub functions: HashMap<String, Vec<Stmt>>,
+    pub functions: HashMap<String, Rc<Vec<Stmt>>>,
+    /// Status of the last command substitution in the current command.
+    last_subst_status: Option<i32>,
     pub positional: Vec<String>,
     pub script: String,
     /// Script text, for best-effort `catch` line numbers.
@@ -107,6 +113,7 @@ impl Default for Shell {
             getopts_state: (1, 0),
             pending_error: None,
             functions: HashMap::new(),
+            last_subst_status: None,
             positional: Vec::new(),
             script: String::new(),
             source: String::new(),
@@ -452,12 +459,12 @@ impl Shell {
             FlowKind::Exit => flow.status,
             _ => self.status,
         };
-        self.run_exit_trap(status)
+        self.run_exit_trap(status, &Io::default())
     }
 
     /// Execute `trap ... EXIT` (also `trap ... 0`) once. The trap's own status
     /// does not change the exit code unless it explicitly calls `exit`.
-    fn run_exit_trap(&mut self, status: i32) -> i32 {
+    fn run_exit_trap(&mut self, status: i32, io: &Io) -> i32 {
         let Some(action) = self.traps.remove("EXIT").flatten() else {
             return status;
         };
@@ -467,19 +474,59 @@ impl Shell {
         let program = match crate::parse(&action) {
             Ok(p) => p,
             Err(e) => {
-                self.error(&format!("trap: {}", e.message), &Io::default());
+                self.error(&format!("trap: {}", e.message), io);
                 return status;
             }
         };
-        let io = Io::default();
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        let flow = self.exec_list(&program.stmts, &io, &mut ctx);
+        let flow = self.exec_list(&program.stmts, io, &mut ctx);
         if flow.kind == FlowKind::Exit { flow.status } else { status }
+    }
+
+    /// Run `body` as a subshell: `( ... )` and `$( ... )`. The shell state is
+    /// cloned; process-wide state (cwd, umask) is restored afterwards; traps
+    /// other than ignored ones are reset and the subshell's own EXIT trap runs.
+    fn run_subshell(&mut self, body: &[Stmt], io: &Io, ctx: &ExecCtx) -> Flow {
+        let mut sub = self.clone();
+        sub.profile = Profile::default();
+        sub.traps.retain(|_, action| action.as_deref() == Some(""));
+        let cwd = std::env::current_dir().ok();
+        let mask = unsafe { umask(0o022) };
+        unsafe { umask(mask) };
+        // ponytail: `exec` redirections inside an in-process subshell still
+        // change the parent's fds; forking would isolate them.
+        let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
+        let flow = sub.exec_list(body, io, &mut sub_ctx);
+        let status = match flow.kind {
+            FlowKind::Normal | FlowKind::Break | FlowKind::Continue => sub.status,
+            FlowKind::Exit | FlowKind::Return | FlowKind::Catch => flow.status,
+        };
+        let status = sub.run_exit_trap(status, io);
+        if let Some(dir) = cwd {
+            let _ = std::env::set_current_dir(dir);
+        }
+        unsafe { umask(mask) };
+        self.profile.commands += sub.profile.commands;
+        self.profile.builtins += sub.profile.builtins;
+        self.profile.forks += sub.profile.forks;
+        self.profile.expansions += sub.profile.expansions;
+        self.profile.redirects += sub.profile.redirects;
+        self.profile.flows += sub.profile.flows;
+        self.profile.exec_ns += sub.profile.exec_ns;
+        if flow.kind == FlowKind::Catch {
+            self.error_status = sub.error_status;
+            self.error_cmd = sub.error_cmd;
+            return Flow { kind: FlowKind::Catch, status };
+        }
+        Flow::normal(status)
     }
 
     fn exec_list(&mut self, stmts: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
         let mut flow = Flow::normal(self.status);
         for stmt in stmts {
+            if self.opts.noexec {
+                break; // `set -n`: read but do not execute
+            }
             flow = self.exec_stmt(stmt, io, ctx);
             if let Some(e) = self.pending_error.take() {
                 // ponytail: raised after the statement, so the rest of a
@@ -532,33 +579,12 @@ impl Shell {
             }
             Stmt::Group(body) => {
                 self.profile.flows += 1;
-                // Parenthesised commands run in a subshell: mutations stay
-                // local, but work done there still counts toward the profile.
-                let mut sub = self.clone();
-                sub.profile = Profile::default();
-                let mut sub_ctx = ExecCtx {
-                    suppress_errexit: ctx.suppress_errexit,
-                    in_function: ctx.in_function,
-                };
-                let flow = sub.exec_list(body, io, &mut sub_ctx);
-                self.profile.commands += sub.profile.commands;
-                self.profile.builtins += sub.profile.builtins;
-                self.profile.forks += sub.profile.forks;
-                self.profile.expansions += sub.profile.expansions;
-                self.profile.redirects += sub.profile.redirects;
-                self.profile.flows += sub.profile.flows;
-                self.profile.exec_ns += sub.profile.exec_ns;
+                let flow = self.run_subshell(body, io, ctx);
+                self.status = flow.status;
                 if flow.kind == FlowKind::Catch {
                     return flow;
                 }
-                let status = match flow.kind {
-                    FlowKind::Normal => sub.status,
-                    FlowKind::Exit | FlowKind::Return => flow.status,
-                    FlowKind::Break | FlowKind::Continue => sub.status,
-                    FlowKind::Catch => unreachable!(),
-                };
-                self.status = status;
-                self.check_errexit(Flow::normal(status), ctx)
+                self.check_errexit(flow, ctx)
             }
             Stmt::If { cond, then_body, elif, else_body } => {
                 self.profile.flows += 1;
@@ -605,7 +631,19 @@ impl Shell {
                     let body_flow = self.exec_list(body, io, ctx);
                     match body_flow.kind {
                         FlowKind::Normal => last_status = body_flow.status,
-                        FlowKind::Break => break,
+                        // `break n` / `continue n` carry the remaining levels in status.
+                        FlowKind::Break if body_flow.status > 1 => {
+                            self.status = 0;
+                            return Flow { kind: FlowKind::Break, status: body_flow.status - 1 };
+                        }
+                        FlowKind::Continue if body_flow.status > 1 => {
+                            self.status = 0;
+                            return Flow { kind: FlowKind::Continue, status: body_flow.status - 1 };
+                        }
+                        FlowKind::Break => {
+                            last_status = 0;
+                            break;
+                        }
                         FlowKind::Continue => continue,
                         other => {
                             return Flow { kind: other, status: body_flow.status };
@@ -638,7 +676,19 @@ impl Shell {
                     let body_flow = self.exec_list(body, io, ctx);
                     match body_flow.kind {
                         FlowKind::Normal => last_status = body_flow.status,
-                        FlowKind::Break => break,
+                        // `break n` / `continue n` carry the remaining levels in status.
+                        FlowKind::Break if body_flow.status > 1 => {
+                            self.status = 0;
+                            return Flow { kind: FlowKind::Break, status: body_flow.status - 1 };
+                        }
+                        FlowKind::Continue if body_flow.status > 1 => {
+                            self.status = 0;
+                            return Flow { kind: FlowKind::Continue, status: body_flow.status - 1 };
+                        }
+                        FlowKind::Break => {
+                            last_status = 0;
+                            break;
+                        }
                         FlowKind::Continue => continue,
                         other => return Flow { kind: other, status: body_flow.status },
                     }
@@ -683,7 +733,7 @@ impl Shell {
                 Flow::normal(status)
             }
             Stmt::FunctionDef { name, body } => {
-                self.functions.insert(name.clone(), body.clone());
+                self.functions.insert(name.clone(), Rc::new(body.clone()));
                 Flow::normal(0)
             }
             Stmt::Redirected { body, redirects } => {
@@ -767,7 +817,12 @@ impl Shell {
                 let flow = match stage {
                     Stmt::Simple(cmd) => {
                         let prepared = self.prepare_simple(cmd, &stage_io, ctx);
-                        if let Some(child) = prepared.child {
+                        if let Some(mut child) = prepared.child {
+                            // Inside $(...) the last stage writes to a pipe that must be
+                            // drained into the capture buffer.
+                            if let (OutputStream::Capture(buf), Some(mut out)) = (&io.stdout, child.stdout.take()) {
+                                let _ = out.read_to_end(&mut buf.borrow_mut());
+                            }
                             running.push(Stage::Child(child));
                         } else {
                             running.push(Stage::Done(prepared.flow.status));
@@ -935,6 +990,7 @@ impl Shell {
     /// spawn an external command. External children are returned un-waited so
     /// pipelines can start every stage before blocking on any of them.
     fn prepare_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Prepared {
+        self.last_subst_status = None;
         if !cmd.words.is_empty() {
             self.error_cmd = cmd.words.iter().map(|w| w.raw.clone()).collect::<Vec<_>>().join(" ");
         }
@@ -992,7 +1048,8 @@ impl Shell {
         }
         self.profile.commands += 1;
         if self.opts.xtrace && !words.is_empty() {
-            self.error(&format!("+ {}", words.join(" ")), io);
+            let ps4 = self.var("PS4").unwrap_or_else(|| "+ ".into());
+            self.write_err(io, &format!("{}{}\n", ps4, words.join(" ")));
         }
         let mut cmd_io = io.clone();
         if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
@@ -1009,7 +1066,7 @@ impl Shell {
             for (k, v) in assignments {
                 self.set_var(&k, v);
             }
-            return Prepared::normal(0);
+            return Prepared::normal(self.last_subst_status.unwrap_or(0));
         }
         let name = words[0].clone();
         let args = &words[1..];
@@ -1083,9 +1140,9 @@ impl Shell {
             }
             return match self.spawn_external(&target_words, &assignments, &cmd_io, default_path) {
                 Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
-                Err(e) => {
+                Err((e, status)) => {
                     self.error(&e, &cmd_io);
-                    Prepared::normal(127)
+                    Prepared::normal(status)
                 }
             };
         }
@@ -1118,9 +1175,9 @@ impl Shell {
         }
         match self.spawn_external(&words, &assignments, &cmd_io, false) {
             Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
-            Err(e) => {
+            Err((e, status)) => {
                 self.error(&e, &cmd_io);
-                Prepared::normal(127)
+                Prepared::normal(status)
             }
         }
     }
@@ -1313,14 +1370,30 @@ impl Shell {
                 }
             };
             let fd = r.descriptor.unwrap_or(match r.op {
-                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn => 0,
+                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn | RedirectOp::ReadWrite => 0,
                 _ => 1,
             });
+            // `set -C`: `>` must not overwrite an existing regular file.
+            if r.op == RedirectOp::Output
+                && self.opts.noclobber
+                && std::fs::metadata(&target).is_ok_and(|m| m.is_file())
+            {
+                self.error(&format!("{}: cannot overwrite existing file", target), io);
+                return Some(Flow::normal(1));
+            }
             let result = match r.op {
+                RedirectOp::ReadWrite => OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&target)
+                    .map(|f| set_fd(io, fd, f.into()))
+                    .map_err(|e| format!("cannot open {}: {}", target, e)),
                 RedirectOp::Input => File::open(&target)
                     .map(|f| set_fd(io, fd, f.into()))
                     .map_err(|e| format!("cannot open {}: {}", target, e)),
-                RedirectOp::Output | RedirectOp::Append => OpenOptions::new()
+                RedirectOp::Output | RedirectOp::Clobber | RedirectOp::Append => OpenOptions::new()
                     .write(true)
                     .create(true)
                     .append(r.op == RedirectOp::Append)
@@ -1352,9 +1425,14 @@ impl Shell {
         assignments: &[(String, String)],
         io: &Io,
         default_path: bool,
-    ) -> Result<Child, String> {
-        let mut cmd = self.external_command(words, assignments, io, default_path)?;
-        let child = cmd.spawn().map_err(|e| format!("{}: {}", words[0], e))?;
+    ) -> Result<Child, (String, i32)> {
+        let mut cmd = self.external_command(words, assignments, io, default_path).map_err(|e| (e, 126))?;
+        // POSIX: 127 when the command is not found, 126 when it cannot run.
+        let child = cmd.spawn().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => (format!("{}: not found", words[0]), 127),
+            io::ErrorKind::PermissionDenied => (format!("{}: permission denied", words[0]), 126),
+            _ => (format!("{}: {}", words[0], e), 126),
+        })?;
         self.profile.forks += 1;
         Ok(child)
     }
@@ -1384,7 +1462,7 @@ impl Shell {
         }
         for r in redirects {
             let fd = r.descriptor.unwrap_or(match r.op {
-                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn => 0,
+                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn | RedirectOp::ReadWrite => 0,
                 _ => 1,
             });
             // `exec 3>&-` closes the shell's own fd.
@@ -1499,6 +1577,9 @@ impl Shell {
         if self.readonly.contains(name) {
             self.pending_error = Some(format!("{}: is read only", name));
             return;
+        }
+        if self.opts.allexport {
+            self.exported.insert(name.to_string());
         }
         match self.locals.iter_mut().rev().find(|f| f.contains_key(name)) {
             Some(frame) => frame.insert(name.to_string(), value.into()),
@@ -1696,8 +1777,8 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
-                        let end = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1).unwrap_or(chars.len());
-                        let src: String = chars[i + 1..end].iter().collect();
+                        let end = crate::parser::subst_end(&chars, i).map_or(chars.len(), |e| e - 1);
+                        let src = backquote_source(&chars[i + 1..end]);
                         pieces.push(Piece::quoted(self.command_substitution(&src, io)));
                         i = end + 1;
                     } else {
@@ -1722,6 +1803,14 @@ impl Shell {
                         pieces.push(Piece::quoted(chars[i + 1].to_string()));
                         i += 2;
                     }
+                    '$' if chars.get(i + 1) == Some(&'\'') => {
+                        if !literal.is_empty() {
+                            pieces.push(Piece::literal(std::mem::take(&mut literal)));
+                        }
+                        let (text, next) = dollar_single_quote(&chars, i + 2);
+                        pieces.push(Piece::quoted(text));
+                        i = next;
+                    }
                     '$' => {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
@@ -1734,8 +1823,8 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
-                        let end = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1).unwrap_or(chars.len());
-                        let src: String = chars[i + 1..end].iter().collect();
+                        let end = crate::parser::subst_end(&chars, i).map_or(chars.len(), |e| e - 1);
+                        let src = backquote_source(&chars[i + 1..end]);
                         pieces.push(Piece::expansion(self.command_substitution(&src, io)));
                         i = end + 1;
                     }
@@ -1805,55 +1894,23 @@ impl Shell {
             return Ok((Expansion::Scalar("$".into()), start));
         }
         match chars[start] {
-            '{' => {
-                let mut end = start + 1;
-                let mut depth = 1;
-                while end < chars.len() && depth > 0 {
-                    if chars[end] == '{' {
-                        depth += 1;
-                    } else if chars[end] == '}' {
-                        depth -= 1;
-                    }
-                    end += 1;
+            '{' | '(' => {
+                // `start - 1` is the `$`; the scan skips quotes and nesting.
+                let end = crate::parser::subst_end(chars, start - 1)
+                    .ok_or_else(|| format!("unmatched '{}'", chars[start]))?;
+                if chars[start] == '{' {
+                    let inner: String = chars[start + 1..end - 1].iter().collect();
+                    return Ok((self.expand_braced(&inner, io)?, end));
                 }
-                if depth != 0 {
-                    return Err("unmatched '{'".into());
+                if chars.get(start + 1) == Some(&'(') && end >= start + 4 && chars[end - 2] == ')' {
+                    // `$((expr))`: parameters and substitutions inside are
+                    // expanded first.
+                    let expr: String = chars[start + 2..end - 2].iter().collect();
+                    let expanded: String =
+                        self.expand_pieces(&expr, true, io)?.into_iter().map(|p| p.text).collect();
+                    return Ok((Expansion::Scalar(eval_arith(&expanded, self)?.to_string()), end));
                 }
-                let inner: String = chars[start + 1..end - 1].iter().collect();
-                Ok((self.expand_braced(&inner, io)?, end))
-            }
-            '(' if chars.get(start + 1) == Some(&'(') => {
-                // `start` points at the first '('; the second '(' must also be
-                // counted, otherwise the first ')' would close the expression.
-                let mut end = start + 1;
-                let mut depth = 1;
-                while end < chars.len() && depth > 0 {
-                    if chars[end] == '(' {
-                        depth += 1;
-                    } else if chars[end] == ')' {
-                        depth -= 1;
-                    }
-                    end += 1;
-                }
-                // `end` is past the closing `))`.
-                let expr: String = chars[start + 2..end.saturating_sub(2).max(start + 2)].iter().collect();
-                // Parameters and command substitutions inside are expanded first.
-                let expanded: String =
-                    self.expand_pieces(&expr, true, io)?.into_iter().map(|p| p.text).collect();
-                Ok((Expansion::Scalar(eval_arith(&expanded, self)?.to_string()), end))
-            }
-            '(' => {
-                let mut end = start + 1;
-                let mut depth = 1;
-                while end < chars.len() && depth > 0 {
-                    if chars[end] == '(' {
-                        depth += 1;
-                    } else if chars[end] == ')' {
-                        depth -= 1;
-                    }
-                    end += 1;
-                }
-                let src: String = chars[start + 1..end.saturating_sub(1)].iter().collect();
+                let src: String = chars[start + 1..end - 1].iter().collect();
                 Ok((Expansion::Scalar(self.command_substitution(&src, io)), end))
             }
             c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
@@ -2012,7 +2069,8 @@ impl Shell {
             "#" => Some(self.positional.len().to_string()),
             "?" => Some(self.status.to_string()),
             "$" => Some(std::process::id().to_string()),
-            "!" | "-" => Some(String::new()),
+            "!" => Some(String::new()),
+            "-" => Some(self.option_letters()),
             n if n.chars().all(|c| c.is_ascii_digit()) => match n.parse::<usize>().unwrap_or(0) {
                 0 => Some(self.script.clone()),
                 i => self.positional.get(i - 1).cloned(),
@@ -2061,7 +2119,8 @@ impl Shell {
             "?" => Expansion::Scalar(self.status.to_string()),
             "#" => Expansion::Scalar(self.positional.len().to_string()),
             "$" => Expansion::Scalar(std::process::id().to_string()),
-            "!" | "-" => Expansion::Scalar(String::new()),
+            "!" => Expansion::Scalar(String::new()),
+            "-" => Expansion::Scalar(self.option_letters()),
             "@" => Expansion::Multi(self.positional.clone()),
             "*" => Expansion::Scalar(self.positional.join(&self.ifs_delim().to_string())),
             n if n.chars().all(|c| c.is_ascii_digit()) => {
@@ -2103,8 +2162,10 @@ impl Shell {
             stderr: io.stderr.clone(),
             extra: io.extra.clone(),
         };
-        let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        self.exec_list(&program.stmts, &io, &mut ctx);
+        let ctx = ExecCtx { suppress_errexit: true, in_function: false };
+        let flow = self.run_subshell(&program.stmts, &io, &ctx);
+        // An assignment-only command reports the last substitution's status.
+        self.last_subst_status = Some(flow.status);
         let mut out = String::from_utf8_lossy(&buf.borrow()).into_owned();
         while out.ends_with('\n') {
             out.pop();
@@ -2166,14 +2227,25 @@ impl Shell {
                 let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
                 Flow { kind: FlowKind::Return, status: code }
             }
-            "break" => Flow { kind: FlowKind::Break, status: 0 },
-            "continue" => Flow { kind: FlowKind::Continue, status: 0 },
-            "set" => self.builtin_set(args),
+            "break" | "continue" => {
+                let levels = match args.first().map(|a| a.parse::<i32>()) {
+                    None => 1,
+                    Some(Ok(n)) if n >= 1 => n,
+                    _ => {
+                        self.error(&format!("{}: bad loop count", name), io);
+                        return Flow { kind: FlowKind::Exit, status: 2 };
+                    }
+                };
+                let kind = if name == "break" { FlowKind::Break } else { FlowKind::Continue };
+                Flow { kind, status: levels }
+            }
+            "set" => self.builtin_set(args, io),
             "shift" => {
                 let n: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(1);
                 if n > self.positional.len() {
+                    // Special builtin error: a script exits.
                     self.error("shift: shift count out of range", io);
-                    Flow::normal(1)
+                    Flow { kind: FlowKind::Exit, status: 2 }
                 } else {
                     self.positional.drain(0..n);
                     Flow::normal(0)
@@ -2324,18 +2396,26 @@ impl Shell {
                 }
             }
             "type" => {
+                let mut status = 0;
                 for a in args {
-                    let kind = if is_builtin(a) {
-                        "a shell builtin"
+                    let kind = if crate::parser::is_reserved_word(a) {
+                        "a shell keyword".to_string()
+                    } else if is_special_builtin(a) {
+                        "a special shell builtin".to_string()
                     } else if self.functions.contains_key(a) {
-                        "a function"
+                        "a function".to_string()
+                    } else if is_builtin(a) {
+                        "a shell builtin".to_string()
+                    } else if let Some(path) = find_on_path(a, &self.var("PATH").unwrap_or_default()) {
+                        path
                     } else {
-                        "not found"
+                        self.error(&format!("type: {}: not found", a), io);
+                        status = 1;
+                        continue;
                     };
-                    let line = format!("{} is {}\n", a, kind);
-                    self.write_out(io, line.as_bytes());
+                    self.write_out(io, format!("{} is {}\n", a, kind).as_bytes());
                 }
-                Flow::normal(0)
+                Flow::normal(status)
             }
             "command" => self.builtin_command(args, io),
             "trap" => self.builtin_trap(args, io),
@@ -2732,34 +2812,109 @@ impl Shell {
         Flow::normal(0)
     }
 
-    fn builtin_set(&mut self, args: &[String]) -> Flow {
+    /// `set`: no arguments lists variables; `-o`/`+o` alone list options;
+    /// `-x`, `-o name`, `+x`, `+o name` toggle; other words (or anything
+    /// after `--`) become the positional parameters.
+    fn builtin_set(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.is_empty() {
+            let mut vars: Vec<(&String, &String)> = self.globals.iter().collect();
+            vars.sort();
+            let out: String = vars.iter().map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''"))).collect();
+            self.write_out(io, out.as_bytes());
+            return Flow::normal(0);
+        }
         let mut i = 0;
         while i < args.len() {
-            let a = &args[i];
+            let a = args[i].as_str();
             if a == "--" {
                 self.positional = args[i + 1..].to_vec();
                 return Flow::normal(0);
             }
-            let enable = !a.starts_with('+');
-            let flag = a.trim_start_matches(['-', '+']);
-            for c in flag.chars() {
-                match c {
-                    'e' => self.opts.errexit = enable,
-                    'u' => self.opts.nounset = enable,
-                    'f' => self.opts.noglob = enable,
-                    'x' => self.opts.xtrace = enable,
-                    'o' => {
-                        i += 1;
-                        if args.get(i).map(|s| s.as_str()) == Some("pipefail") {
-                            self.opts.pipefail = enable;
-                        }
-                    }
-                    _ => {}
+            if a == "-" {
+                // POSIX: turn off -x and -v; the rest are operands.
+                self.opts.xtrace = false;
+                self.opts.verbose = false;
+                self.positional = args[i + 1..].to_vec();
+                return Flow::normal(0);
+            }
+            let Some(enable) = (if a.starts_with('-') { Some(true) } else if a.starts_with('+') { Some(false) } else { None }) else {
+                self.positional = args[i..].to_vec();
+                return Flow::normal(0);
+            };
+            for c in a[1..].chars() {
+                if c == 'o' {
+                    i += 1;
+                    let Some(name) = args.get(i) else {
+                        self.print_options(enable, io);
+                        return Flow::normal(0);
+                    };
+                    let Some(flag) = self.option_by_name(name) else {
+                        self.error(&format!("set: {}: invalid option name", name), io);
+                        return Flow { kind: FlowKind::Exit, status: 2 };
+                    };
+                    *flag = enable;
+                    continue;
                 }
+                let name = match c {
+                    'e' => "errexit",
+                    'u' => "nounset",
+                    'f' => "noglob",
+                    'x' => "xtrace",
+                    'a' => "allexport",
+                    'C' => "noclobber",
+                    'n' => "noexec",
+                    'v' => "verbose",
+                    _ => {
+                        self.error(&format!("set: -{}: invalid option", c), io);
+                        return Flow { kind: FlowKind::Exit, status: 2 };
+                    }
+                };
+                *self.option_by_name(name).unwrap() = enable;
             }
             i += 1;
         }
         Flow::normal(0)
+    }
+
+    fn option_by_name(&mut self, name: &str) -> Option<&mut bool> {
+        let o = &mut self.opts;
+        Some(match name {
+            "errexit" => &mut o.errexit,
+            "nounset" => &mut o.nounset,
+            "noglob" => &mut o.noglob,
+            "xtrace" => &mut o.xtrace,
+            "pipefail" => &mut o.pipefail,
+            "allexport" => &mut o.allexport,
+            "noclobber" => &mut o.noclobber,
+            "noexec" => &mut o.noexec,
+            "verbose" => &mut o.verbose,
+            _ => return None,
+        })
+    }
+
+    /// `set -o` (human-readable) or `set +o` (commands that restore them).
+    fn print_options(&mut self, human: bool, io: &Io) {
+        let names = ["allexport", "errexit", "noclobber", "noexec", "noglob", "nounset", "pipefail", "verbose", "xtrace"];
+        let mut out = String::new();
+        for name in names {
+            let on = *self.option_by_name(name).unwrap();
+            if human {
+                out.push_str(&format!("{:<15}{}\n", name, if on { "on" } else { "off" }));
+            } else {
+                out.push_str(&format!("set {}o {}\n", if on { '-' } else { '+' }, name));
+            }
+        }
+        self.write_out(io, out.as_bytes());
+    }
+
+    /// `$-`: the single-letter options that are on.
+    fn option_letters(&self) -> String {
+        let o = &self.opts;
+        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.noexec, 'n'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, c)| *c)
+            .collect()
     }
 
     /// NUL-delimited stdin → array. A trailing NUL terminates the last field
@@ -2932,7 +3087,10 @@ impl Shell {
     }
 
     fn error(&self, msg: &str, io: &Io) {
-        let line = format!("zrsh: {}\n", msg);
+        self.write_err(io, &format!("zrsh: {}\n", msg));
+    }
+
+    fn write_err(&self, io: &Io, line: &str) {
         match &io.stderr {
             OutputStream::Inherit => {
                 let _ = io::stderr().write_all(line.as_bytes());
@@ -4307,4 +4465,79 @@ fn is_special_builtin(name: &str) -> bool {
         name,
         ":" | "." | "break" | "continue" | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "times" | "trap" | "unset"
     )
+}
+
+/// Inside backquotes, `\$`, `` \` `` and `\\` lose their backslash before
+/// the command is parsed.
+fn backquote_source(chars: &[char]) -> String {
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && matches!(chars.get(i + 1), Some('$' | '`' | '\\')) {
+            out.push(chars[i + 1]);
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `$'...'` (POSIX.1-2024): backslash escapes are decoded, nothing else is
+/// special. `start` is just past the opening quote; returns the text and the
+/// index after the closing quote.
+fn dollar_single_quote(chars: &[char], start: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut i = start;
+    let radix_char = |digits: &[char], radix: u32| {
+        u32::from_str_radix(&digits.iter().collect::<String>(), radix).ok().and_then(char::from_u32)
+    };
+    while i < chars.len() && chars[i] != '\'' {
+        if chars[i] != '\\' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let c = chars[i + 1];
+        i += 2;
+        let take = |i: usize, max: usize, ok: fn(char) -> bool| {
+            let mut j = i;
+            while j < chars.len() && j < i + max && ok(chars[j]) {
+                j += 1;
+            }
+            j
+        };
+        match c {
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'e' | 'E' => out.push('\x1b'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '0'..='7' => {
+                let end = take(i - 1, 3, |c| c.is_digit(8));
+                out.extend(radix_char(&chars[i - 1..end], 8));
+                i = end;
+            }
+            'x' => {
+                let end = take(i, 2, |c| c.is_ascii_hexdigit());
+                out.extend(radix_char(&chars[i..end], 16));
+                i = end;
+            }
+            'u' | 'U' => {
+                let end = take(i, if c == 'u' { 4 } else { 8 }, |c| c.is_ascii_hexdigit());
+                out.extend(radix_char(&chars[i..end], 16));
+                i = end;
+            }
+            'c' if i < chars.len() => {
+                out.push(char::from(chars[i] as u8 & 0x1f));
+                i += 1;
+            }
+            other => out.push(other), // \\ \' \" and anything else
+        }
+    }
+    (out, (i + 1).min(chars.len()))
 }
