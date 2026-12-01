@@ -15,7 +15,7 @@ use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -145,6 +145,8 @@ extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn close(fd: i32) -> i32;
     fn raise(sig: i32) -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn memfd_create(name: *const u8, flags: u32) -> i32;
 }
 
@@ -178,6 +180,8 @@ const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
 const SIGPIPE: i32 = 13;
 const SIG_DFL: usize = 0;
 const MFD_CLOEXEC: u32 = 1;
+const F_SETFD: i32 = 2;
+const F_DUPFD_CLOEXEC: i32 = 1030;
 
 /// A started pipeline stage, waited on once every stage is running.
 enum Stage {
@@ -214,6 +218,81 @@ fn wait_stages(stages: &mut [Stage]) -> Vec<i32> {
         .collect()
 }
 
+
+/// Point shell fd `fd` of `io` at `file`. 0–2 replace the standard streams;
+/// higher fds are recorded and installed in external children.
+fn set_fd(io: &mut Io, fd: u8, file: OwnedFd) {
+    // Keep shell-owned fds at 10 and above so they never sit on a number a
+    // script uses (`exec 4>f` would otherwise close the file it just opened).
+    let file = if file.as_raw_fd() < 10 { dup_raw_fd(file.as_raw_fd()).unwrap_or(file) } else { file };
+    match fd {
+        0 => io.stdin = InputStream::File(file.into()),
+        1 => io.stdout = OutputStream::File(file.into()),
+        2 => io.stderr = OutputStream::File(file.into()),
+        n => io.extra.push((n, Some(Rc::new(file)))),
+    }
+}
+
+/// A new descriptor for what shell fd `n` currently refers to in `io`.
+fn fd_of(io: &Io, n: u8) -> Result<OwnedFd, String> {
+    let cloned = match n {
+        0 => match &io.stdin {
+            InputStream::Inherit => return dup_raw(0),
+            InputStream::File(f) => f.try_clone().map(OwnedFd::from),
+            InputStream::Pipe(s) => s.try_clone().map(OwnedFd::from),
+            InputStream::Bytes(data) => return bytes_file(data).map(OwnedFd::from),
+        },
+        1 | 2 => match if n == 1 { &io.stdout } else { &io.stderr } {
+            OutputStream::Inherit => return dup_raw(n),
+            OutputStream::File(f) => f.try_clone().map(OwnedFd::from),
+            OutputStream::Pipe(s) => s.try_clone().map(OwnedFd::from),
+            OutputStream::Capture(_) => return Err(format!("fd {} is captured and cannot be duplicated", n)),
+        },
+        _ => match io.extra.iter().rev().find(|(k, _)| *k == n) {
+            Some((_, Some(f))) => f.try_clone(),
+            Some((_, None)) => return Err(format!("bad file descriptor {}", n)),
+            None => return dup_raw(n),
+        },
+    };
+    cloned.map_err(|e| e.to_string())
+}
+
+/// Duplicate one of the shell's own descriptors (above the range scripts use).
+fn dup_raw(n: u8) -> Result<OwnedFd, String> {
+    dup_raw_fd(n as i32).ok_or_else(|| format!("bad file descriptor {}", n))
+}
+
+fn dup_raw_fd(n: i32) -> Option<OwnedFd> {
+    let fd = unsafe { fcntl(n, F_DUPFD_CLOEXEC, 10) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `src>&target` / `src<&target`, including `-` to close.
+fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
+    if target == "-" {
+        match src {
+            0 => io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(Vec::new())))),
+            1 | 2 => {
+                let null = File::options().write(true).open("/dev/null").map_err(|e| e.to_string())?;
+                set_fd(io, src, null.into());
+            }
+            n => io.extra.push((n, None)),
+        }
+        return Ok(());
+    }
+    let target: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
+    match (src, target) {
+        _ if src == target => {}
+        // Moving between 1 and 2 keeps in-process streams such as captures.
+        (1, 2) => io.stdout = io.stderr.clone(),
+        (2, 1) => io.stderr = io.stdout.clone(),
+        _ => {
+            let fd = fd_of(io, target)?;
+            set_fd(io, src, fd);
+        }
+    }
+    Ok(())
+}
 /// Unread here-doc or buffered bytes as a readable file, so an external
 /// command can take them without the shell writing into a pipe (which
 /// blocks once the pipe is full). The child takes everything left.
@@ -278,6 +357,8 @@ struct Io {
     stdin: InputStream,
     stdout: OutputStream,
     stderr: OutputStream,
+    /// Redirected fds above 2, latest last; `None` means closed (`3>&-`).
+    extra: Vec<(u8, Option<Rc<OwnedFd>>)>,
 }
 
 impl Default for Io {
@@ -286,6 +367,7 @@ impl Default for Io {
             stdin: InputStream::Inherit,
             stdout: OutputStream::Inherit,
             stderr: OutputStream::Inherit,
+            extra: Vec::new(),
         }
     }
 }
@@ -630,7 +712,7 @@ impl Shell {
         for (i, stage) in stages.iter().enumerate() {
             let stdin = std::mem::replace(&mut next_stdin, InputStream::Inherit);
             if i + 1 == n {
-                let stage_io = Io { stdin, stdout: io.stdout.clone(), stderr: io.stderr.clone() };
+                let stage_io = Io { stdin, stdout: io.stdout.clone(), stderr: io.stderr.clone(), extra: io.extra.clone() };
                 let flow = match stage {
                     Stmt::Simple(cmd) => {
                         let prepared = self.prepare_simple(cmd, &stage_io, ctx);
@@ -657,14 +739,19 @@ impl Shell {
             if let (StageKind::Buffered, Stmt::Simple(cmd)) = (kind, stage) {
                 let buf: Capture = Rc::new(RefCell::new(Vec::new()));
                 let stage_io =
-                    Io { stdin, stdout: OutputStream::Capture(buf.clone()), stderr: io.stderr.clone() };
+                    Io {
+                    stdin,
+                    stdout: OutputStream::Capture(buf.clone()),
+                    stderr: io.stderr.clone(),
+                    extra: io.extra.clone(),
+                };
                 let prepared = self.prepare_simple(cmd, &stage_io, ctx);
                 running.push(Stage::Done(prepared.flow.status));
                 next_stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(buf.take()))));
                 continue;
             }
             let (read, write) = UnixStream::pair().expect("create pipe");
-            let stage_io = Io { stdin, stdout: write.into(), stderr: io.stderr.clone() };
+            let stage_io = Io { stdin, stdout: write.into(), stderr: io.stderr.clone(), extra: io.extra.clone() };
             match (kind, stage) {
                 (StageKind::Spawn, Stmt::Simple(cmd)) => {
                     let prepared = self.prepare_simple(cmd, &stage_io, ctx);
@@ -779,42 +866,6 @@ impl Shell {
             self.script.find(&self.error_cmd).unwrap_or(0)
         };
         (self.script[..pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string()
-    }
-
-    fn dup_output(&self, src: u8, target: &str, io: &mut Io) -> Result<(), String> {
-        let source = if target == "-" {
-            OutputStream::File(
-                File::open("/dev/null").map_err(|e| format!("cannot close fd {}: {}", src, e))?,
-            )
-        } else {
-            let fd: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
-            match fd {
-                1 => io.stdout.clone(),
-                2 => io.stderr.clone(),
-                _ => return Err(format!("unsupported fd duplication target {}", fd)),
-            }
-        };
-        match src {
-            1 => io.stdout = source,
-            2 => io.stderr = source,
-            _ => return Err(format!("unsupported fd duplication source {}", src)),
-        }
-        Ok(())
-    }
-
-    fn dup_input(&self, src: u8, target: &str, io: &mut Io) -> Result<(), String> {
-        if src != 0 {
-            return Err(format!("unsupported fd duplication source {}", src));
-        }
-        if target == "-" {
-            io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(Vec::new()))));
-        } else {
-            let fd: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
-            if fd != 0 {
-                return Err(format!("unsupported fd duplication target {}", fd));
-            }
-        }
-        Ok(())
     }
 
     /// Expand words, apply redirections and either run a builtin/function or
@@ -965,6 +1016,9 @@ impl Shell {
                     Prepared::normal(127)
                 }
             };
+        }
+        if name == "exec" {
+            return Prepared { flow: self.exec_builtin(args, &assignments, &cmd.redirects, &cmd_io), child: None };
         }
         if is_builtin(&name) {
             self.profile.builtins += 1;
@@ -1167,52 +1221,35 @@ impl Shell {
                     return Some(Flow::normal(1));
                 }
             };
-            match r.op {
-                RedirectOp::Input => match File::open(&target) {
-                    Ok(f) => io.stdin = InputStream::File(f),
-                    Err(e) => {
-                        self.error(&format!("cannot open {}: {}", target, e), io);
-                        return Some(Flow::normal(1));
-                    }
-                },
-                RedirectOp::Output | RedirectOp::Append => {
-                    let res = OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .append(r.op == RedirectOp::Append)
-                        .truncate(r.op != RedirectOp::Append)
-                        .open(&target);
-                    match res {
-                        Ok(f) => {
-                            if r.descriptor == Some(2) {
-                                io.stderr = OutputStream::File(f);
-                            } else {
-                                io.stdout = OutputStream::File(f);
-                            }
-                        }
-                        Err(e) => {
-                            self.error(&format!("cannot open {}: {}", target, e), io);
-                            return Some(Flow::normal(1));
-                        }
-                    }
+            let fd = r.descriptor.unwrap_or(match r.op {
+                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn => 0,
+                _ => 1,
+            });
+            let result = match r.op {
+                RedirectOp::Input => File::open(&target)
+                    .map(|f| set_fd(io, fd, f.into()))
+                    .map_err(|e| format!("cannot open {}: {}", target, e)),
+                RedirectOp::Output | RedirectOp::Append => OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .append(r.op == RedirectOp::Append)
+                    .truncate(r.op != RedirectOp::Append)
+                    .open(&target)
+                    .map(|f| set_fd(io, fd, f.into()))
+                    .map_err(|e| format!("cannot open {}: {}", target, e)),
+                RedirectOp::InputHereDoc if fd == 0 => {
+                    io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(target.into_bytes()))));
+                    Ok(())
                 }
                 RedirectOp::InputHereDoc => {
-                    io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(target.into_bytes()))));
+                    let data = RefCell::new(Cursor::new(target.into_bytes()));
+                    bytes_file(&data).map(|f| set_fd(io, fd, f.into()))
                 }
-                RedirectOp::DuplicateOut => {
-                    let src = r.descriptor.unwrap_or(1);
-                    if let Err(e) = self.dup_output(src, &target, io) {
-                        self.error(&e, io);
-                        return Some(Flow::normal(1));
-                    }
-                }
-                RedirectOp::DuplicateIn => {
-                    let src = r.descriptor.unwrap_or(0);
-                    if let Err(e) = self.dup_input(src, &target, io) {
-                        self.error(&e, io);
-                        return Some(Flow::normal(1));
-                    }
-                }
+                RedirectOp::DuplicateOut | RedirectOp::DuplicateIn => dup_fd(fd, &target, io),
+            };
+            if let Err(e) = result {
+                self.error(&e, io);
+                return Some(Flow::normal(1));
             }
         }
         None
@@ -1225,6 +1262,71 @@ impl Shell {
         io: &Io,
         default_path: bool,
     ) -> Result<Child, String> {
+        let mut cmd = self.external_command(words, assignments, io, default_path)?;
+        let child = cmd.spawn().map_err(|e| format!("{}: {}", words[0], e))?;
+        self.profile.forks += 1;
+        Ok(child)
+    }
+
+    /// `exec cmd...` replaces the shell; `exec` with only redirects makes
+    /// them permanent by moving the opened files onto the shell's own fds.
+    fn exec_builtin(
+        &mut self,
+        args: &[String],
+        assignments: &[(String, String)],
+        redirects: &[Redirect],
+        cmd_io: &Io,
+    ) -> Flow {
+        let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
+        let _ = io::stdout().flush();
+        if !args.is_empty() {
+            let err = match self.external_command(args, assignments, cmd_io, false) {
+                Ok(mut command) => command.exec(),
+                Err(e) => io::Error::other(e),
+            };
+            self.error(&format!("exec: {}: {}", args[0], err), cmd_io);
+            let status = if err.kind() == io::ErrorKind::NotFound { 127 } else { 126 };
+            return Flow { kind: FlowKind::Exit, status };
+        }
+        for (k, v) in assignments {
+            self.set_var(k, v.clone());
+        }
+        for r in redirects {
+            let fd = r.descriptor.unwrap_or(match r.op {
+                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn => 0,
+                _ => 1,
+            });
+            // `exec 3>&-` closes the shell's own fd.
+            if fd > 2 && cmd_io.extra.iter().rev().find(|(k, _)| *k == fd).is_some_and(|(_, f)| f.is_none()) {
+                unsafe { close(fd as i32) };
+                continue;
+            }
+            let res = fd_of(cmd_io, fd).and_then(|src| {
+                if src.as_raw_fd() == fd as i32 {
+                    // The copy already landed on `fd`: keep it, inheritable.
+                    unsafe { fcntl(src.into_raw_fd(), F_SETFD, 0) };
+                    Ok(())
+                } else if unsafe { dup2(src.as_raw_fd(), fd as i32) } < 0 {
+                    Err(io::Error::last_os_error().to_string())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(e) = res {
+                self.error(&format!("exec: fd {}: {}", fd, e), cmd_io);
+                return Flow::normal(1);
+            }
+        }
+        Flow::normal(0)
+    }
+
+    fn external_command(
+        &self,
+        words: &[String],
+        assignments: &[(String, String)],
+        io: &Io,
+        default_path: bool,
+    ) -> Result<Command, String> {
         // `command -p`: resolve explicitly against the fixed POSIX PATH so a
         // broken or hostile PATH in the parent cannot affect lookup.
         let program = if default_path && !words[0].contains('/') {
@@ -1254,9 +1356,34 @@ impl Shell {
         };
         cmd.stdout(out_stdio(&io.stdout));
         cmd.stderr(out_stdio(&io.stderr));
-        let child = cmd.spawn().map_err(|e| format!("{}: {}", words[0], e))?;
-        self.profile.forks += 1;
-        Ok(child)
+        // Install fds above 2 in the child. The source fds are close-on-exec
+        // and stay open in `io` until the command is spawned.
+        let extra: Vec<(i32, i32)> = io
+            .extra
+            .iter()
+            .map(|(n, f)| (*n as i32, f.as_ref().map_or(-1, |f| f.as_raw_fd())))
+            .collect();
+        if !extra.is_empty() {
+            // Only async-signal-safe calls run between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    for &(n, src) in &extra {
+                        let rc = if src < 0 {
+                            close(n)
+                        } else if src == n {
+                            fcntl(n, F_SETFD, 0)
+                        } else {
+                            dup2(src, n)
+                        };
+                        if rc < 0 && src >= 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(cmd)
     }
 
     fn env_vars(&self) -> Vec<(String, String)> {
@@ -1729,6 +1856,7 @@ impl Shell {
             stdin: InputStream::Inherit,
             stdout: OutputStream::Capture(buf.clone()),
             stderr: OutputStream::Inherit,
+            extra: Vec::new(),
         };
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
         self.exec_list(&program.stmts, &io, &mut ctx);
@@ -1862,6 +1990,41 @@ impl Shell {
                     a.pop();
                 }
                 Flow::normal(if test_expr(&a, self) { 0 } else { 1 })
+            }
+            "." => {
+                let Some(file) = args.first() else {
+                    self.error(".: filename argument required", io);
+                    return Flow::normal(2);
+                };
+                // POSIX: a name without `/` is looked up on PATH only (as in
+                // dash), and the file need only be readable.
+                let path = if file.contains('/') {
+                    Some(file.clone())
+                } else {
+                    self.var("PATH").unwrap_or_default().split(':').find_map(|dir| {
+                        let p = std::path::Path::new(if dir.is_empty() { "." } else { dir }).join(file);
+                        p.is_file().then(|| p.to_string_lossy().into_owned())
+                    })
+                };
+                let src = match path.map(std::fs::read_to_string) {
+                    Some(Ok(src)) => src,
+                    _ => {
+                        // Special builtin error: a non-interactive shell exits.
+                        self.error(&format!(".: cannot open {}", file), io);
+                        return Flow { kind: FlowKind::Exit, status: 2 };
+                    }
+                };
+                let program = match crate::parse(&src) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.error(&format!(".: {}: {}", file, e.message), io);
+                        return Flow { kind: FlowKind::Exit, status: 2 };
+                    }
+                };
+                let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+                let flow = self.exec_list(&program.stmts, io, &mut ctx);
+                // `return` in a sourced file ends only that file.
+                if flow.kind == FlowKind::Return { Flow::normal(flow.status) } else { flow }
             }
             "eval" => {
                 let src = args.join(" ");

@@ -518,3 +518,34 @@ fn pipeline_stages_can_be_compound_and_run_as_subshells() {
         "20000\n<a>\n<b>\ng\ny\nx=[]\nv=hi\nneg=0\n"
     );
 }
+
+#[test]
+fn high_fds_dot_and_exec_redirects() {
+    let dir = path("fds");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(format!("{dir}/lib.sh"), "echo sourced $x\nlib_f() { echo libf; }\nreturn 3\necho no\n").unwrap();
+    // Runs in a child zrsh process because `exec` changes process-wide fds.
+    let script = format!(
+        "cd {dir}\n\
+         echo x 5>f5 > out\n\
+         {{ echo to3 >&3; }} 3>f3\n\
+         sh -c 'echo ext3 >&3' 3>>f3\n\
+         x=1; . ./lib.sh >> out; echo \"ret=$?\" >> out; lib_f >> out\n\
+         exec 4>f4; echo via4 >&4; sh -c 'echo ext4 >&4'; exec 4>&-\n\
+         echo closed >&4 2>/dev/null || echo close-failed >> out\n\
+         exec 3<f3; read l <&3; echo \"read3=$l\" >> out\n\
+         exec echo replaced >> out\n\
+         echo not-reached >> out\n"
+    );
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", &script])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let read = |f: &str| fs::read_to_string(format!("{dir}/{f}")).unwrap();
+    assert_eq!(read("f5"), "");
+    assert_eq!(read("f3"), "to3\next3\n");
+    assert_eq!(read("f4"), "via4\next4\n");
+    assert_eq!(read("out"), "x\nsourced 1\nret=3\nlibf\nclose-failed\nread3=to3\nreplaced\n");
+}
