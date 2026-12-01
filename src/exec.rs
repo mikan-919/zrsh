@@ -74,6 +74,8 @@ pub struct Shell {
     pub strict: bool,
     pub error_cmd: String,
     pub error_status: i32,
+    /// Signal/EXIT trap actions. `None` means default, `Some("")` means ignore.
+    pub traps: HashMap<String, Option<String>>,
     pub opts: Options,
     pub profile: Profile,
 }
@@ -95,6 +97,7 @@ impl Default for Shell {
             strict: false,
             error_cmd: String::new(),
             error_status: 0,
+            traps: HashMap::new(),
             opts: Options::default(),
             profile: Profile::default(),
         }
@@ -125,6 +128,45 @@ impl Flow {
 }
 
 type Capture = Rc<RefCell<Vec<u8>>>;
+
+// POSIX process-control calls that Rust's standard library does not expose.
+// These are Linux ABI declarations; zrsh targets POSIX systems but this build
+// only needs the layout on the platforms we test (x86_64/aarch64 Linux).
+extern "C" {
+    fn umask(mask: u32) -> u32;
+    fn times(buf: *mut Tms) -> i64;
+    fn sysconf(name: i32) -> i64;
+    fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+    fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+}
+
+#[repr(C)]
+struct Tms {
+    utime: i64,
+    stime: i64,
+    cutime: i64,
+    cstime: i64,
+}
+
+#[repr(C)]
+struct Rlimit {
+    cur: u64,
+    max: u64,
+}
+
+const _SC_CLK_TCK: i32 = 2;
+const RLIMIT_CPU: i32 = 0;
+const RLIMIT_FSIZE: i32 = 1;
+const RLIMIT_DATA: i32 = 2;
+const RLIMIT_STACK: i32 = 3;
+const RLIMIT_CORE: i32 = 4;
+const RLIMIT_RSS: i32 = 5;
+const RLIMIT_NPROC: i32 = 6;
+const RLIMIT_NOFILE: i32 = 7;
+const RLIMIT_MEMLOCK: i32 = 8;
+const RLIMIT_AS: i32 = 9;
+const RLIM_INFINITY: u64 = u64::MAX;
+const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
 
 enum InputStream {
     Inherit,
@@ -230,10 +272,33 @@ impl Shell {
         let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
         let flow = self.exec_list(&program.stmts, &io, &mut ctx);
         self.profile.exec_ns = started.elapsed().as_nanos();
-        match flow.kind {
+        let status = match flow.kind {
             FlowKind::Exit => flow.status,
             _ => self.status,
+        };
+        self.run_exit_trap(status)
+    }
+
+    /// Execute `trap ... EXIT` (also `trap ... 0`) once. The trap's own status
+    /// does not change the exit code unless it explicitly calls `exit`.
+    fn run_exit_trap(&mut self, status: i32) -> i32 {
+        let Some(action) = self.traps.remove("EXIT").flatten() else {
+            return status;
+        };
+        if action.is_empty() {
+            return status;
         }
+        let program = match crate::parse(&action) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error(&format!("trap: {}", e.message), &Io::default());
+                return status;
+            }
+        };
+        let io = Io::default();
+        let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
+        let flow = self.exec_list(&program.stmts, &io, &mut ctx);
+        if flow.kind == FlowKind::Exit { flow.status } else { status }
     }
 
     fn exec_list(&mut self, stmts: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
@@ -724,6 +789,54 @@ impl Shell {
             };
             return Prepared { flow, child: None };
         }
+        // `command` suppresses function lookup; `-p` uses a fixed safe PATH.
+        // `-v`/`-V` are queries handled wholly by the builtin.
+        if name == "command" {
+            let mut j = 1;
+            let mut default_path = false;
+            let mut query = false;
+            let mut bad = false;
+            while j < words.len() {
+                match words[j].as_str() {
+                    "-p" => { default_path = true; j += 1; }
+                    "-v" | "-V" => { query = true; j += 1; }
+                    "--" => { j += 1; break; }
+                    s if s.starts_with('-') && s.len() > 1 => { bad = true; break; }
+                    _ => break,
+                }
+            }
+            if bad {
+                self.error("command: invalid option", &cmd_io);
+                return Prepared::normal(2);
+            }
+            if query || j >= words.len() {
+                self.profile.builtins += 1;
+                for (k, v) in assignments {
+                    self.set_var(&k, v);
+                }
+                let flow = self.builtin("command", &words[1..], &cmd_io);
+                self.status = flow.status;
+                return Prepared { flow, child: None };
+            }
+            let mut target_words = vec![words[j].clone()];
+            target_words.extend_from_slice(&words[j + 1..]);
+            if is_builtin(&target_words[0]) {
+                self.profile.builtins += 1;
+                for (k, v) in assignments {
+                    self.set_var(&k, v);
+                }
+                let flow = self.builtin(&target_words[0], &target_words[1..], &cmd_io);
+                self.status = flow.status;
+                return Prepared { flow, child: None };
+            }
+            return match self.spawn_external(&target_words, &assignments, &cmd_io, default_path) {
+                Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
+                Err(e) => {
+                    self.error(&e, &cmd_io);
+                    Prepared::normal(127)
+                }
+            };
+        }
         if is_builtin(&name) {
             self.profile.builtins += 1;
             for (k, v) in assignments {
@@ -733,7 +846,7 @@ impl Shell {
             self.status = flow.status;
             return Prepared { flow, child: None };
         }
-        match self.spawn_external(&words, &assignments, &cmd_io) {
+        match self.spawn_external(&words, &assignments, &cmd_io, false) {
             Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
             Err(e) => {
                 self.error(&e, &cmd_io);
@@ -972,10 +1085,24 @@ impl Shell {
         words: &[String],
         assignments: &[(String, String)],
         io: &Io,
+        default_path: bool,
     ) -> Result<Child, String> {
-        let mut cmd = Command::new(&words[0]);
+        // `command -p`: resolve explicitly against the fixed POSIX PATH so a
+        // broken or hostile PATH in the parent cannot affect lookup.
+        let program = if default_path && !words[0].contains('/') {
+            find_on_path(&words[0], DEFAULT_COMMAND_PATH).unwrap_or_else(|| words[0].clone())
+        } else {
+            words[0].clone()
+        };
+        let mut cmd = Command::new(&program);
+        if default_path {
+            cmd.env("PATH", DEFAULT_COMMAND_PATH);
+        }
         cmd.args(&words[1..]);
         for (k, v) in self.env_vars() {
+            if default_path && k == "PATH" {
+                continue;
+            }
             cmd.env(k, v);
         }
         for (k, v) in assignments {
@@ -1105,13 +1232,16 @@ impl Shell {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut i = 0;
         let mut quote: Option<char> = None;
+        let mut quote_start_len = 0;
         let mut literal = String::new();
         while i < chars.len() {
             let c = chars[i];
             match quote {
                 Some('\'') => {
                     if c == '\'' {
-                        if !literal.is_empty() {
+                        // An empty quoted segment still contributes one field,
+                        // but must not add a second piece next to `${a[@]}`.
+                        if pieces.len() == quote_start_len {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
                         quote = None;
@@ -1122,7 +1252,7 @@ impl Shell {
                 }
                 Some('"') => {
                     if c == '"' {
-                        if !literal.is_empty() {
+                        if pieces.len() == quote_start_len {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
                         quote = None;
@@ -1160,6 +1290,7 @@ impl Shell {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
                         quote = Some(c);
+                        quote_start_len = pieces.len();
                         i += 1;
                     }
                     '\\' if i + 1 < chars.len() => {
@@ -1606,13 +1737,240 @@ impl Shell {
                 }
                 Flow::normal(0)
             }
-            "command" => {
-                self.error("command: builtin form only (use an external path)", io);
-                Flow::normal(1)
-            }
-            "trap" | "umask" | "times" | "wait" | "ulimit" => Flow::normal(0),
+            "command" => self.builtin_command(args, io),
+            "trap" => self.builtin_trap(args, io),
+            "umask" => self.builtin_umask(args, io),
+            "times" => self.builtin_times(io),
+            "wait" => self.builtin_wait(args, io),
+            "ulimit" => self.builtin_ulimit(args, io),
             _ => Flow::normal(0),
         }
+    }
+
+    fn builtin_command(&self, args: &[String], io: &Io) -> Flow {
+        // `-v` prints just the resolved name/path; `-V` adds the kind.
+        let mut verbose = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-v" => { verbose = false; i += 1; }
+                "-V" => { verbose = true; i += 1; }
+                "-p" | "--" => { i += 1; }
+                _ => break,
+            }
+        }
+        if i >= args.len() {
+            return Flow::normal(0);
+        }
+        let path = self
+            .var("PATH")
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_else(|| DEFAULT_COMMAND_PATH.to_string());
+        let mut status = 0;
+        for name in &args[i..] {
+            let found = if self.functions.contains_key(name) {
+                Some((name.clone(), "function"))
+            } else if is_builtin(name) {
+                Some((name.clone(), "shell builtin"))
+            } else {
+                find_on_path(name, &path).map(|p| (p, "external"))
+            };
+            match found {
+                Some((text, kind)) => {
+                    let line = if verbose {
+                        format!("{} is {}\n", name, kind)
+                    } else {
+                        format!("{}\n", text)
+                    };
+                    self.write_out(io, line.as_bytes());
+                }
+                None => status = 1,
+            }
+        }
+        Flow::normal(status)
+    }
+
+    fn builtin_trap(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.is_empty() {
+            let mut names: Vec<String> = self
+                .traps
+                .iter()
+                .filter(|(_, v)| v.is_some())
+                .map(|(k, _)| k.clone())
+                .collect();
+            names.sort();
+            for name in names {
+                let action = self.traps.get(&name).and_then(|v| v.clone()).unwrap_or_default();
+                let escaped = action.replace('\'', "'\\''");
+                self.write_out(io, format!("trap -- '{}' {}\n", escaped, name).as_bytes());
+            }
+            return Flow::normal(0);
+        }
+        let action = if args[0] == "-" { None } else { Some(args[0].clone()) };
+        if args.len() < 2 {
+            self.error("trap: missing signal", io);
+            return Flow::normal(2);
+        }
+        let mut status = 0;
+        for sig in &args[1..] {
+            match normalize_signal(sig) {
+                Some(name) if action.is_none() => {
+                    self.traps.remove(&name);
+                }
+                Some(name) => {
+                    self.traps.insert(name, action.clone());
+                }
+                None => {
+                    self.error(&format!("trap: unknown signal '{}'", sig), io);
+                    status = 1;
+                }
+            }
+        }
+        Flow::normal(status)
+    }
+
+    fn builtin_umask(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.len() > 1 {
+            self.error("umask: too many arguments", io);
+            return Flow::normal(2);
+        }
+        let requested = match args.first() {
+            Some(s) => match u32::from_str_radix(s, 8) {
+                Ok(v) if v <= 0o777 => Some(v),
+                _ => {
+                    self.error(&format!("umask: invalid mask '{}'", s), io);
+                    return Flow::normal(1);
+                }
+            },
+            None => None,
+        };
+        // POSIX has no read-only umask: query by setting a temporary mask and
+        // immediately restoring it.
+        let old = unsafe { umask(0o777) };
+        unsafe { umask(requested.unwrap_or(old)) };
+        if requested.is_none() {
+            self.write_out(io, format!("{:04o}\n", old).as_bytes());
+        }
+        Flow::normal(0)
+    }
+
+    fn builtin_times(&self, io: &Io) -> Flow {
+        let mut buf = Tms { utime: 0, stime: 0, cutime: 0, cstime: 0 };
+        unsafe { times(&mut buf) };
+        let ticks = unsafe { sysconf(_SC_CLK_TCK) };
+        let ticks = if ticks > 0 { ticks as f64 } else { 100.0 };
+        let secs = |v: i64| v as f64 / ticks;
+        let line = format!(
+            "{:.2} {:.2}\n{:.2} {:.2}\n",
+            secs(buf.utime), secs(buf.stime), secs(buf.cutime), secs(buf.cstime)
+        );
+        self.write_out(io, line.as_bytes());
+        Flow::normal(0)
+    }
+
+    fn builtin_wait(&self, args: &[String], io: &Io) -> Flow {
+        // zrsh has no background jobs (`&` is parsed but runs synchronously),
+        // so there is never a live child to wait for.
+        for pid in args {
+            self.error(&format!("wait: {}: not a child of this shell", pid), io);
+            return Flow::normal(127);
+        }
+        Flow::normal(0)
+    }
+
+    fn builtin_ulimit(&mut self, args: &[String], io: &Io) -> Flow {
+        const LIMITS: &[(&str, i32, &str, u64)] = &[
+            ("-c", RLIMIT_CORE, "core file size (blocks)", 512),
+            ("-d", RLIMIT_DATA, "data seg size (bytes)", 1),
+            ("-f", RLIMIT_FSIZE, "file size (blocks)", 512),
+            ("-l", RLIMIT_MEMLOCK, "max locked memory (bytes)", 1),
+            ("-m", RLIMIT_RSS, "resident set size (bytes)", 1),
+            ("-n", RLIMIT_NOFILE, "open files", 1),
+            ("-s", RLIMIT_STACK, "stack size (bytes)", 1),
+            ("-t", RLIMIT_CPU, "cpu time (seconds)", 1),
+            ("-u", RLIMIT_NPROC, "max user processes", 1),
+            ("-v", RLIMIT_AS, "virtual memory (bytes)", 1),
+        ];
+        let mut hard = false;
+        let mut all = false;
+        let mut selected: Option<usize> = None;
+        let mut value: Option<String> = None;
+        for a in args {
+            match a.as_str() {
+                "-H" => hard = true,
+                "-S" => hard = false,
+                "-a" => all = true,
+                s if s.starts_with('-') => {
+                    match LIMITS.iter().position(|(flag, _, _, _)| *flag == s) {
+                        Some(i) => selected = Some(i),
+                        None => {
+                            self.error(&format!("ulimit: invalid option '{}'", s), io);
+                            return Flow::normal(2);
+                        }
+                    }
+                }
+                s => {
+                    if value.is_some() {
+                        self.error("ulimit: too many arguments", io);
+                        return Flow::normal(2);
+                    }
+                    value = Some(s.to_string());
+                }
+            }
+        }
+        let show = |v: u64, scale: u64| -> String {
+            if v == RLIM_INFINITY {
+                "unlimited".to_string()
+            } else {
+                (v / scale).to_string()
+            }
+        };
+        if all {
+            for (_, res, desc, scale) in LIMITS {
+                let mut r = Rlimit { cur: 0, max: 0 };
+                if unsafe { getrlimit(*res, &mut r) } != 0 {
+                    self.error("ulimit: getrlimit failed", io);
+                    return Flow::normal(1);
+                }
+                let v = if hard { r.max } else { r.cur };
+                self.write_out(io, format!("{}: {}\n", desc, show(v, *scale)).as_bytes());
+            }
+            return Flow::normal(0);
+        }
+        let idx = selected.unwrap_or(1); // POSIX default is `-f`.
+        let (_, res, _, scale) = LIMITS[idx];
+        let mut r = Rlimit { cur: 0, max: 0 };
+        if unsafe { getrlimit(res, &mut r) } != 0 {
+            self.error("ulimit: getrlimit failed", io);
+            return Flow::normal(1);
+        }
+        let Some(v) = value else {
+            let current = if hard { r.max } else { r.cur };
+            self.write_out(io, format!("{}\n", show(current, scale)).as_bytes());
+            return Flow::normal(0);
+        };
+        let new = match v.as_str() {
+            "unlimited" => RLIM_INFINITY,
+            "hard" => r.max,
+            "soft" => r.cur,
+            s => match s.parse::<u64>() {
+                Ok(n) => n.saturating_mul(scale),
+                Err(_) => {
+                    self.error(&format!("ulimit: invalid number '{}'", s), io);
+                    return Flow::normal(1);
+                }
+            },
+        };
+        if hard {
+            r.max = new;
+        } else {
+            r.cur = new.min(r.max);
+        }
+        if unsafe { setrlimit(res, &r) } != 0 {
+            self.error("ulimit: setrlimit failed", io);
+            return Flow::normal(1);
+        }
+        Flow::normal(0)
     }
 
     fn builtin_set(&mut self, args: &[String]) -> Flow {
@@ -1916,6 +2274,44 @@ fn assignment_parts(w: &Word) -> Result<(String, String), String> {
         return Ok((key, value));
     }
     Ok((key, value))
+}
+
+fn find_on_path(name: &str, path: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.contains('/') {
+        let p = std::path::Path::new(name);
+        let executable = std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        return executable.then(|| name.to_string());
+    }
+    for dir in path.split(':') {
+        let dir = if dir.is_empty() { "." } else { dir };
+        let candidate = std::path::Path::new(dir).join(name);
+        let executable = std::fs::metadata(&candidate)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if executable {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn normalize_signal(s: &str) -> Option<String> {
+    let s = s.strip_prefix("SIG").unwrap_or(s);
+    let up = s.to_ascii_uppercase();
+    if up == "0" || up == "EXIT" {
+        return Some("EXIT".to_string());
+    }
+    const NAMES: &[&str] = &[
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+        "USR2", "PIPE", "ALRM", "TERM", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
+    ];
+    if NAMES.contains(&up.as_str()) || up.parse::<u32>().is_ok() {
+        return Some(up);
+    }
+    None
 }
 
 fn is_builtin(name: &str) -> bool {

@@ -16,6 +16,8 @@ use crate::ast::{
 pub enum Tok {
     Word(Word),
     Op(String),
+    /// All-digit word written directly before `<` or `>` (POSIX IO_NUMBER).
+    IoNumber(String),
     Nl,
     /// Here-document body that follows the delimiter word emitted for `<<`.
     HereDoc(String),
@@ -424,6 +426,10 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
         if raw.is_empty() {
             continue;
         }
+        if kind == QuoteKind::Unquoted && is_digit(&raw) && i < n && (chars[i] == '<' || chars[i] == '>') {
+            tokens.push(Tok::IoNumber(raw));
+            continue;
+        }
         tokens.push(Tok::Word(Word { raw, quoted: kind }));
     }
     tokens
@@ -582,6 +588,7 @@ impl Parser {
                 }
                 self.parse_simple()
             },
+            Some(Tok::IoNumber(_)) => self.parse_simple(),
             _ => Err(ParseError::new("unexpected token at statement start")),
         }
     }
@@ -797,30 +804,33 @@ impl Parser {
                     if words.is_empty() && is_reserved(w.raw.as_str()) {
                         break;
                     }
-                    // descriptor + redirect: digit followed by a redirect op
-                    if is_digit(w.raw.as_str()) {
-                        let next_op = self.peek_at(1).cloned();
-                        if let Some(Tok::Op(o)) = next_op {
-                            if matches!(o.as_str(), ">" | ">>" | "<" | ">&" | "<&") {
-                                let d = w.raw.parse::<u8>().unwrap();
-                                self.next(); // consume digit
-                                self.next(); // consume op
-                                if let Some(Tok::Word(t)) = self.peek().cloned() {
-                                    self.next();
-                                    redirects.push(Redirect {
-                                        descriptor: Some(d),
-                                        op: redirect_op_of(&o),
-                                        target: RedirectTarget::Word(t.raw.clone()),
-                                    });
-                                    continue;
-                                } else {
-                                    return Err(ParseError::new("redirect requires target"));
-                                }
-                            }
-                        }
-                    }
                     words.push(w.clone());
                     self.next();
+                    continue;
+                },
+                // descriptor + redirect: the tokenizer only emits IoNumber when
+                // the digits touch `<`/`>`, so `echo 5 > f` keeps `5` as an arg.
+                Some(Tok::IoNumber(num)) => {
+                    let Some(Tok::Op(o)) = self.peek_at(1).cloned() else {
+                        return Err(ParseError::new("redirect requires operator"));
+                    };
+                    if !matches!(o.as_str(), ">" | ">>" | "<" | ">&" | "<&") {
+                        return Err(ParseError::new(format!("unsupported redirect '{}{}'", num, o)));
+                    }
+                    let d = num
+                        .parse::<u8>()
+                        .map_err(|_| ParseError::new(format!("bad file descriptor '{}'", num)))?;
+                    self.next(); // consume digit
+                    self.next(); // consume op
+                    let Some(Tok::Word(t)) = self.peek().cloned() else {
+                        return Err(ParseError::new("redirect requires target"));
+                    };
+                    self.next();
+                    redirects.push(Redirect {
+                        descriptor: Some(d),
+                        op: redirect_op_of(&o),
+                        target: RedirectTarget::Word(t.raw.clone()),
+                    });
                     continue;
                 },
                 Some(Tok::Op(op)) => {

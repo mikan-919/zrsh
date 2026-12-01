@@ -348,3 +348,118 @@ fn local_array_is_scoped_to_function() {
     assert_eq!(status, 0);
     assert_eq!(fs::read_to_string(&out).unwrap(), "local:local\nglobal:global\n");
 }
+
+#[test]
+fn exit_trap_runs_and_preserves_exit_status() {
+    let out = path("trap-exit");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "trap 'echo bye >> {out}' EXIT; echo start > {out}; exit 4"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 4);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "start\nbye\n");
+}
+
+#[test]
+fn trap_lists_ignores_and_resets() {
+    let out = path("trap-list");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "trap 'echo a' INT; trap '' TERM; trap > {out}; \
+         trap - INT TERM; trap >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(text.contains("trap -- 'echo a' INT\n"), "{}", text);
+    assert!(text.contains("trap -- '' TERM\n"), "{}", text);
+    assert_eq!(text.lines().filter(|l| l.starts_with("trap --")).count(), 2);
+}
+
+#[test]
+fn command_query_and_function_bypass() {
+    let out = path("command");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "echo() {{ printf 'fake\\n'; }}; \
+         command echo real > {out}; echo >> {out}; \
+         command -v printf >> {out}; \
+         command -v nosuch >> {out}; printf 's=%s\\n' \"$?\" >> {out}; \
+         f() {{ :; }}; command -v f >> {out}; \
+         command -V f >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "real\nfake\nprintf\ns=1\nf\nf is function\n"
+    );
+}
+
+#[test]
+fn umask_query_set_and_restore() {
+    let out = path("umask");
+    let _ = fs::remove_file(&out);
+    let src = format!("umask > {out}; umask 0077 >> {out}; umask >> {out}; umask 0022 >> {out}; umask >> {out}");
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let lines: Vec<String> = fs::read_to_string(&out).unwrap().lines().map(String::from).collect();
+    // Setting the mask prints nothing; only the bare queries produce output.
+    assert_eq!(lines[1..], ["0077", "0022"]);
+    // Restore whatever the process mask was before the test.
+    let src = format!("umask {}", lines[0]);
+    run(&src);
+}
+
+#[test]
+fn times_and_wait_builtins() {
+    let out = path("times-wait");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "times > {out}; wait >> {out}; echo w=$? >> {out}; \
+         wait 999999 2>/dev/null >> {out}; echo x=$? >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let text = fs::read_to_string(&out).unwrap();
+    let mut lines = text.lines();
+    for _ in 0..2 {
+        let line = lines.next().expect("times reports two lines");
+        assert_eq!(line.split_whitespace().count(), 2, "{}", line);
+        assert!(line.split_whitespace().all(|f| f.parse::<f64>().is_ok()), "{}", line);
+    }
+    assert_eq!(lines.next(), Some("w=0"));
+    assert_eq!(lines.next(), Some("x=127"));
+}
+
+#[test]
+fn ulimit_query_and_set() {
+    let out = path("ulimit");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "old=$(ulimit -n); ulimit -n > {out}; ulimit -a >> {out}; \
+         ulimit -n 256; ulimit -n >> {out}; ulimit -n $old; ulimit -n >> {out}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let text = fs::read_to_string(&out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].parse::<u64>().is_ok(), "{}", lines[0]);
+    assert_eq!(lines.len(), 13);
+    assert!(text.contains("open files: "));
+    assert_eq!(lines[11], "256");
+    assert_eq!(lines[12], lines[0]);
+}
+
+#[test]
+fn digits_before_redirect_are_fd_only_when_adjacent() {
+    let out = path("ionum");
+    let err = path("ionum-err");
+    let _ = fs::remove_file(&out);
+    let src = format!("echo 5 > {out}; echo 7 1>>{out}; 2>{err} ls /nonexistent-zrsh");
+    run(&src);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "5\n7\n");
+    assert!(!fs::read_to_string(&err).unwrap().is_empty());
+    assert!(zrsh::parser::parse("echo x 300>/dev/null").is_err());
+}

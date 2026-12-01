@@ -78,7 +78,7 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`, `readonly`,
   `local`, `unset`, `read`, `collect`, `test`, `[`, `eval`, `type`,
-  `command`, `trap`, `umask`, `times`, `wait`, `ulimit`（後者 5 つは no-op）
+  `command`（`-p` / `-v` / `-V`）, `trap`, `umask`, `times`, `wait`, `ulimit`
 - `set -e`, `set -u`, `set -f`, `set -x`, `set -o pipefail`
 
 ## 既知の制限（仕様との差分）
@@ -86,8 +86,9 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 仕様書の全範囲はまだ実装していません。以下は明示的に未対応／簡略化です。
 
 - fd 複製は fd 0/1/2 のみ対応（`3>&1` のような動的 fd 番号は未対応）
-- `trap` / `umask` / `times` / `wait` / `ulimit` は no-op
-- 予約語（`if`, `done`, `fi` 等）をコマンド引数に置けない
+- `trap` は `EXIT` のみ実行する。シグナル名の登録・一覧・解除はできるが、シグナルハンドラは設置しない
+- `&` はバックグラウンド実行せず同期実行するため、`wait` は常に即座に返る
+- リダイレクトをコマンド名より前に置く形（`>f cmd`）と、複合コマンドへのリダイレクト（`fi >f`）は未対応（`2>f cmd` は可）
 - 代入値のグロブ抑制や IFS の詳細、動的スコープの厳密な再現は未完了
 - `echo` は `-n` とバックスラッシュ解釈のみ（仕様の dash 方式に合わせた簡略版）
 - `catch` の `line` は AST に位置情報がないため、ソース中のコマンド文字列の
