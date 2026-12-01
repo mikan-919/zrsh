@@ -1859,7 +1859,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
-                        let (exp, next) = self.expand_dollar(&chars, i + 1, io)?;
+                        let (exp, next) = self.expand_dollar(&chars, i + 1, true, io)?;
                         self.push_expansion(&mut pieces, exp, true, scalar)?;
                         i = next;
                     } else if c == '`' {
@@ -1904,7 +1904,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
-                        let (exp, next) = self.expand_dollar(&chars, i + 1, io)?;
+                        let (exp, next) = self.expand_dollar(&chars, i + 1, false, io)?;
                         self.push_expansion(&mut pieces, exp, false, scalar)?;
                         i = next;
                     }
@@ -1981,6 +1981,8 @@ impl Shell {
                 let text = values.join(&sep);
                 pieces.push(if quoted { Piece::quoted(text) } else { Piece::expansion(text) });
             }
+            Expansion::Pieces(parts) if scalar => pieces.push(Piece::quoted(pieces_text(&parts))),
+            Expansion::Pieces(parts) => pieces.extend(parts),
             Expansion::Positional { values, .. } => pieces.push(Piece {
                 text: String::new(),
                 split: false,
@@ -1992,7 +1994,7 @@ impl Shell {
         Ok(())
     }
 
-    fn expand_dollar(&mut self, chars: &[char], start: usize, io: &Io) -> Result<(Expansion, usize), String> {
+    fn expand_dollar(&mut self, chars: &[char], start: usize, in_dq: bool, io: &Io) -> Result<(Expansion, usize), String> {
         if start >= chars.len() {
             return Ok((Expansion::Scalar("$".into()), start));
         }
@@ -2003,7 +2005,7 @@ impl Shell {
                     .ok_or_else(|| format!("unmatched '{}'", chars[start]))?;
                 if chars[start] == '{' {
                     let inner: String = chars[start + 1..end - 1].iter().collect();
-                    return Ok((self.expand_braced(&inner, io)?, end));
+                    return Ok((self.expand_braced(&inner, in_dq, io)?, end));
                 }
                 if chars.get(start + 1) == Some(&'(') && end >= start + 4 && chars[end - 2] == ')' {
                     // `$((expr))`: parameters and substitutions inside are
@@ -2105,7 +2107,7 @@ impl Shell {
     /// `${...}`: POSIX operators (`-`, `=`, `?`, `+`, each with optional `:`,
     /// and `%`, `%%`, `#`, `##`). Plain names, `${#x}` and zrsh's array forms
     /// (`${a[1]}`, `${m.keys}`) go to `expand_parameter`.
-    fn expand_braced(&mut self, inner: &str, io: &Io) -> Result<Expansion, String> {
+    fn expand_braced(&mut self, inner: &str, in_dq: bool, io: &Io) -> Result<Expansion, String> {
         let chars: Vec<char> = inner.chars().collect();
         let bad = || format!("bad substitution: ${{{}}}", inner);
         let name_end = match chars.first() {
@@ -2138,12 +2140,24 @@ impl Shell {
             None => true,
             Some(v) => op.starts_with(':') && v.is_empty(),
         };
-        let expand_word = |shell: &mut Self| -> Result<String, String> {
-            let kind = if word.contains(['\'', '"', '\\']) { QuoteKind::Mixed } else { QuoteKind::Unquoted };
-            Ok(shell.expand_text(word, kind, true, io)?.join(" "))
+        // The word keeps its quoting: outside double quotes its quoted parts
+        // are not split; inside them a single quote is an ordinary character.
+        let word_pieces = |shell: &mut Self| -> Result<Vec<Piece>, String> {
+            let w = if in_dq { escape_single_quotes(word) } else { word.to_string() };
+            shell.expand_pieces(&w, false, io)
         };
+        let expand_word = |shell: &mut Self| -> Result<String, String> { Ok(pieces_text(&word_pieces(shell)?)) };
         let result = match op.trim_start_matches(':') {
-            "-" if use_word => expand_word(self)?,
+            "-" | "+" if use_word == (op.trim_start_matches(':') == "-") => {
+                let mut pieces = word_pieces(self)?;
+                if !in_dq {
+                    // Unquoted literal text in the word splits too (`${u:-"a b" c}`).
+                    for p in pieces.iter_mut().filter(|p| p.glob && p.array.is_none() && p.positional.is_none()) {
+                        p.split = true;
+                    }
+                }
+                return Ok(if in_dq { Expansion::Scalar(pieces_text(&pieces)) } else { Expansion::Pieces(pieces) });
+            }
             "=" if use_word => {
                 if !valid_name(&name) {
                     return Err(format!("${{{}}}: cannot assign in this way", inner));
@@ -2156,14 +2170,14 @@ impl Shell {
                 let w = expand_word(self)?;
                 return Err(if w.is_empty() { format!("{}: parameter null or not set", name) } else { format!("{}: {}", name, w) });
             }
-            "+" => if use_word { String::new() } else { expand_word(self)? },
+            "+" => String::new(),
             "-" | "=" | "?" => value.unwrap_or_default(),
             trim => {
                 if value.is_none() && self.opts.nounset {
                     return Err(format!("{}: unbound variable", name));
                 }
-                // ponytail: quoted pattern characters are still treated as glob syntax.
-                let pattern = expand_word(self)?;
+                // Quoted parts of the pattern match literally.
+                let pattern = self.expand_pattern(&Word { raw: word.to_string(), quoted: QuoteKind::Mixed }, io)?;
                 trim_pattern(&value.unwrap_or_default(), &pattern, trim)
             }
         };
@@ -2208,6 +2222,7 @@ impl Shell {
                 let len = match exp {
                     Expansion::Scalar(s) => s.chars().count(),
                     Expansion::Multi(v) | Expansion::Positional { values: v, .. } => v.len(),
+                    Expansion::Pieces(p) => pieces_text(&p).chars().count(),
                 };
                 return Ok(Expansion::Scalar(len.to_string()));
             }
@@ -3260,6 +3275,8 @@ enum Expansion {
     /// `$@` (star = false) or `$*` (star = true): POSIX positional rules,
     /// unlike zrsh arrays.
     Positional { values: Vec<String>, star: bool },
+    /// Already-expanded word parts (the word of `${x:-word}` outside quotes).
+    Pieces(Vec<Piece>),
 }
 
 #[derive(Clone)]
@@ -4740,4 +4757,46 @@ fn dollar_single_quote(chars: &[char], start: usize) -> (String, usize) {
         }
     }
     (out, (i + 1).min(chars.len()))
+}
+
+/// Text of expanded pieces with no splitting (positional elements joined
+/// by spaces).
+fn pieces_text(pieces: &[Piece]) -> String {
+    pieces
+        .iter()
+        .map(|p| match (&p.positional, &p.array) {
+            (Some((values, _)), _) | (_, Some(values)) => values.join(" "),
+            _ => p.text.clone(),
+        })
+        .collect()
+}
+
+/// Make single quotes literal (`\'`), leaving nested substitutions alone;
+/// used for `${x:-word}` inside double quotes.
+fn escape_single_quotes(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                out.extend(&chars[i..(i + 2).min(chars.len())]);
+                i += 2;
+            }
+            '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
+                let end = crate::parser::subst_end(&chars, i).unwrap_or(chars.len());
+                out.extend(&chars[i..end]);
+                i = end;
+            }
+            '\'' => {
+                out.push_str("\\'");
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
 }
