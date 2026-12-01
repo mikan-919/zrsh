@@ -11,10 +11,11 @@ use crate::ast::{
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::io::IntoRawFd;
+use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
+use std::os::unix::process::ExitStatusExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -138,6 +139,13 @@ extern "C" {
     fn sysconf(name: i32) -> i64;
     fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
     fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+    fn fork() -> i32;
+    fn _exit(status: i32) -> !;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn close(fd: i32) -> i32;
+    fn raise(sig: i32) -> i32;
+    fn memfd_create(name: *const u8, flags: u32) -> i32;
 }
 
 #[repr(C)]
@@ -167,6 +175,66 @@ const RLIMIT_MEMLOCK: i32 = 8;
 const RLIMIT_AS: i32 = 9;
 const RLIM_INFINITY: u64 = u64::MAX;
 const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
+const SIGPIPE: i32 = 13;
+const SIG_DFL: usize = 0;
+const MFD_CLOEXEC: u32 = 1;
+
+/// A started pipeline stage, waited on once every stage is running.
+enum Stage {
+    Done(i32),
+    Child(Child),
+    Forked(i32),
+}
+
+#[derive(Clone, Copy)]
+enum StageKind {
+    /// External command: spawned directly.
+    Spawn,
+    /// Output-only builtin: runs in-process, output handed on as bytes.
+    Buffered,
+    /// Anything that could loop or change shell state.
+    Fork,
+}
+
+fn wait_stages(stages: &mut [Stage]) -> Vec<i32> {
+    stages
+        .iter_mut()
+        .map(|s| match s {
+            Stage::Done(status) => *status,
+            Stage::Child(c) => c.wait().map(|s| exit_code(s.code(), s.signal())).unwrap_or(1),
+            Stage::Forked(pid) => {
+                let mut raw = 0;
+                if unsafe { waitpid(*pid, &mut raw, 0) } < 0 {
+                    return 1;
+                }
+                // WIFEXITED / WEXITSTATUS / WTERMSIG
+                if raw & 0x7f == 0 { exit_code(Some((raw >> 8) & 0xff), None) } else { exit_code(None, Some(raw & 0x7f)) }
+            }
+        })
+        .collect()
+}
+
+/// Unread here-doc or buffered bytes as a readable file, so an external
+/// command can take them without the shell writing into a pipe (which
+/// blocks once the pipe is full). The child takes everything left.
+fn bytes_file(data: &RefCell<Cursor<Vec<u8>>>) -> Result<File, String> {
+    let mut rest = Vec::new();
+    let _ = data.borrow_mut().read_to_end(&mut rest);
+    let fd = unsafe { memfd_create(b"zrsh-stdin\0".as_ptr(), MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!("memfd_create: {}", io::Error::last_os_error()));
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(&rest).map_err(|e| e.to_string())?;
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Shell status for a finished process: its exit code, or 128 + signal.
+fn exit_code(code: Option<i32>, signal: Option<i32>) -> i32 {
+    code.unwrap_or_else(|| 128 + signal.unwrap_or(0))
+}
+
 
 enum InputStream {
     Inherit,
@@ -550,70 +618,122 @@ impl Shell {
         }
     }
 
-    fn exec_pipeline(&mut self, cmds: &[SimpleCommand], io: &Io, ctx: &mut ExecCtx) -> Flow {
-        if cmds.len() == 1 {
-            return self.exec_simple(&cmds[0], io, ctx);
-        }
+    /// Every stage but the last runs as a subshell; the last runs in the
+    /// current shell (spec §2). Externals are spawned directly, output-only
+    /// builtins run in-process into a buffer, and everything else (compound
+    /// commands, functions, state-changing builtins) is forked.
+    fn exec_pipeline(&mut self, stages: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
         self.profile.flows += 1;
-        let n = cmds.len();
-        // Keep pipe ends only until each stage has cloned them. Dropping the
-        // parent's write end early is what lets a builtin at the end of a
-        // pipeline (e.g. `collect`) observe EOF instead of blocking forever.
-        let mut pipes: Vec<(Option<UnixStream>, Option<UnixStream>)> =
-            (0..n - 1).map(|_| {
-                let (read, write) = UnixStream::pair().expect("create pipe");
-                (Some(read), Some(write))
-            }).collect();
-        let mut children: Vec<Option<Child>> = Vec::with_capacity(n);
-        let mut stage_status: Vec<i32> = Vec::with_capacity(n);
-        for (i, cmd) in cmds.iter().enumerate() {
-            let stage = Io {
-                stdin: if i == 0 {
-                    io.stdin.clone()
-                } else {
-                    pipes[i - 1].0.as_ref().unwrap().try_clone().unwrap().into()
-                },
-                stdout: if i + 1 == n {
-                    io.stdout.clone()
-                } else {
-                    pipes[i].1.as_ref().unwrap().try_clone().unwrap().into()
-                },
-                stderr: io.stderr.clone(),
-            };
-            let prepared = self.prepare_simple(cmd, &stage, ctx);
-            if i > 0 {
-                pipes[i - 1].0 = None;
-            }
-            if i + 1 < n {
-                pipes[i].1 = None;
-            }
-            stage_status.push(prepared.flow.status);
-            children.push(prepared.child);
-            if prepared.flow.kind != FlowKind::Normal {
-                for c in children.iter_mut().flatten() {
-                    let _ = c.wait();
-                }
-                return prepared.flow;
-            }
-        }
-        for (i, child) in children.iter_mut().enumerate() {
-            if let Some(c) = child {
-                stage_status[i] = match c.wait() {
-                    Ok(s) => s.code().unwrap_or(1),
-                    Err(_) => 1,
+        let n = stages.len();
+        let mut running: Vec<Stage> = Vec::with_capacity(n);
+        let mut next_stdin = io.stdin.clone();
+        for (i, stage) in stages.iter().enumerate() {
+            let stdin = std::mem::replace(&mut next_stdin, InputStream::Inherit);
+            if i + 1 == n {
+                let stage_io = Io { stdin, stdout: io.stdout.clone(), stderr: io.stderr.clone() };
+                let flow = match stage {
+                    Stmt::Simple(cmd) => {
+                        let prepared = self.prepare_simple(cmd, &stage_io, ctx);
+                        if let Some(child) = prepared.child {
+                            running.push(Stage::Child(child));
+                        } else {
+                            running.push(Stage::Done(prepared.flow.status));
+                        }
+                        prepared.flow
+                    }
+                    _ => {
+                        let flow = self.exec_stmt(stage, &stage_io, ctx);
+                        running.push(Stage::Done(self.status));
+                        flow
+                    }
                 };
+                if flow.kind != FlowKind::Normal {
+                    wait_stages(&mut running);
+                    return flow;
+                }
+                break;
             }
+            let kind = self.stage_kind(stage);
+            if let (StageKind::Buffered, Stmt::Simple(cmd)) = (kind, stage) {
+                let buf: Capture = Rc::new(RefCell::new(Vec::new()));
+                let stage_io =
+                    Io { stdin, stdout: OutputStream::Capture(buf.clone()), stderr: io.stderr.clone() };
+                let prepared = self.prepare_simple(cmd, &stage_io, ctx);
+                running.push(Stage::Done(prepared.flow.status));
+                next_stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(buf.take()))));
+                continue;
+            }
+            let (read, write) = UnixStream::pair().expect("create pipe");
+            let stage_io = Io { stdin, stdout: write.into(), stderr: io.stderr.clone() };
+            match (kind, stage) {
+                (StageKind::Spawn, Stmt::Simple(cmd)) => {
+                    let prepared = self.prepare_simple(cmd, &stage_io, ctx);
+                    running.push(match prepared.child {
+                        Some(child) => Stage::Child(child),
+                        None => Stage::Done(prepared.flow.status),
+                    });
+                }
+                _ => running.push(self.fork_stage(stage, stage_io, read.as_raw_fd(), ctx)),
+            }
+            // stage_io (the parent's write end) is gone by now, so the next
+            // stage sees EOF once this one finishes.
+            next_stdin = read.into();
         }
+        let stage_status = wait_stages(&mut running);
         // POSIX: without pipefail only the last stage decides. With pipefail,
         // the rightmost non-zero stage decides (zsh-compatible with §2).
         let status = if self.opts.pipefail {
             stage_status.iter().rev().find(|&&s| s != 0).copied().unwrap_or(0)
         } else {
-            stage_status[n - 1]
+            stage_status[stage_status.len() - 1]
         };
         self.status = status;
         let flow = Flow::normal(status);
         self.check_errexit(flow, ctx)
+    }
+
+    fn stage_kind(&self, stage: &Stmt) -> StageKind {
+        let Stmt::Simple(cmd) = stage else {
+            return StageKind::Fork;
+        };
+        // Name as written; a name produced by expansion is treated as external.
+        let Some(name) = cmd.words.iter().find(|w| !is_assignment_word(w)).map(|w| w.raw.as_str()) else {
+            return StageKind::Fork; // bare assignments must not leak out
+        };
+        if matches!(name, "echo" | "printf" | "true" | "false" | ":" | "test" | "[" | "pwd") {
+            StageKind::Buffered
+        } else if self.functions.contains_key(name) || is_builtin(name) {
+            StageKind::Fork
+        } else {
+            StageKind::Spawn
+        }
+    }
+
+    /// Run one pipeline stage in a forked copy of the shell. `own_read` is the
+    /// read end of this stage's output pipe, closed in the child so a reader
+    /// that exits delivers SIGPIPE instead of blocking the child forever.
+    fn fork_stage(&mut self, stage: &Stmt, stage_io: Io, own_read: RawFd, ctx: &ExecCtx) -> Stage {
+        let _ = io::stdout().flush();
+        let pid = unsafe { fork() };
+        if pid < 0 {
+            self.error("fork failed", &stage_io);
+            return Stage::Done(1);
+        }
+        if pid > 0 {
+            return Stage::Forked(pid);
+        }
+        unsafe {
+            close(own_read);
+            signal(SIGPIPE, SIG_DFL);
+        }
+        let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
+        let flow = self.exec_stmt(stage, &stage_io, &mut sub_ctx);
+        let status = match flow.kind {
+            FlowKind::Normal | FlowKind::Break | FlowKind::Continue => self.status,
+            FlowKind::Exit | FlowKind::Return | FlowKind::Catch => flow.status,
+        };
+        let _ = io::stdout().flush();
+        unsafe { _exit(status) }
     }
 
     fn exec_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Flow {
@@ -1130,22 +1250,12 @@ impl Shell {
             InputStream::Inherit => cmd.stdin(Stdio::inherit()),
             InputStream::File(f) => cmd.stdin(Stdio::from(f.try_clone().map_err(|e| e.to_string())?)),
             InputStream::Pipe(s) => cmd.stdin(stream_stdio(s)),
-            InputStream::Bytes(_) => cmd.stdin(Stdio::piped()),
+            InputStream::Bytes(data) => cmd.stdin(Stdio::from(bytes_file(data)?)),
         };
         cmd.stdout(out_stdio(&io.stdout));
         cmd.stderr(out_stdio(&io.stderr));
-        let mut child = cmd.spawn().map_err(|e| format!("{}: {}", words[0], e))?;
+        let child = cmd.spawn().map_err(|e| format!("{}: {}", words[0], e))?;
         self.profile.forks += 1;
-        if let InputStream::Bytes(data) = &io.stdin {
-            if let Some(mut stdin) = child.stdin.take() {
-                // The child takes everything not yet read by builtins.
-                // ponytail: written before wait; a here-doc over the pipe buffer
-                // (64 KiB) blocks if the child fills its stdout pipe first.
-                let mut rest = Vec::new();
-                let _ = data.borrow_mut().read_to_end(&mut rest);
-                let _ = stdin.write_all(&rest);
-            }
-        }
         Ok(child)
     }
 
@@ -2122,19 +2232,23 @@ impl Shell {
     }
 
     fn write_out(&self, io: &Io, bytes: &[u8]) {
-        match &io.stdout {
-            OutputStream::Inherit => {
-                let _ = io::stdout().write_all(bytes);
+        let res = match &io.stdout {
+            OutputStream::Inherit => io::stdout().write_all(bytes),
+            OutputStream::File(f) => f.try_clone().and_then(|mut f| f.write_all(bytes)),
+            OutputStream::Pipe(s) => s.try_clone().and_then(|mut s| s.write_all(bytes)),
+            OutputStream::Capture(buf) => {
+                buf.borrow_mut().extend_from_slice(bytes);
+                Ok(())
             }
-            OutputStream::File(f) => {
-                let mut f = f.try_clone().expect("clone output file");
-                let _ = f.write_all(bytes);
+        };
+        // Rust ignores SIGPIPE and sockets write with MSG_NOSIGNAL, so a
+        // closed reader shows up as EPIPE. Die the way a POSIX shell would
+        // (status 141) instead of looping on writes nobody reads.
+        if res.is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
+            unsafe {
+                signal(SIGPIPE, SIG_DFL);
+                raise(SIGPIPE);
             }
-            OutputStream::Pipe(s) => {
-                let mut s = s.try_clone().expect("clone pipe");
-                let _ = s.write_all(bytes);
-            }
-            OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(bytes),
         }
     }
 

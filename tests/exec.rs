@@ -466,7 +466,7 @@ fn digits_before_redirect_are_fd_only_when_adjacent() {
 
 #[test]
 fn here_docs_expand_and_end_at_delimiter() {
-    let out = path("heredoc");
+    let out = path("heredoc-expand");
     let _ = fs::remove_file(&out);
     let src = format!(
         "v=1\ncat <<EOF >{out}\n$v \"q\" \\\"x\\\" \\$v $(echo s)\nEOF\ncat <<'EOF' >>{out}\n$v\nEOF\ncat <<-E >>{out}\n\tt\n\tE\nwhile read l; do echo \"[$l]\"; done <<EOF >>{out}\na\nb\nEOF\necho after >>{out}\n"
@@ -493,4 +493,28 @@ fn redirect_targets_expand_and_compound_commands_redirect() {
         "in\n1\n2\nlead\nb\n<in>\n<1>\n<2>\n<lead>\n<b>\n"
     );
     let _ = fs::remove_file(format!("{out}.2"));
+}
+
+#[test]
+fn pipeline_stages_can_be_compound_and_run_as_subshells() {
+    let out = path("pipe-compound");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "f() {{ i=0; while [ $i -lt 20000 ]; do echo l; i=$((i+1)); done; }}\n\
+         f | wc -l | tr -d ' ' > {out}\n\
+         printf 'a\\nb\\n' | while read x; do echo \"<$x>\"; done >> {out}\n\
+         {{ echo g; }} | cat >> {out}\n\
+         while :; do echo y; done | head -n 1 >> {out}\n\
+         x=1 | cat; cd / | cat; echo \"x=[$x]\" >> {out}\n\
+         echo hi | read v; echo \"v=$v\" >> {out}\n\
+         ! true | false; echo \"neg=$?\" >> {out}\n"
+    );
+    let cwd = std::env::current_dir().unwrap();
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(std::env::current_dir().unwrap(), cwd);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "20000\n<a>\n<b>\ng\ny\nx=[]\nv=hi\nneg=0\n"
+    );
 }

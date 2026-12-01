@@ -59,7 +59,8 @@ pub struct CatchClause {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Simple(SimpleCommand),
-    Pipeline(Vec<SimpleCommand>),
+    /// Two or more stages; every stage but the last runs in a subshell.
+    Pipeline(Vec<Stmt>),
     AndOr {
         left: Box<Stmt>,
         op: AndOrOp,

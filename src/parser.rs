@@ -575,11 +575,6 @@ impl Parser {
             Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<") => {
                 self.parse_simple()
             }
-            Some(Tok::Op(op)) if op == "!" => {
-                self.next();
-                let inner = self.parse_stmt()?;
-                Ok(Stmt::Not(Box::new(inner)))
-            },
             Some(Tok::Op(op)) if op == "(" => {
                 self.next();
                 let body = self.parse_body(&[], &[")"])?;
@@ -665,8 +660,27 @@ impl Parser {
         Ok(Stmt::Braced { body, catch, always })
     }
 
+    /// `[!] command [| command]...`; `!` negates the whole pipeline.
+    fn parse_pipeline(&mut self) -> Result<Stmt, ParseError> {
+        if self.peek_op("!") {
+            self.next();
+            let inner = self.parse_pipeline()?;
+            return Ok(Stmt::Not(Box::new(inner)));
+        }
+        let mut stages = vec![self.parse_stmt()?];
+        while self.peek_op("|") {
+            self.next();
+            self.skip_nl();
+            stages.push(self.parse_stmt()?);
+        }
+        if stages.len() == 1 {
+            return Ok(stages.pop().unwrap());
+        }
+        Ok(Stmt::Pipeline(stages))
+    }
+
     fn parse_and_or(&mut self) -> Result<Stmt, ParseError> {
-        let mut left = self.parse_stmt()?;
+        let mut left = self.parse_pipeline()?;
         while self.peek_op("&&") || self.peek_op("||") {
             let op = if self.next() == Some(Tok::Op("&&".into())) {
                 AndOrOp::And
@@ -674,7 +688,7 @@ impl Parser {
                 AndOrOp::Or
             };
             self.skip_nl();
-            let right = self.parse_stmt()?;
+            let right = self.parse_pipeline()?;
             left = Stmt::AndOr { left: Box::new(left), op, right: Box::new(right) };
         }
         Ok(left)
@@ -813,16 +827,7 @@ impl Parser {
         if simple.words.is_empty() && simple.redirects.is_empty() {
             return Err(ParseError::new("empty command"));
         }
-        let mut commands = vec![simple];
-        while self.peek_op("|") {
-            self.next();
-            commands.push(self.parse_simple_nopipe()?);
-        }
-        if commands.len() == 1 {
-            Ok(Stmt::Simple(commands.pop().unwrap()))
-        } else {
-            Ok(Stmt::Pipeline(commands))
-        }
+        Ok(Stmt::Simple(simple))
     }
 
     fn parse_simple_nopipe(&mut self) -> Result<SimpleCommand, ParseError> {
