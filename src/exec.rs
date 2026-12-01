@@ -209,6 +209,7 @@ const RLIM_INFINITY: u64 = u64::MAX;
 const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
 const SIGPIPE: i32 = 13;
 const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 const MFD_CLOEXEC: u32 = 1;
 const F_SETFD: i32 = 2;
 const F_DUPFD_CLOEXEC: i32 = 1030;
@@ -526,6 +527,28 @@ impl Shell {
         Flow::normal(status)
     }
 
+    /// Run trap actions for signals received since the last command. `$?`
+    /// is kept across the action; an `exit` inside it ends the shell.
+    fn run_pending_traps(&mut self, io: &Io) -> Option<Flow> {
+        for (name, num) in SIGNALS {
+            let Some(Some(action)) = self.traps.get(*name).cloned() else {
+                continue; // no action here: leave the signal for the owner
+            };
+            if action.is_empty() || !PENDING_SIGNALS[*num as usize].swap(false, std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            let Ok(program) = crate::parse(&action) else { continue };
+            let saved = self.status;
+            let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
+            let flow = self.exec_list(&program.stmts, io, &mut ctx);
+            if flow.kind == FlowKind::Exit {
+                return Some(flow);
+            }
+            self.status = saved;
+        }
+        None
+    }
+
     fn exec_list(&mut self, stmts: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
         let mut flow = Flow::normal(self.status);
         for stmt in stmts {
@@ -537,6 +560,9 @@ impl Shell {
                 // ponytail: raised after the statement, so the rest of a
                 // simple command like `ro=1 cmd` still runs; dash stops first.
                 return self.expansion_failed(&e, io);
+            }
+            if let Some(flow) = self.run_pending_traps(io) {
+                return flow;
             }
             if flow.kind != FlowKind::Normal {
                 return flow;
@@ -950,6 +976,15 @@ impl Shell {
         unsafe {
             close(own_read);
             signal(SIGPIPE, SIG_DFL);
+        }
+        // A subshell starts with caught signals back at their defaults;
+        // ignored ones stay ignored.
+        let caught: Vec<String> = self.traps.iter().filter(|(_, a)| a.as_deref() != Some("")).map(|(k, _)| k.clone()).collect();
+        for name in caught {
+            if let Some(num) = signal_number(&name) {
+                unsafe { signal(num, SIG_DFL) };
+            }
+            self.traps.remove(&name);
         }
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
         let flow = self.exec_stmt(stage, &stage_io, &mut sub_ctx);
@@ -2518,23 +2553,43 @@ impl Shell {
             }
             return Flow::normal(0);
         }
-        let action = if args[0] == "-" { None } else { Some(args[0].clone()) };
-        if args.len() < 2 {
+        // POSIX: a first operand that is an unsigned integer means every
+        // operand is a condition to reset.
+        let (action, conditions) = if args[0].parse::<u32>().is_ok() {
+            (None, args)
+        } else {
+            (if args[0] == "-" { None } else { Some(args[0].clone()) }, &args[1..])
+        };
+        if conditions.is_empty() {
             self.error("trap: missing signal", io);
             return Flow::normal(2);
         }
         let mut status = 0;
-        for sig in &args[1..] {
-            match normalize_signal(sig) {
-                Some(name) if action.is_none() => {
+        for sig in conditions {
+            let Some(name) = normalize_signal(sig) else {
+                self.error(&format!("trap: unknown signal '{}'", sig), io);
+                status = 1;
+                continue;
+            };
+            if let Some(num) = signal_number(&name) {
+                if name == "KILL" || name == "STOP" {
+                    self.error(&format!("trap: {} cannot be trapped", name), io);
+                    status = 1;
+                    continue;
+                }
+                let handler = match action.as_deref() {
+                    None => SIG_DFL,
+                    Some("") => SIG_IGN,
+                    Some(_) => on_trapped_signal as *const () as usize,
+                };
+                unsafe { signal(num, handler) };
+            }
+            match &action {
+                None => {
                     self.traps.remove(&name);
                 }
-                Some(name) => {
+                Some(_) => {
                     self.traps.insert(name, action.clone());
-                }
-                None => {
-                    self.error(&format!("trap: unknown signal '{}'", sig), io);
-                    status = 1;
                 }
             }
         }
@@ -3352,20 +3407,37 @@ fn find_on_path(name: &str, path: &str) -> Option<String> {
     None
 }
 
+/// Linux signal numbers (x86_64 and aarch64 agree on these).
+const SIGNALS: &[(&str, i32)] = &[
+    ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("BUS", 7), ("FPE", 8),
+    ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15),
+    ("CHLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("WINCH", 28),
+];
+
+/// Canonical trap condition name: `EXIT` or a signal name without `SIG`.
 fn normalize_signal(s: &str) -> Option<String> {
-    let s = s.strip_prefix("SIG").unwrap_or(s);
     let up = s.to_ascii_uppercase();
+    let up = up.strip_prefix("SIG").unwrap_or(&up);
     if up == "0" || up == "EXIT" {
         return Some("EXIT".to_string());
     }
-    const NAMES: &[&str] = &[
-        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV",
-        "USR2", "PIPE", "ALRM", "TERM", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
-    ];
-    if NAMES.contains(&up.as_str()) || up.parse::<u32>().is_ok() {
-        return Some(up);
+    SIGNALS
+        .iter()
+        .find(|(name, num)| *name == up || up.parse::<i32>() == Ok(*num))
+        .map(|(name, _)| name.to_string())
+}
+
+fn signal_number(name: &str) -> Option<i32> {
+    SIGNALS.iter().find(|(n, _)| *n == name).map(|(_, num)| *num)
+}
+
+/// Signals caught by a trap, set by the handler and consumed between commands.
+static PENDING_SIGNALS: [std::sync::atomic::AtomicBool; 32] = [const { std::sync::atomic::AtomicBool::new(false) }; 32];
+
+extern "C" fn on_trapped_signal(sig: i32) {
+    if let Some(flag) = PENDING_SIGNALS.get(sig as usize) {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    None
 }
 
 fn is_builtin(name: &str) -> bool {

@@ -708,3 +708,14 @@ fn background_jobs_and_wait() {
     assert_eq!(status, 0);
     assert_eq!(fs::read_to_string(&out).unwrap(), "st=3\nbg-fn\next=5\nunknown=127\n");
 }
+
+#[test]
+fn signal_traps_run_between_commands() {
+    // A child process: signal dispositions are process-wide.
+    let script = "trap 'echo caught' TERM; kill -TERM $$; echo after\n\
+                  trap '' USR1; kill -USR1 $$; echo ignored\n\
+                  trap 'echo bye; exit 7' INT; kill -INT $$; echo not-reached\n";
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", script]).output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "caught\nafter\nignored\nbye\n");
+}
