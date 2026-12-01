@@ -11,3 +11,7 @@ printf '%*d|%-*d|\n' 4 1 3 2
 printf '%.3s\n' abcdef
 printf '%s\n' a b c
 printf '%%\n'
+printf -- '-%s-%s-\n' 'a b' 'x y'
+printf '%d\n' 3abc 2>/dev/null; echo "st=$?"
+printf '[%b]\n' 'ab\ncd\cxy'; echo
+printf '[%#.0f][%#o][%#x]\n' 3 8 255

@@ -2510,12 +2510,20 @@ impl Shell {
                 Flow::normal(0)
             }
             "printf" => {
-                if args.is_empty() {
-                    return Flow::normal(0);
-                }
-                let out = printf_format(&args[0], &args[1..]);
+                let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
+                let Some(fmt) = args.first() else {
+                    self.error("printf: usage: printf format [argument...]", io);
+                    return Flow::normal(2);
+                };
+                let (out, error) = printf_format(fmt, &args[1..]);
                 self.write_out(io, out.as_bytes());
-                Flow::normal(0)
+                match error {
+                    Some(e) => {
+                        self.error(&format!("printf: {}", e), io);
+                        Flow::normal(1)
+                    }
+                    None => Flow::normal(0),
+                }
             }
             "cd" => self.builtin_cd(args, io),
             "getopts" => self.builtin_getopts(args, io),
@@ -3828,7 +3836,11 @@ fn expand_escapes(s: &str) -> String {
 /// POSIX printf: `%[flags][width][.precision]conv` with flags `-+ #0`,
 /// `*` widths, conversions d i o u x X c s b e E f F g G, and format reuse
 /// while arguments remain.
-fn printf_format(fmt: &str, args: &[String]) -> String {
+fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
+    // First error (invalid number or conversion); printing goes on except
+    // after an invalid conversion or `\c` in %b.
+    let mut error: Option<String> = None;
+    let mut stop = false;
     let chars: Vec<char> = fmt.chars().collect();
     let mut out = String::new();
     let mut args = args.iter();
@@ -3873,7 +3885,7 @@ fn printf_format(fmt: &str, args: &[String]) -> String {
                 if chars.get(*i) == Some(&'*') {
                     *i += 1;
                     *used = true;
-                    return Some(args.next().map_or(0, |a| printf_int(a)));
+                    return Some(args.next().map_or(0, |a| printf_int(a).0));
                 }
                 let start = *i;
                 while *i < chars.len() && chars[*i].is_ascii_digit() {
@@ -3899,12 +3911,26 @@ fn printf_format(fmt: &str, args: &[String]) -> String {
             let arg = arg.map(String::as_str).unwrap_or("");
             let body = match conv {
                 's' => arg.chars().take(precision.unwrap_or(usize::MAX)).collect(),
-                // %b also accepts \ddd (as dash and bash do), not only \0ddd.
-                'b' => expand_escapes(&b_octal(arg)).chars().take(precision.unwrap_or(usize::MAX)).collect(),
+                // %b also accepts \ddd (as dash and bash do), not only \0ddd;
+                // `\c` ends all output.
+                'b' => {
+                    let mut text = b_octal(arg);
+                    if let Some(cut) = text.find("\\c") {
+                        text.truncate(cut);
+                        stop = true;
+                    }
+                    expand_escapes(&text).chars().take(precision.unwrap_or(usize::MAX)).collect()
+                }
                 'c' => arg.chars().next().map(String::from).unwrap_or_default(),
-                'd' | 'i' => printf_signed(printf_int(arg), &flags, precision),
-                'u' | 'o' | 'x' | 'X' => {
-                    let n = printf_int(arg) as u64;
+                'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
+                    let (n, ok) = printf_int(arg);
+                    if !ok {
+                        error.get_or_insert(format!("{}: invalid number", arg));
+                    }
+                    if matches!(conv, 'd' | 'i') {
+                        printf_signed(n, &flags, precision)
+                    } else {
+                    let n = n as u64;
                     let digits = match conv {
                         'u' => n.to_string(),
                         'o' => format!("{:o}", n),
@@ -3918,37 +3944,58 @@ fn printf_format(fmt: &str, args: &[String]) -> String {
                         (true, 'X') if n != 0 => format!("0X{}", digits),
                         _ => digits,
                     }
+                    }
                 }
                 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
                     let v: f64 = arg.trim().parse().unwrap_or(0.0);
-                    let s = printf_float(v.abs(), conv, precision.unwrap_or(6));
+                    let s = printf_float(v.abs(), conv, precision.unwrap_or(6), flags.contains('#'));
                     let sign = if v.is_sign_negative() && v != 0.0 { "-" } else if flags.contains('+') { "+" } else if flags.contains(' ') { " " } else { "" };
                     format!("{}{}", sign, s)
                 }
-                other => format!("%{}", other),
+                other => {
+                    error = Some(format!("%{}: invalid conversion", other));
+                    return (out, error);
+                }
             };
             out.push_str(&printf_pad(body, width.unwrap_or(0) as usize, &flags, conv, precision));
+            if stop {
+                return (out, error);
+            }
         }
         // Reuse the format while arguments remain (only if it consumed some).
         if !used || args.len() == 0 {
             break;
         }
     }
-    out
+    (out, error)
 }
 
-fn printf_int(arg: &str) -> i64 {
-    let a = arg.trim();
-    // `'c` / `"c`: the character's code point.
-    if let Some(c) = a.strip_prefix(['\'', '"']).and_then(|r| r.chars().next()) {
-        return c as i64;
+/// Numeric printf operand: (value of the longest numeric prefix, whether
+/// the whole operand was a number). Leading blanks are allowed; `'c` gives
+/// the character code.
+fn printf_int(arg: &str) -> (i64, bool) {
+    let a = arg.trim_start();
+    if a.is_empty() {
+        return (0, true);
     }
-    let (neg, digits) = match a.strip_prefix('-') {
+    if let Some(c) = a.strip_prefix(['\'', '"']).and_then(|r| r.chars().next()) {
+        return (c as i64, true);
+    }
+    let (neg, rest) = match a.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, a.strip_prefix('+').unwrap_or(a)),
     };
-    let v = parse_arith_number(digits).unwrap_or(0);
-    if neg { -v } else { v }
+    let (radix, body) = if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        (16, h)
+    } else if rest.len() > 1 && rest.starts_with('0') {
+        (8, &rest[1..])
+    } else {
+        (10, rest)
+    };
+    let n = body.chars().take_while(|c| c.is_digit(radix)).count();
+    let v = if n == 0 { 0 } else { i64::from_str_radix(&body[..n], radix).unwrap_or(i64::MAX) };
+    let ok = n == body.len() && (n > 0 || radix == 8);
+    (if neg { -v } else { v }, ok)
 }
 
 fn zero_extend(digits: String, precision: Option<usize>) -> String {
@@ -3965,7 +4012,7 @@ fn printf_signed(n: i64, flags: &str, precision: Option<usize>) -> String {
 }
 
 /// C-style float text for a non-negative value.
-fn printf_float(v: f64, conv: char, precision: usize) -> String {
+fn printf_float(v: f64, conv: char, precision: usize, alt: bool) -> String {
     let exp_form = |p: usize| {
         let s = format!("{:.*e}", p, v);
         let (mant, exp) = s.split_once('e').unwrap();
@@ -3973,6 +4020,7 @@ fn printf_float(v: f64, conv: char, precision: usize) -> String {
         format!("{}e{}{:02}", mant, if exp < 0 { '-' } else { '+' }, exp.abs())
     };
     let s = match conv.to_ascii_lowercase() {
+        'f' if alt && precision == 0 => format!("{:.0}.", v),
         'f' => format!("{:.*}", precision, v),
         'e' => exp_form(precision),
         _ => {
@@ -3988,7 +4036,8 @@ fn printf_float(v: f64, conv: char, precision: usize) -> String {
                 Some((n, e)) => (n.to_string(), format!("e{}", e)),
                 None => (s.clone(), String::new()),
             };
-            let num = if num.contains('.') { num.trim_end_matches('0').trim_end_matches('.').to_string() } else { num };
+            // `#` keeps them.
+            let num = if num.contains('.') && !alt { num.trim_end_matches('0').trim_end_matches('.').to_string() } else { num };
             format!("{}{}", num, exp_part)
         }
     };
@@ -4866,7 +4915,7 @@ mod tests {
     #[test]
     fn echo_escape_and_printf() {
         assert_eq!(expand_escapes("a\\nb"), "a\nb");
-        assert_eq!(printf_format("%s-%d\n", &["x".into(), "3".into()]), "x-3\n");
+        assert_eq!(printf_format("%s-%d\n", &["x".into(), "3".into()]).0, "x-3\n");
     }
 
     #[test]
