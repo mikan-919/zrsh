@@ -125,18 +125,30 @@ fn parse(src: &str) -> Vec<Case> {
             } else {
                 (Some(false), meta.to_string())
             };
-            let block = rest.trim_end() == "STDOUT:";
-            let value = if block {
+            // `STDOUT:` / `STDERR:` blocks end at `## END` or at the next `## ` line.
+            if rest.trim_end().ends_with(':') && !rest.contains(": ") {
                 let mut text = String::new();
-                for b in lines.by_ref() {
+                while let Some(&b) = lines.peek() {
                     if b == "## END" {
+                        lines.next();
                         break;
                     }
+                    if b.starts_with("## ") || b.starts_with("#### ") {
+                        break;
+                    }
+                    lines.next();
                     text.push_str(b);
                     text.push('\n');
                 }
-                Some(("stdout", text))
-            } else if let Some(v) = rest.strip_prefix("stdout: ") {
+                if rest.trim_end() != "STDOUT:" {
+                    continue;
+                }
+                let Some(target) = target else { continue };
+                let expect = if target { case.dash.get_or_insert_with(|| case.default.clone()) } else { &mut case.default };
+                expect.stdout = Some(text);
+                continue;
+            }
+            let value = if let Some(v) = rest.strip_prefix("stdout: ") {
                 Some(("stdout", format!("{}\n", v)))
             } else if let Some(v) = rest.strip_prefix("stdout-json: ") {
                 Some(("stdout", json_string(v.trim())))

@@ -920,8 +920,12 @@ impl Shell {
                 next_stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(buf.take()))));
                 continue;
             }
-            let (read, write) = UnixStream::pair().expect("create pipe");
-            let stage_io = Io { stdin, stdout: write.into(), stderr: io.stderr.clone(), extra: io.extra.clone() };
+            // A real pipe, not a socketpair: a writer whose reader has gone gets
+            // SIGPIPE, never ECONNRESET.
+            let (read, write) = io::pipe().expect("create pipe");
+            let read = File::from(OwnedFd::from(read));
+            let write = File::from(OwnedFd::from(write));
+            let stage_io = Io { stdin, stdout: OutputStream::File(write), stderr: io.stderr.clone(), extra: io.extra.clone() };
             match (kind, stage) {
                 (StageKind::Spawn, Stmt::Simple(cmd)) => {
                     let prepared = self.prepare_simple(cmd, &stage_io, ctx);
@@ -934,7 +938,7 @@ impl Shell {
             }
             // stage_io (the parent's write end) is gone by now, so the next
             // stage sees EOF once this one finishes.
-            next_stdin = read.into();
+            next_stdin = InputStream::File(read);
         }
         let stage_status = wait_stages(&mut running);
         // POSIX: without pipefail only the last stage decides. With pipefail,
@@ -1141,11 +1145,33 @@ impl Shell {
         if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
             return Prepared { flow, child: None };
         }
+        // Left to right: `A=1 B=$A cmd` sees A in B. Before a command the
+        // values are only visible during expansion here; the code below
+        // applies them with the right lifetime.
         let mut assignments: Vec<(String, String)> = Vec::with_capacity(raw_assignments.len());
+        let mut saved: Vec<(String, Option<String>)> = Vec::new();
+        let sequential = raw_assignments.len() > 1;
         for (k, v, quoted) in raw_assignments {
             match self.expand_text(&v, quoted, true, &cmd_io) {
-                Ok(value) => assignments.push((k, value.join(""))),
+                Ok(value) => {
+                    let value = value.join("");
+                    if sequential {
+                        saved.push((k.clone(), self.var(&k)));
+                        self.set_var(&k, value.clone());
+                    }
+                    assignments.push((k, value));
+                }
                 Err(e) => return Prepared { flow: self.expansion_failed(&e, &cmd_io), child: None },
+            }
+        }
+        if !words.is_empty() {
+            for (k, old) in saved.into_iter().rev() {
+                match old {
+                    Some(v) => self.set_var(&k, v),
+                    None => {
+                        self.globals.remove(&k);
+                    }
+                }
             }
         }
         if let Some(flow) = self.take_subst_failure() {
@@ -1164,10 +1190,14 @@ impl Shell {
             self.locals.push(HashMap::new());
             self.local_arrays.push(HashMap::new());
             self.local_assocs.push(HashMap::new());
-            // `x=1 f`: x is set for the call only.
+            // `x=1 f`: x is set, and exported, for the call only.
+            let mut exported_here = Vec::new();
             for (k, v) in &assignments {
                 self.make_local(k);
                 self.set_var(k, v.clone());
+                if self.exported.insert(k.clone()) {
+                    exported_here.push(k.clone());
+                }
             }
             let saved = ctx.in_function;
             ctx.in_function = true;
@@ -1177,6 +1207,9 @@ impl Shell {
             self.local_arrays.pop();
             self.local_assocs.pop();
             self.positional = saved_positional;
+            for k in exported_here {
+                self.exported.remove(&k);
+            }
             self.status = flow.status;
             // `return` ends the function; it must not escape to the caller's
             // statement list. Catches and loop controls keep propagating.
