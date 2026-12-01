@@ -645,3 +645,23 @@ fn scoping_readonly_unset_test_printf_getopts() {
     let (status, _) = run("readonly q=1; q=2; exit 0");
     assert_eq!(status, 1);
 }
+
+#[test]
+fn read_splits_by_ifs_and_fields_keep_empty_nonwhitespace_splits() {
+    let out = path("read-ifs");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "IFS=: read a b <<X\np:q:r\nX\necho \"[$a][$b]\" > {out}\n\
+         read a b c <<X\nsolo\nX\necho \"st=$? [$a][$b][$c]\" >> {out}\n\
+         read -r x <<'X'\nraw\\ value\nX\necho \"[$x]\" >> {out}\n\
+         printf 'l1 a\\nl2\\n' | while read k v; do echo \"k=$k v=$v\" >> {out}; done\n\
+         v='a::b:'; IFS=:; set -- $v; echo \"$# [$1][$2][$3]\" >> {out}\n\
+         zz=1 true; echo \"zz=[$zz]\" >> {out}\n"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "[p][q:r]\nst=0 [solo][][]\n[raw\\ value]\nk=l1 v=a\nk=l2 v=\n3 [a][][b]\nzz=[]\n"
+    );
+}

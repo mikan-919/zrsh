@@ -1094,10 +1094,25 @@ impl Shell {
         }
         if is_builtin(&name) {
             self.profile.builtins += 1;
+            // Assignments before special builtins persist (spec §2); before
+            // regular builtins they last for the command only.
+            let saved: Vec<(String, Option<String>)> = if is_special_builtin(&name) {
+                Vec::new()
+            } else {
+                assignments.iter().map(|(k, _)| (k.clone(), self.var(k))).collect()
+            };
             for (k, v) in assignments {
                 self.set_var(&k, v);
             }
             let flow = self.builtin(&name, args, &cmd_io);
+            for (k, old) in saved {
+                match old {
+                    Some(v) => self.set_var(&k, v),
+                    None => {
+                        self.globals.remove(&k);
+                    }
+                }
+            }
             self.status = flow.status;
             return Prepared { flow, child: None };
         }
@@ -2792,11 +2807,33 @@ impl Shell {
         Flow::normal(0)
     }
 
+    /// `read [-r] [name...]`: one logical line (backslash-newline joins lines
+    /// unless -r), split by IFS; the last name gets the rest of the line.
+    /// Status 1 only at end of input.
     fn builtin_read(&mut self, args: &[String], io: &Io) -> Flow {
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
+        let mut raw = false;
+        let mut names = args;
+        while let Some(opt) = names.first() {
+            match opt.as_str() {
+                "-r" => raw = true,
+                "--" => {
+                    names = &names[1..];
+                    break;
+                }
+                _ => break,
+            }
+            names = &names[1..];
+        }
+        let default_name = ["REPLY".to_string()];
+        let names = if names.is_empty() { &default_name[..] } else { names };
+        // (char, escaped) pairs; escaped characters never split.
+        let mut line: Vec<(char, bool)> = Vec::new();
+        let mut bytes = Vec::new();
+        let mut eof = false;
         let mut input = io.stdin.clone();
+        let mut escape = false;
         loop {
+            let mut byte = [0u8; 1];
             let n = match &mut input {
                 InputStream::Inherit => read_fd0(&mut byte),
                 InputStream::File(f) => f.read(&mut byte),
@@ -2804,22 +2841,73 @@ impl Shell {
                 InputStream::Bytes(c) => c.borrow_mut().read(&mut byte),
             };
             match n {
-                Ok(0) => break,
-                Ok(_) => {
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                    line.push(byte[0]);
+                Ok(0) => {
+                    eof = true;
+                    break;
                 }
-                Err(_) => return Flow::normal(1),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Flow::normal(2),
+            }
+            if escape {
+                escape = false;
+                if byte[0] == b'\n' {
+                    continue; // line continuation
+                }
+                bytes.push((byte[0], true));
+                continue;
+            }
+            match byte[0] {
+                b'\n' => break,
+                b'\\' if !raw => escape = true,
+                b => bytes.push((b, false)),
             }
         }
-        let text = String::from_utf8_lossy(&line);
-        let fields: Vec<String> = text.split_whitespace().map(|s| s.to_string()).collect();
-        for (i, name) in args.iter().enumerate() {
-            self.set_var(name, fields.get(i).cloned().unwrap_or_default());
+        // Decode UTF-8 while keeping the escaped flags.
+        let text: Vec<u8> = bytes.iter().map(|(b, _)| *b).collect();
+        let decoded = String::from_utf8_lossy(&text);
+        let mut flags = bytes.iter().map(|(_, e)| *e);
+        for c in decoded.chars() {
+            let escaped = flags.next().unwrap_or(false);
+            for _ in 1..c.len_utf8() {
+                flags.next();
+            }
+            line.push((c, escaped));
         }
-        Flow::normal(if fields.len() >= args.len() { 0 } else { 1 })
+        let ifs = self.var("IFS").unwrap_or_else(|| " \t\n".into());
+        let is_ws = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && c.is_whitespace();
+        let is_nws = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && !c.is_whitespace();
+        let mut i = 0;
+        while i < line.len() && is_ws(&line[i]) {
+            i += 1;
+        }
+        for (k, name) in names.iter().enumerate() {
+            let value: String = if k + 1 == names.len() {
+                let mut end = line.len();
+                while end > i && is_ws(&line[end - 1]) {
+                    end -= 1;
+                }
+                line[i.min(end)..end].iter().map(|(c, _)| *c).collect()
+            } else {
+                let start = i;
+                while i < line.len() && !is_ws(&line[i]) && !is_nws(&line[i]) {
+                    i += 1;
+                }
+                let field = line[start..i].iter().map(|(c, _)| *c).collect();
+                while i < line.len() && is_ws(&line[i]) {
+                    i += 1;
+                }
+                if i < line.len() && is_nws(&line[i]) {
+                    i += 1;
+                    while i < line.len() && is_ws(&line[i]) {
+                        i += 1;
+                    }
+                }
+                field
+            };
+            self.set_var(name, value);
+        }
+        Flow::normal(if eof { 1 } else { 0 })
     }
 
     fn write_out(&self, io: &Io, bytes: &[u8]) {
@@ -2903,6 +2991,11 @@ fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
     let mut glob = false;
     let mut have = false;
     let is_ifs = |c: char| ifs.chars().any(|x| x == c);
+    // After a non-whitespace IFS delimiter (or at the start), another one
+    // produces an empty field: `a::b` -> a, "", b. A whitespace run next
+    // to it is part of the same delimiter.
+    let mut after_nws = true;
+    let mut after_ws = false;
     for p in pieces {
         if let Some(values) = &p.array {
             if have {
@@ -2923,16 +3016,27 @@ fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
             continue;
         }
         for c in p.text.chars() {
-            if is_ifs(c) {
-                if have {
-                    fields.push(Field { text: std::mem::take(&mut cur), glob });
-                    have = false;
-                    glob = false;
-                }
-            } else {
+            if !is_ifs(c) {
                 cur.push(c);
                 glob |= p.glob;
                 have = true;
+                after_nws = false;
+                after_ws = false;
+                continue;
+            }
+            let ws = c.is_whitespace();
+            if have {
+                fields.push(Field { text: std::mem::take(&mut cur), glob });
+                have = false;
+                glob = false;
+                after_nws = !ws;
+                after_ws = ws;
+            } else if !ws {
+                if after_nws && !after_ws {
+                    fields.push(Field { text: String::new(), glob: false });
+                }
+                after_nws = true;
+                after_ws = false;
             }
         }
     }
@@ -4194,4 +4298,13 @@ fn same_dir(a: &str, b: &str) -> bool {
         (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
         _ => false,
     }
+}
+
+/// POSIX special built-ins: errors in them abort a script, and variable
+/// assignments in front of them persist.
+fn is_special_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        ":" | "." | "break" | "continue" | "eval" | "exec" | "exit" | "export" | "readonly" | "return" | "set" | "shift" | "times" | "trap" | "unset"
+    )
 }
