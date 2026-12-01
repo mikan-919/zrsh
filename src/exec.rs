@@ -1200,8 +1200,10 @@ impl Shell {
     /// pipelines can start every stage before blocking on any of them.
     fn prepare_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Prepared {
         self.last_subst_status = None;
-        if !cmd.words.is_empty() {
-            self.error_cmd = cmd.words.iter().map(|w| w.raw.clone()).collect::<Vec<_>>().join(" ");
+        // Only `catch` reads the failing command text, and only `{ }` bodies
+        // (strict mode) catch, so skip building it elsewhere.
+        if self.strict && !cmd.words.is_empty() {
+            self.error_cmd = cmd.words.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(" ");
         }
         if cmd.words.len() == 1 {
             if let Some((name, assoc, items)) = array_literal_parts(&cmd.words[0].raw) {
@@ -1963,6 +1965,33 @@ impl Shell {
         io: &Io,
     ) -> Result<Vec<String>, String> {
         self.profile.expansions += 1;
+        // Fast path: a plain word (no quotes, expansions, escapes or glob
+        // syntax) is itself.
+        if quoted == QuoteKind::Unquoted
+            && !raw.contains(['$', '`', '\'', '"', '\\', '~', '*', '?', '[', '('])
+        {
+            return Ok(vec![raw.to_string()]);
+        }
+        // Fast path: `$name` or `"$name"` alone, the common loop word. Values
+        // that would split or glob take the general path below.
+        let (inner, dq) = match quoted {
+            QuoteKind::Double => (raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(""), true),
+            QuoteKind::Unquoted => (raw, false),
+            _ => ("", false),
+        };
+        if let Some(name) = inner.strip_prefix('$').filter(|n| valid_name(n)) {
+            if self.array_values(name).is_none() && self.assoc_entries(name).is_none() {
+                match self.var(name) {
+                    Some(v) if dq || scalar => return Ok(vec![v]),
+                    Some(v) if v.is_empty() => return Ok(Vec::new()),
+                    Some(v) if !v.contains(|c: char| c.is_whitespace() || "*?[".contains(c)) && self.var("IFS").is_none() => {
+                        return Ok(vec![v]);
+                    }
+                    None if !self.opts.nounset => return Ok(if dq || scalar { vec![String::new()] } else { Vec::new() }),
+                    _ => {}
+                }
+            }
+        }
         if let Some((pattern, mods)) = glob_modifier_parts(raw, quoted) {
             return glob_modified(pattern, mods);
         }
@@ -2124,6 +2153,9 @@ impl Shell {
         }
         // Scalar contexts (assignments, redirect targets, here-docs, `${x:-w}`)
         // get neither field splitting nor pathname expansion.
+        if scalar {
+            return Ok(vec![pieces_text(&pieces)]);
+        }
         let ifs = if scalar { String::new() } else { self.var("IFS").unwrap_or_else(|| " \t\n".into()) };
         let fields = split_fields(&pieces, &ifs);
         if scalar || self.opts.noglob || quoted == QuoteKind::Single {
@@ -2197,8 +2229,11 @@ impl Shell {
                     // `$((expr))`: parameters and substitutions inside are
                     // expanded first.
                     let expr: String = chars[start + 2..end - 2].iter().collect();
-                    let expanded: String =
-                        self.expand_pieces(&expr, true, io)?.into_iter().map(|p| p.text).collect();
+                    let expanded: String = if expr.contains(['$', '`', '\'', '"', '\\']) {
+                        self.expand_pieces(&expr, true, io)?.into_iter().map(|p| p.text).collect()
+                    } else {
+                        expr // nothing to expand: `$((i + 1))`
+                    };
                     return Ok((Expansion::Scalar(eval_arith(&expanded, self)?.to_string()), end));
                 }
                 let src: String = chars[start + 1..end - 1].iter().collect();
@@ -3441,8 +3476,8 @@ impl Shell {
     fn write_out(&self, io: &Io, bytes: &[u8]) {
         let res = match &io.stdout {
             OutputStream::Inherit => io::stdout().write_all(bytes),
-            OutputStream::File(f) => f.try_clone().and_then(|mut f| f.write_all(bytes)),
-            OutputStream::Pipe(s) => s.try_clone().and_then(|mut s| s.write_all(bytes)),
+            OutputStream::File(f) => (&*f).write_all(bytes),
+            OutputStream::Pipe(s) => (&*s).write_all(bytes),
             OutputStream::Capture(buf) => {
                 buf.borrow_mut().extend_from_slice(bytes);
                 Ok(())
@@ -3469,12 +3504,10 @@ impl Shell {
                 let _ = io::stderr().write_all(line.as_bytes());
             }
             OutputStream::File(f) => {
-                let mut f = f.try_clone().expect("clone error file");
-                let _ = f.write_all(line.as_bytes());
+                let _ = (&*f).write_all(line.as_bytes());
             }
             OutputStream::Pipe(s) => {
-                let mut s = s.try_clone().expect("clone error pipe");
-                let _ = s.write_all(line.as_bytes());
+                let _ = (&*s).write_all(line.as_bytes());
             }
             OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(line.as_bytes()),
         }
@@ -4441,8 +4474,24 @@ fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+/// Whether `s` has an unescaped `*`, `?` or a complete `[...]` expression.
+/// A lone `[` (the test command) is not a pattern, so no directory is read.
 fn contains_glob(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('[')
+    if !s.contains(['*', '?', '[']) {
+        return false;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '*' | '?' => return true,
+            '[' if bracket(&chars[i..], '\0').is_some() => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Pathname expansion. Every `/`-separated component may hold glob syntax;
@@ -4774,7 +4823,9 @@ impl Arith<'_> {
     fn assign(&mut self) -> ArithResult {
         let start = self.pos;
         if let Some(name) = self.name() {
-            if let Some(op) = ARITH_ASSIGN.iter().find(|op| self.at(op) && !(**op == "=" && self.at("=="))) {
+            self.skip_ws();
+            let maybe_op = self.chars.get(self.pos).is_some_and(|c| "=+-*/%<>&^|".contains(*c));
+            if let Some(op) = ARITH_ASSIGN.iter().filter(|_| maybe_op).find(|op| self.at(op) && !(**op == "=" && self.at("=="))) {
                 self.pos += op.len();
                 let rhs = self.assign()?;
                 let v = if *op == "=" { rhs } else { apply_binary(&op[..op.len() - 1], self.var(&name)?, rhs)? };
@@ -4806,6 +4857,10 @@ impl Arith<'_> {
     fn binary(&mut self, min_prec: u8) -> ArithResult {
         let mut lhs = self.unary()?;
         loop {
+            self.skip_ws();
+            if !self.chars.get(self.pos).is_some_and(|c| "|&=!<>^+-*/%".contains(*c)) {
+                return Ok(lhs);
+            }
             let Some(&(op, prec)) = ARITH_BINARY.iter().find(|(op, _)| self.at(op)) else {
                 return Ok(lhs);
             };

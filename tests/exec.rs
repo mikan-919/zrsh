@@ -402,14 +402,13 @@ fn umask_query_set_and_restore() {
     let out = path("umask");
     let _ = fs::remove_file(&out);
     let src = format!("umask > {out}; umask 0077 >> {out}; umask >> {out}; umask 0022 >> {out}; umask >> {out}");
-    let (status, _) = run(&src);
-    assert_eq!(status, 0);
+    // A child process: the umask is process-wide, and subshells in tests
+    // running on other threads save and restore it.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", &src]).status().unwrap();
+    assert!(status.success());
     let lines: Vec<String> = fs::read_to_string(&out).unwrap().lines().map(String::from).collect();
     // Setting the mask prints nothing; only the bare queries produce output.
     assert_eq!(lines[1..], ["0077", "0022"]);
-    // Restore whatever the process mask was before the test.
-    let src = format!("umask {}", lines[0]);
-    run(&src);
 }
 
 #[test]
