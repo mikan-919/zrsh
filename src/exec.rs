@@ -219,6 +219,13 @@ fn wait_stages(stages: &mut [Stage]) -> Vec<i32> {
 }
 
 
+/// Unbuffered read from the shell's fd 0. `io::stdin()` buffers, which would
+/// swallow input meant for the commands after `read`.
+fn read_fd0(buf: &mut [u8]) -> io::Result<usize> {
+    let mut stdin = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
+    stdin.read(buf)
+}
+
 /// Point shell fd `fd` of `io` at `file`. 0–2 replace the standard streams;
 /// higher fds are recorded and installed in external children.
 fn set_fd(io: &mut Io, fd: u8, file: OwnedFd) {
@@ -591,7 +598,7 @@ impl Shell {
                     Some(words) => {
                         let mut all = Vec::new();
                         for w in words {
-                            match self.expand_word(w) {
+                            match self.expand_word(w, io) {
                                 Ok(mut v) => all.append(&mut v),
                                 Err(e) => {
                                     self.error(&e, io);
@@ -620,7 +627,7 @@ impl Shell {
             Stmt::Case { word, items, other } => {
                 self.profile.flows += 1;
                 let w = Word { raw: word.clone(), quoted: QuoteKind::Unquoted };
-                let value = self.expand_word(&w).unwrap_or_default().join(" ");
+                let value = self.expand_word(&w, io).unwrap_or_default().join(" ");
                 for (patterns, body) in items {
                     if patterns.iter().any(|p| glob_match(p, &value)) {
                         return self.exec_list(body, io, ctx);
@@ -901,15 +908,16 @@ impl Shell {
             }
             return self.run_method(&var, &method, &args, &cmd_io);
         }
-        let mut assignments: Vec<(String, String)> = Vec::new();
+        // POSIX 2.9.1 order: command words, then redirects, then assignment
+        // values (so `x=$(cmd) 2>/dev/null` silences cmd).
+        let mut raw_assignments: Vec<(String, String, QuoteKind)> = Vec::new();
         let mut words: Vec<String> = Vec::new();
         let mut saw_command = false;
         for w in &cmd.words {
             if !saw_command && is_assignment_word(w) {
                 match assignment_parts(w) {
                     Ok((k, v)) => {
-                        let expanded = self.expand_text(&v, w.quoted, true).unwrap_or_default().join("");
-                        assignments.push((k, expanded));
+                        raw_assignments.push((k, v, w.quoted));
                         continue;
                     }
                     Err(e) => {
@@ -919,7 +927,7 @@ impl Shell {
                 }
             }
             saw_command = true;
-            match self.expand_word(w) {
+            match self.expand_word(w, io) {
                 Ok(mut v) => words.append(&mut v),
                 Err(e) => {
                     self.error(&e, io);
@@ -935,6 +943,13 @@ impl Shell {
         if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
             return Prepared { flow, child: None };
         }
+        let assignments: Vec<(String, String)> = raw_assignments
+            .into_iter()
+            .map(|(k, v, quoted)| {
+                let value = self.expand_text(&v, quoted, true, &cmd_io).unwrap_or_default().join("");
+                (k, value)
+            })
+            .collect();
         if words.is_empty() {
             for (k, v) in assignments {
                 self.set_var(&k, v);
@@ -1073,7 +1088,7 @@ impl Shell {
                         return Some(Flow::normal(1));
                     }
                 };
-                let v = match self.expand_text(&v, w.quoted, true) {
+                let v = match self.expand_text(&v, w.quoted, true, io) {
                     Ok(fields) => fields.join(" "),
                     Err(e) => {
                         self.error(&e, &cmd_io);
@@ -1100,7 +1115,7 @@ impl Shell {
                 };
                 let key_word = Word { raw: key.to_string(), quoted: item.quoted };
                 let value_word = Word { raw: value.to_string(), quoted: item.quoted };
-                let (key, value) = match (self.expand_scalar_word(&key_word), self.expand_scalar_word(&value_word)) {
+                let (key, value) = match (self.expand_scalar_word(&key_word, io), self.expand_scalar_word(&value_word, io)) {
                     (Ok(k), Ok(v)) => (k, v),
                     (Err(e), _) | (_, Err(e)) => {
                         self.error(&e, io);
@@ -1117,7 +1132,7 @@ impl Shell {
         } else {
             let mut values = Vec::new();
             for item in items {
-                match self.expand_word(item) {
+                match self.expand_word(item, io) {
                     Ok(mut v) => values.append(&mut v),
                     Err(e) => {
                         self.error(&e, io);
@@ -1133,7 +1148,7 @@ impl Shell {
     fn run_method(&mut self, var: &str, method: &str, args: &[Word], io: &Io) -> Prepared {
         let mut values = Vec::new();
         for arg in args {
-            match self.expand_word(arg) {
+            match self.expand_word(arg, io) {
                 Ok(mut v) => values.append(&mut v),
                 Err(e) => {
                     self.error(&e, io);
@@ -1210,8 +1225,8 @@ impl Shell {
             self.profile.redirects += 1;
             // Targets get the usual expansions but no field splitting.
             let expanded = match &r.target {
-                RedirectTarget::Word(w) => self.expand_scalar_word(w),
-                RedirectTarget::HereDoc { body, expand: true, .. } => self.expand_here_doc(body),
+                RedirectTarget::Word(w) => self.expand_scalar_word(w, io),
+                RedirectTarget::HereDoc { body, expand: true, .. } => self.expand_here_doc(body, io),
                 RedirectTarget::HereDoc { body, .. } => Ok(body.clone()),
             };
             let target = match expanded {
@@ -1466,13 +1481,13 @@ impl Shell {
 
     // ---------- expansion ----------
 
-    fn expand_word(&mut self, word: &Word) -> Result<Vec<String>, String> {
-        self.expand_text(&word.raw, word.quoted, false)
+    fn expand_word(&mut self, word: &Word, io: &Io) -> Result<Vec<String>, String> {
+        self.expand_text(&word.raw, word.quoted, false, io)
     }
 
     /// Unquoted here-doc bodies expand `$`, `` ` `` and `\` like double quotes,
     /// except that `"` is an ordinary character (`\"` stays `\"`).
-    fn expand_here_doc(&mut self, body: &str) -> Result<String, String> {
+    fn expand_here_doc(&mut self, body: &str, io: &Io) -> Result<String, String> {
         let mut quoted = String::with_capacity(body.len() + 2);
         quoted.push('"');
         let mut chars = body.chars().peekable();
@@ -1487,11 +1502,11 @@ impl Shell {
             }
         }
         quoted.push('"');
-        Ok(self.expand_text(&quoted, QuoteKind::Double, true)?.join(""))
+        Ok(self.expand_text(&quoted, QuoteKind::Double, true, io)?.join(""))
     }
 
-    fn expand_scalar_word(&mut self, word: &Word) -> Result<String, String> {
-        let fields = self.expand_text(&word.raw, word.quoted, true)?;
+    fn expand_scalar_word(&mut self, word: &Word, io: &Io) -> Result<String, String> {
+        let fields = self.expand_text(&word.raw, word.quoted, true, io)?;
         Ok(fields.join(" "))
     }
 
@@ -1503,6 +1518,7 @@ impl Shell {
         raw: &str,
         quoted: QuoteKind,
         scalar: bool,
+        io: &Io,
     ) -> Result<Vec<String>, String> {
         self.profile.expansions += 1;
         if let Some((pattern, mods)) = glob_modifier_parts(raw, quoted) {
@@ -1548,7 +1564,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
-                        let (exp, next) = self.expand_dollar(&chars, i + 1)?;
+                        let (exp, next) = self.expand_dollar(&chars, i + 1, io)?;
                         self.push_expansion(&mut pieces, exp, true, scalar)?;
                         i = next;
                     } else if c == '`' {
@@ -1557,7 +1573,7 @@ impl Shell {
                         }
                         let end = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1).unwrap_or(chars.len());
                         let src: String = chars[i + 1..end].iter().collect();
-                        pieces.push(Piece::quoted(self.command_substitution(&src)));
+                        pieces.push(Piece::quoted(self.command_substitution(&src, io)));
                         i = end + 1;
                     } else {
                         literal.push(c);
@@ -1581,7 +1597,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
-                        let (exp, next) = self.expand_dollar(&chars, i + 1)?;
+                        let (exp, next) = self.expand_dollar(&chars, i + 1, io)?;
                         self.push_expansion(&mut pieces, exp, false, scalar)?;
                         i = next;
                     }
@@ -1591,7 +1607,7 @@ impl Shell {
                         }
                         let end = chars[i + 1..].iter().position(|&x| x == '`').map(|p| p + i + 1).unwrap_or(chars.len());
                         let src: String = chars[i + 1..end].iter().collect();
-                        pieces.push(Piece::expansion(self.command_substitution(&src)));
+                        pieces.push(Piece::expansion(self.command_substitution(&src, io)));
                         i = end + 1;
                     }
                     _ => {
@@ -1648,7 +1664,7 @@ impl Shell {
         Ok(())
     }
 
-    fn expand_dollar(&mut self, chars: &[char], start: usize) -> Result<(Expansion, usize), String> {
+    fn expand_dollar(&mut self, chars: &[char], start: usize, io: &Io) -> Result<(Expansion, usize), String> {
         if start >= chars.len() {
             return Ok((Expansion::Scalar("$".into()), start));
         }
@@ -1698,7 +1714,7 @@ impl Shell {
                     end += 1;
                 }
                 let src: String = chars[start + 1..end.saturating_sub(1)].iter().collect();
-                Ok((Expansion::Scalar(self.command_substitution(&src)), end))
+                Ok((Expansion::Scalar(self.command_substitution(&src, io)), end))
             }
             c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
                 Ok((self.expand_parameter(&c.to_string())?, start + 1))
@@ -1846,17 +1862,19 @@ impl Shell {
         Ok(exp)
     }
 
-    fn command_substitution(&mut self, src: &str) -> String {
+    fn command_substitution(&mut self, src: &str, io: &Io) -> String {
         let program = match crate::parse(src) {
             Ok(p) => p,
             Err(_) => return String::new(),
         };
         let buf: Capture = Rc::new(RefCell::new(Vec::new()));
+        // The substitution inherits the current stdin, stderr and fds; only
+        // stdout is captured.
         let io = Io {
-            stdin: InputStream::Inherit,
+            stdin: io.stdin.clone(),
             stdout: OutputStream::Capture(buf.clone()),
-            stderr: OutputStream::Inherit,
-            extra: Vec::new(),
+            stderr: io.stderr.clone(),
+            extra: io.extra.clone(),
         };
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
         self.exec_list(&program.stmts, &io, &mut ctx);
@@ -2335,7 +2353,7 @@ impl Shell {
         let mut chunk = [0u8; 4096];
         loop {
             let n = match &mut input {
-                InputStream::Inherit => io::stdin().read(&mut chunk),
+                InputStream::Inherit => read_fd0(&mut chunk),
                 InputStream::File(f) => f.read(&mut chunk),
                 InputStream::Pipe(s) => s.read(&mut chunk),
                 InputStream::Bytes(c) => c.borrow_mut().read(&mut chunk),
@@ -2370,7 +2388,7 @@ impl Shell {
         let mut input = io.stdin.clone();
         loop {
             let n = match &mut input {
-                InputStream::Inherit => io::stdin().read(&mut byte),
+                InputStream::Inherit => read_fd0(&mut byte),
                 InputStream::File(f) => f.read(&mut byte),
                 InputStream::Pipe(s) => s.read(&mut byte),
                 InputStream::Bytes(c) => c.borrow_mut().read(&mut byte),

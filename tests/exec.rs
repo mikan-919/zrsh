@@ -549,3 +549,32 @@ fn high_fds_dot_and_exec_redirects() {
     assert_eq!(read("f4"), "via4\next4\n");
     assert_eq!(read("out"), "x\nsourced 1\nret=3\nlibf\nclose-failed\nread3=to3\nreplaced\n");
 }
+
+#[test]
+fn command_substitution_inherits_stdin_stderr_and_read_is_unbuffered() {
+    let dir = path("subst-io");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script = format!(
+        "cd {dir}\n\
+         x=$(echo cap; echo err1 >&2) 2>/dev/null\n\
+         f() {{ y=$(echo err2 >&2); }}\n\
+         f 2>/dev/null\n\
+         echo piped | {{ v=$(cat); echo \"x=$x v=$v\" > out; }}\n\
+         read a; echo \"a=$a\" >> out; cat >> out\n"
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", &script])
+        .stdin(fs::File::open({
+            fs::write(format!("{dir}/in"), "l1\nl2\nl3\n").unwrap();
+            format!("{dir}/in")
+        }).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(
+        fs::read_to_string(format!("{dir}/out")).unwrap(),
+        "x=cap v=piped\na=l1\nl2\nl3\n"
+    );
+}
