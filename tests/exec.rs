@@ -691,3 +691,20 @@ fn subshells_isolate_state_and_posix_syntax_details() {
         "x=1 y=in 1\nst=3\nsub-exit\n1a\nin \"q\" tAb\ncontinued\nclobber-blocked\nc\n1\n2 C\n"
     );
 }
+
+#[test]
+fn background_jobs_and_wait() {
+    let out = path("bg");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "(exit 3) & p=$!; wait $p; echo \"st=$?\" > {out}\n\
+         f() {{ echo bg-fn >> {out}; }}; f & wait\n\
+         sh -c 'exit 5' & wait $!; echo \"ext=$?\" >> {out}\n\
+         wait 99999 2>/dev/null; echo \"unknown=$?\" >> {out}\n"
+    );
+    let started = std::time::Instant::now();
+    let (status, _) = run(&format!("sleep 0.3 & sleep 0.3 & wait\n{src}"));
+    assert!(started.elapsed() < std::time::Duration::from_millis(550), "jobs ran one after another");
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "st=3\nbg-fn\next=5\nunknown=127\n");
+}

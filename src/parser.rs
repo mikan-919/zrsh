@@ -568,7 +568,7 @@ impl Parser {
             if self.peek().is_none() {
                 break;
             }
-            let stmt = self.parse_and_or()?;
+            let stmt = self.parse_list_item()?;
             stmts.push(stmt);
             self.consume_terminators();
             if self.peek().is_none() {
@@ -710,6 +710,16 @@ impl Parser {
         Ok(Stmt::Pipeline(stages))
     }
 
+    /// An AND-OR list, run asynchronously when followed by `&`.
+    fn parse_list_item(&mut self) -> Result<Stmt, ParseError> {
+        let stmt = self.parse_and_or()?;
+        if self.peek_op("&") {
+            self.next();
+            return Ok(Stmt::Background(Box::new(stmt)));
+        }
+        Ok(stmt)
+    }
+
     fn parse_and_or(&mut self) -> Result<Stmt, ParseError> {
         let mut left = self.parse_pipeline()?;
         while self.peek_op("&&") || self.peek_op("||") {
@@ -743,7 +753,7 @@ impl Parser {
                     break;
                 }
             }
-            let stmt = self.parse_and_or()?;
+            let stmt = self.parse_list_item()?;
             body.push(stmt);
         }
         Ok(body)

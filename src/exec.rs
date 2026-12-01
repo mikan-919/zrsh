@@ -78,6 +78,9 @@ pub struct Shell {
     /// (readonly variable); raised after the statement.
     pending_error: Option<String>,
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
+    /// Background job pids not yet waited for, and `$!`.
+    jobs: Vec<i32>,
+    last_bg_pid: Option<i32>,
     /// Status of the last command substitution in the current command.
     last_subst_status: Option<i32>,
     pub positional: Vec<String>,
@@ -113,6 +116,8 @@ impl Default for Shell {
             getopts_state: (1, 0),
             pending_error: None,
             functions: HashMap::new(),
+            jobs: Vec::new(),
+            last_bg_pid: None,
             last_subst_status: None,
             positional: Vec::new(),
             script: String::new(),
@@ -734,6 +739,33 @@ impl Shell {
             }
             Stmt::FunctionDef { name, body } => {
                 self.functions.insert(name.clone(), Rc::new(body.clone()));
+                Flow::normal(0)
+            }
+            Stmt::Background(inner) => {
+                // POSIX: an asynchronous list in a non-interactive shell reads
+                // /dev/null unless it redirects stdin itself.
+                let mut bg_io = io.clone();
+                if let Ok(null) = File::open("/dev/null") {
+                    bg_io.stdin = InputStream::File(null);
+                }
+                let stage = match (inner.as_ref(), self.stage_kind(inner)) {
+                    (Stmt::Simple(cmd), StageKind::Spawn) => {
+                        let prepared = self.prepare_simple(cmd, &bg_io, ctx);
+                        match prepared.child {
+                            Some(child) => Stage::Child(child),
+                            None => Stage::Done(prepared.flow.status),
+                        }
+                    }
+                    _ => self.fork_stage(inner, bg_io, -1, ctx),
+                };
+                let pid = match stage {
+                    Stage::Child(child) => child.id() as i32, // reaped later by `wait`
+                    Stage::Forked(pid) => pid,
+                    Stage::Done(_) => return Flow::normal(self.status),
+                };
+                self.jobs.push(pid);
+                self.last_bg_pid = Some(pid);
+                self.status = 0;
                 Flow::normal(0)
             }
             Stmt::Redirected { body, redirects } => {
@@ -2069,7 +2101,7 @@ impl Shell {
             "#" => Some(self.positional.len().to_string()),
             "?" => Some(self.status.to_string()),
             "$" => Some(std::process::id().to_string()),
-            "!" => Some(String::new()),
+            "!" => self.last_bg_pid.map(|p| p.to_string()),
             "-" => Some(self.option_letters()),
             n if n.chars().all(|c| c.is_ascii_digit()) => match n.parse::<usize>().unwrap_or(0) {
                 0 => Some(self.script.clone()),
@@ -2119,7 +2151,7 @@ impl Shell {
             "?" => Expansion::Scalar(self.status.to_string()),
             "#" => Expansion::Scalar(self.positional.len().to_string()),
             "$" => Expansion::Scalar(std::process::id().to_string()),
-            "!" => Expansion::Scalar(String::new()),
+            "!" => Expansion::Scalar(self.last_bg_pid.map(|p| p.to_string()).unwrap_or_default()),
             "-" => Expansion::Scalar(self.option_letters()),
             "@" => Expansion::Multi(self.positional.clone()),
             "*" => Expansion::Scalar(self.positional.join(&self.ifs_delim().to_string())),
@@ -2707,14 +2739,26 @@ impl Shell {
         Flow::normal(0)
     }
 
-    fn builtin_wait(&self, args: &[String], io: &Io) -> Flow {
-        // zrsh has no background jobs (`&` is parsed but runs synchronously),
-        // so there is never a live child to wait for.
-        for pid in args {
-            self.error(&format!("wait: {}: not a child of this shell", pid), io);
-            return Flow::normal(127);
+    /// `wait [pid...]`: without operands wait for every background job and
+    /// return 0; otherwise return the last operand's status (127 if unknown).
+    fn builtin_wait(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.is_empty() {
+            for pid in std::mem::take(&mut self.jobs) {
+                wait_stages(&mut [Stage::Forked(pid)]);
+            }
+            return Flow::normal(0);
         }
-        Flow::normal(0)
+        let mut status = 0;
+        for a in args {
+            let Some(idx) = a.parse::<i32>().ok().and_then(|p| self.jobs.iter().position(|&j| j == p)) else {
+                self.error(&format!("wait: {}: not a child of this shell", a), io);
+                status = 127;
+                continue;
+            };
+            let pid = self.jobs.remove(idx);
+            status = wait_stages(&mut [Stage::Forked(pid)])[0];
+        }
+        Flow::normal(status)
     }
 
     fn builtin_ulimit(&mut self, args: &[String], io: &Io) -> Flow {
