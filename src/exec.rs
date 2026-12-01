@@ -1305,10 +1305,18 @@ impl Shell {
             let ps4 = self.var("PS4").unwrap_or_else(|| "+ ".into());
             self.write_err(io, &format!("{}{}\n", ps4, words.join(" ")));
         }
-        let mut cmd_io = io.clone();
-        if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
-            return Prepared { flow, child: None };
-        }
+        // Without redirects the command uses the caller's streams as they are.
+        let redirected;
+        let cmd_io: &Io = if cmd.redirects.is_empty() {
+            io
+        } else {
+            let mut owned = io.clone();
+            if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut owned) {
+                return Prepared { flow, child: None };
+            }
+            redirected = owned;
+            &redirected
+        };
         // Left to right: `A=1 B=$A cmd` sees A in B. Before a command the
         // values are only visible during expansion here; the code below
         // applies them with the right lifetime.
