@@ -773,6 +773,7 @@ impl Shell {
                 self.functions.insert(name.clone(), Rc::new(body.clone()));
                 Flow::normal(0)
             }
+            Stmt::Block(body) => self.exec_list(body, io, ctx),
             Stmt::Background(inner) => {
                 // POSIX: an asynchronous list in a non-interactive shell reads
                 // /dev/null unless it redirects stdin itself.

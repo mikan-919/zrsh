@@ -14,3 +14,20 @@ a
 b
 EOF
 echo after
+cat <<A; cat <<-B
+one
+A
+	two
+	B
+while read x <<E; [ "$x" = go ]; do echo body; break; done
+go
+E
+f() { cat; } <<X
+fn-redirect
+X
+f
+echo "multi
+line" <<Q; echo after-multi
+ignored
+Q
+g() ( x=sub; echo $x ); g; echo "x=[${x-}]"

@@ -155,6 +155,8 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut tokens: Vec<Tok> = Vec::new();
+    // Here-docs whose body has not been read yet: (token index, delimiter, <<-).
+    let mut pending_here_docs: Vec<(usize, String, bool)> = Vec::new();
     let mut i = 0usize;
     while i < n {
         let c = chars[i];
@@ -167,8 +169,25 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             continue;
         }
         if c == '\n' {
-            tokens.push(Tok::Nl);
             i += 1;
+            for (idx, delim, strip_tabs) in pending_here_docs.drain(..) {
+                let mut body = String::new();
+                while i < n {
+                    let end = chars[i..].iter().position(|&c| c == '\n').map_or(n, |p| i + p);
+                    let mut line: String = chars[i..end].iter().collect();
+                    i = (end + 1).min(n);
+                    if strip_tabs {
+                        line = line.trim_start_matches('\t').to_string();
+                    }
+                    if line == delim {
+                        break;
+                    }
+                    body.push_str(&line);
+                    body.push('\n');
+                }
+                tokens[idx] = Tok::HereDoc(body);
+            }
+            tokens.push(Tok::Nl);
             continue;
         }
         if c == '#' {
@@ -267,52 +286,10 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                     raw: delim_raw,
                     quoted: QuoteKind::Unquoted,
                 }));
-                // The here-doc body starts on the line *after* the command
-                // line. Tokenize any redirects that follow `<<DELIM` on that
-                // line first, then scan the body from the next newline.
-                let mut eol = i;
-                while eol < n && chars[eol] != '\n' {
-                    eol += 1;
-                }
-                let rest_of_line: String = chars[i..eol].iter().collect();
-                let trailing_tokens = if rest_of_line.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    token_stream(&rest_of_line)
-                };
-                i = eol;
-                let mut body = String::new();
-                while i < n {
-                    if chars[i] == '\n' {
-                        i += 1;
-                        if i >= n {
-                            break; // input ended: no further body line
-                        }
-                        let mut line = String::new();
-                        let mut k = i;
-                        while k < n && chars[k] != '\n' {
-                            line.push(chars[k]);
-                            k += 1;
-                        }
-                        if strip_tabs {
-                            line = line.trim_start_matches('\t').to_string();
-                        }
-                        if line == delim {
-                            // Stay on the newline so it still ends the command.
-                            i = k;
-                            break;
-                        }
-                        body.push_str(&line);
-                        body.push('\n');
-                        // Leave the cursor on the newline before the next
-                        // line so the next iteration reads that line as well.
-                        i = k;
-                        continue;
-                    }
-                    i += 1;
-                }
-                tokens.push(Tok::HereDoc(body));
-                tokens.extend(trailing_tokens);
+                // The body starts after the next unquoted newline; several
+                // here-docs on one line are read in order (POSIX 2.7.4).
+                tokens.push(Tok::HereDoc(String::new()));
+                pending_here_docs.push((tokens.len() - 1, delim, strip_tabs));
                 continue;
             }
             tokens.push(Tok::Op("<".into()));
@@ -645,9 +622,22 @@ impl Parser {
                     self.next(); // consume name
                     self.next(); // consume '('
                     self.next(); // consume ')'
-                    self.expect_op("{")?;
-                    let body = self.parse_body(&[], &["}"])?;
-                    self.expect_op("}")?;
+                    self.skip_nl();
+                    // The body is any compound command; `{ }` here is a plain
+                    // list, not the strict block of spec §7.
+                    let mut body = if self.peek_op("{") {
+                        self.next();
+                        let body = self.parse_body(&[], &["}"])?;
+                        self.expect_op("}")?;
+                        body
+                    } else {
+                        vec![self.parse_stmt_inner()?]
+                    };
+                    // Redirects after the body apply on every call.
+                    let redirects = self.parse_trailing_redirects()?;
+                    if !redirects.is_empty() {
+                        body = vec![Stmt::Redirected { body: Box::new(Stmt::Block(body)), redirects }];
+                    }
                     return Ok(Stmt::FunctionDef { name, body });
                 }
                 self.parse_simple()

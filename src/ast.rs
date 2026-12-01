@@ -101,6 +101,9 @@ pub enum Stmt {
         catch: Option<CatchClause>,
         always: Option<Vec<Stmt>>,
     },
+    /// A plain statement list in the current shell (a function body with
+    /// redirects).
+    Block(Vec<Stmt>),
     /// `cmd &`: runs asynchronously; `$!` is its process id.
     Background(Box<Stmt>),
     /// Compound command with redirects after it, e.g. `while ...; done <f`.
@@ -126,6 +129,7 @@ impl Stmt {
             Stmt::Braced { .. } => "braced",
             Stmt::Redirected { body, .. } => body.name(),
             Stmt::Background(_) => "background",
+            Stmt::Block(_) => "block",
         }
     }
 }
