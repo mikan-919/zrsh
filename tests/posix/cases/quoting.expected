@@ -1,0 +1,7 @@
+its nested "quotes" $esc a*b
+tab	here it's
+continued
+dqcont
+ab ac $x
+a}b x{y {} !
+status=0

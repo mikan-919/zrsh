@@ -1,0 +1,8 @@
+# functions, scope, return, loops
+f() { x=1; }; f; echo "x=$x"
+g() { local y=1; h; echo "y-in-g=$y"; }; h() { y=2; }; g; echo "y=[$y]"
+r() { return 4; }; r; echo "r=$?"
+for i in 1 2 3; do for j in a b; do [ $j = b ] && break 2; echo $i$j; done; done
+for i in 1 2; do for j in a b; do [ $j = a ] && continue 2; echo no; done; done; echo cont
+i=0; until [ $i -ge 2 ]; do echo u$i; i=$((i+1)); done
+k=3; while [ $k -gt 0 ]; do k=$((k-1)); [ $k -eq 1 ] && continue; echo $k; done

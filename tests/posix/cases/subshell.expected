@@ -1,0 +1,11 @@
+in=2
+out=1
+sub=7
+in-sub
+sub-exit
+out
+caught
+after-signal
+body
+top-exit
+status=0

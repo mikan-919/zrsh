@@ -1,0 +1,8 @@
+opt=a arg=
+opt=b arg=val
+opt=c arg=
+opt=a arg=
+OPTIND=6
+o=: OPTARG=x
+o=q 2
+status=0

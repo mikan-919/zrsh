@@ -93,4 +93,4 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - `catch` の `line` は AST に位置情報がないため、ソース中のコマンド文字列の
   初出から推定した行番号（最善値）
 
-POSIX 適合テスト基盤（仕様 §8）はこれからの作業です。
+POSIX 適合テスト（仕様 §8）は `tests/posix/cases/*.sh` に話題ごとの台本と期待出力（dash で生成し、dash が POSIX.1-2024 に追いついていない箇所は手で確認）を置き、`cargo test --test posix` で検査する。`tests/posix/compare.sh` は zrsh と dash / bash --posix / busybox sh の差分を表示し、`--update` で期待出力を作り直す。外部テストスイート（Smoosh、Oils spec tests、yash-rs）の取り込みはまだ。

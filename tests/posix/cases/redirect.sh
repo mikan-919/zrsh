@@ -1,0 +1,12 @@
+# redirections and fds
+cd "${TMPDIR:-/tmp}" || exit 1
+d=zrsh-posix-redir-$$; mkdir $d && cd $d || exit 1
+echo x 5>f5 > out; cat out; cat f5
+{ echo to3 >&3; } 3>f3; sh -c 'echo ext3 >&3' 3>>f3; cat f3
+exec 4>f4; echo via4 >&4; exec 4>&-; cat f4
+exec 3<f3; read l <&3; echo "read3=$l"
+ls /nonexistent-zrsh 2>&1 >/dev/null | wc -l | tr -d ' '
+if true; then echo in; fi > c; cat c
+>lead echo leading; cat lead
+set -C; echo a > n; echo b > n 2>/dev/null || echo blocked; echo c >| n; cat n
+cd .. && rm -r $d

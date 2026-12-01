@@ -1,0 +1,10 @@
+[p][q:r]
+[one][two  three]
+st=0 [solo][][]
+[raw\ value]
+st=1 [no-newline]
+k=l1 v=a
+k=l2 v=
+3 [a][][b]
+2 [][x]
+status=0
