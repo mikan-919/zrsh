@@ -9,7 +9,36 @@ use crate::ast::{
     AndOrOp, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
+
+/// Variable and function tables use FNV-1a instead of SipHash: the keys are
+/// names from the script itself, so hash flooding is not a concern, and
+/// lookups happen on every expansion.
+pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildFnv>;
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct BuildFnv;
+
+pub struct Fnv(u64);
+
+impl BuildHasher for BuildFnv {
+    type Hasher = Fnv;
+    fn build_hasher(&self) -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -78,7 +107,7 @@ pub struct Shell {
     /// (readonly variable); raised after the statement.
     pending_error: Option<String>,
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
-    pub aliases: HashMap<String, String>,
+    pub aliases: std::collections::HashMap<String, String>,
     /// Background job pids not yet waited for, and `$!`.
     jobs: Vec<i32>,
     /// Number of enclosing loops being executed.
@@ -112,16 +141,16 @@ impl Default for Shell {
         Shell {
             globals: env,
             locals: Vec::new(),
-            arrays: HashMap::new(),
-            assocs: HashMap::new(),
+            arrays: HashMap::default(),
+            assocs: HashMap::default(),
             local_arrays: Vec::new(),
             local_assocs: Vec::new(),
             exported,
             readonly: HashSet::new(),
             getopts_state: (1, 0),
             pending_error: None,
-            functions: HashMap::new(),
-            aliases: HashMap::new(),
+            functions: HashMap::default(),
+            aliases: std::collections::HashMap::new(),
             jobs: Vec::new(),
             loop_depth: 0,
             last_bg_pid: None,
@@ -134,7 +163,7 @@ impl Default for Shell {
             strict: false,
             error_cmd: String::new(),
             error_status: 0,
-            traps: HashMap::new(),
+            traps: HashMap::default(),
             opts: Options::default(),
             profile: Profile::default(),
         }
@@ -948,7 +977,7 @@ impl Shell {
                                 ("file".to_string(), self.script.clone()),
                                 ("line".to_string(), self.error_line()),
                             ];
-                            self.local_assocs.push(HashMap::from([(name.clone(), entries)]));
+                            self.local_assocs.push(HashMap::from_iter([(name.clone(), entries)]));
                             pushed = true;
                         }
                         self.strict = saved_strict;
@@ -1324,9 +1353,9 @@ impl Shell {
         let function = if is_special_builtin(&name) { None } else { self.functions.get(&name).cloned() };
         if let Some(body) = function {
             let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
-            self.locals.push(HashMap::new());
-            self.local_arrays.push(HashMap::new());
-            self.local_assocs.push(HashMap::new());
+            self.locals.push(HashMap::default());
+            self.local_arrays.push(HashMap::default());
+            self.local_assocs.push(HashMap::default());
             // `x=1 f`: x is set, and exported, for the call only.
             let mut exported_here = Vec::new();
             for (k, v) in &assignments {
@@ -1971,6 +2000,15 @@ impl Shell {
             && !raw.contains(['$', '`', '\'', '"', '\\', '~', '*', '?', '[', '('])
         {
             return Ok(vec![raw.to_string()]);
+        }
+        // Fast path: a word that is just `$((expr))` with nothing inside to
+        // expand, e.g. `$((i + 1))`.
+        if quoted == QuoteKind::Unquoted {
+            if let Some(expr) = raw.strip_prefix("$((").and_then(|r| r.strip_suffix("))")) {
+                if !expr.contains(['$', '`', '\'', '"', '\\', '(', ')']) {
+                    return Ok(vec![eval_arith(expr, self)?.to_string()]);
+                }
+            }
         }
         // Fast path: `$name` or `"$name"` alone, the common loop word. Values
         // that would split or glob take the general path below.
@@ -2699,15 +2737,15 @@ impl Shell {
             "read" => self.builtin_read(args, io),
             "collect" => self.builtin_collect(args, io),
             "test" | "[" => {
-                let mut a = args.to_vec();
-                if name == "[" {
-                    if a.last().map(|s| s.as_str()) != Some("]") {
+                let a = match (name, args.split_last()) {
+                    ("[", Some((last, rest))) if last == "]" => rest,
+                    ("[", _) => {
                         self.error("[: missing ']'", io);
                         return Flow::normal(2);
                     }
-                    a.pop();
-                }
-                match test_expr(&a) {
+                    _ => args,
+                };
+                match test_expr(a) {
                     Ok(v) => Flow::normal(if v { 0 } else { 1 }),
                     Err(e) => {
                         self.error(&format!("{}: {}", name, e), io);
@@ -3734,29 +3772,12 @@ fn valid_name(s: &str) -> bool {
 }
 
 fn is_assignment_word(w: &Word) -> bool {
-    let chars: Vec<char> = w.raw.chars().collect();
-    if chars.is_empty() || !is_name_start(chars[0]) {
-        return false;
-    }
-    let mut i = 1;
-    while i < chars.len() && is_name_char(chars[i]) {
-        i += 1;
-    }
-    i >= 1 && chars.get(i) == Some(&'=')
+    w.raw.split_once('=').is_some_and(|(name, _)| valid_name(name))
 }
 
 fn assignment_parts(w: &Word) -> Result<(String, String), String> {
-    let chars: Vec<char> = w.raw.chars().collect();
-    let mut i = 1;
-    while i < chars.len() && is_name_char(chars[i]) {
-        i += 1;
-    }
-    let key: String = chars[..i].iter().collect();
-    let value: String = chars[i + 1..].iter().collect();
-    if value.is_empty() {
-        return Ok((key, value));
-    }
-    Ok((key, value))
+    let (key, value) = w.raw.split_once('=').ok_or_else(|| format!("{}: not an assignment", w.raw))?;
+    Ok((key.to_string(), value.to_string()))
 }
 
 fn find_on_path(name: &str, path: &str) -> Option<String> {
