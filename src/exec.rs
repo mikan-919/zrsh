@@ -80,6 +80,8 @@ pub struct Shell {
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
     /// Background job pids not yet waited for, and `$!`.
     jobs: Vec<i32>,
+    /// Number of enclosing loops being executed.
+    loop_depth: usize,
     last_bg_pid: Option<i32>,
     /// Status of the last command substitution in the current command.
     last_subst_status: Option<i32>,
@@ -119,6 +121,7 @@ impl Default for Shell {
             pending_error: None,
             functions: HashMap::new(),
             jobs: Vec::new(),
+            loop_depth: 0,
             last_bg_pid: None,
             last_subst_status: None,
             subst_failure: None,
@@ -213,6 +216,7 @@ const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
 const SIGPIPE: i32 = 13;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
+const ENOEXEC: i32 = 8;
 const MFD_CLOEXEC: u32 = 1;
 const F_SETFD: i32 = 2;
 const F_DUPFD_CLOEXEC: i32 = 1030;
@@ -325,8 +329,15 @@ fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
     match (src, target) {
         _ if src == target => {}
         // Moving between 1 and 2 keeps in-process streams such as captures.
-        (1, 2) => io.stdout = io.stderr.clone(),
-        (2, 1) => io.stderr = io.stdout.clone(),
+        // `Inherit` names the slot's own fd, so it becomes an explicit dup.
+        (1, 2) => io.stdout = match &io.stderr {
+            OutputStream::Inherit => OutputStream::File(dup_raw(2)?.into()),
+            s => s.clone(),
+        },
+        (2, 1) => io.stderr = match &io.stdout {
+            OutputStream::Inherit => OutputStream::File(dup_raw(1)?.into()),
+            s => s.clone(),
+        },
         _ => {
             let fd = fd_of(io, target)?;
             set_fd(io, src, fd);
@@ -578,6 +589,15 @@ impl Shell {
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt, io: &Io, ctx: &mut ExecCtx) -> Flow {
+        // Track loop nesting so `break` / `continue` outside a loop do nothing.
+        let is_loop = matches!(stmt, Stmt::While { .. } | Stmt::For { .. });
+        self.loop_depth += is_loop as usize;
+        let flow = self.exec_stmt_inner(stmt, io, ctx);
+        self.loop_depth -= is_loop as usize;
+        flow
+    }
+
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, io: &Io, ctx: &mut ExecCtx) -> Flow {
         match stmt {
             Stmt::Simple(cmd) => self.exec_simple(cmd, io, ctx),
             Stmt::Pipeline(cmds) => self.exec_pipeline(cmds, io, ctx),
@@ -659,8 +679,18 @@ impl Shell {
                     ctx.suppress_errexit = true;
                     let flow = self.exec_list(cond.as_deref().unwrap_or(&[]), io, ctx);
                     ctx.suppress_errexit = saved;
-                    if flow.kind != FlowKind::Normal {
-                        return flow;
+                    // `while break; do` ends this loop like a break in the body.
+                    match flow.kind {
+                        FlowKind::Normal => {}
+                        FlowKind::Break | FlowKind::Continue if flow.status > 1 => {
+                            return Flow { kind: flow.kind, status: flow.status - 1 };
+                        }
+                        FlowKind::Break => {
+                            last_status = 0;
+                            break;
+                        }
+                        FlowKind::Continue => continue,
+                        _ => return flow,
                     }
                     if (self.status == 0) == *until {
                         break;
@@ -1563,9 +1593,21 @@ impl Shell {
         io: &Io,
         default_path: bool,
     ) -> Result<Child, (String, i32)> {
-        let mut cmd = self.external_command(words, assignments, io, default_path).map_err(|e| (e, 126))?;
+        let mut cmd = self.external_command(words, assignments, io, default_path).map_err(|e| (format!("{}: {}", words[0], e), 127))?;
+        let spawned = match cmd.spawn() {
+            // POSIX: an executable without a `#!` line (ENOEXEC) is run as a
+            // shell script by a new shell.
+            Err(e) if e.raw_os_error() == Some(ENOEXEC) => {
+                let exe = std::env::current_exe().map_err(|e| (e.to_string(), 126))?;
+                let path = cmd.get_program().to_string_lossy().into_owned();
+                let mut script = vec![exe.to_string_lossy().into_owned(), path];
+                script.extend_from_slice(&words[1..]);
+                self.external_command(&script, assignments, io, false).map_err(|e| (e, 126))?.spawn()
+            }
+            other => other,
+        };
         // POSIX: 127 when the command is not found, 126 when it cannot run.
-        let child = cmd.spawn().map_err(|e| match e.kind() {
+        let child = spawned.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => (format!("{}: not found", words[0]), 127),
             io::ErrorKind::PermissionDenied => (format!("{}: permission denied", words[0]), 126),
             _ => (format!("{}: {}", words[0], e), 126),
@@ -1588,7 +1630,7 @@ impl Shell {
         if !args.is_empty() {
             let err = match self.external_command(args, assignments, cmd_io, false) {
                 Ok(mut command) => command.exec(),
-                Err(e) => io::Error::other(e),
+                Err(e) => io::Error::new(io::ErrorKind::NotFound, e),
             };
             self.error(&format!("exec: {}: {}", args[0], err), cmd_io);
             let status = if err.kind() == io::ErrorKind::NotFound { 127 } else { 126 };
@@ -1635,12 +1677,16 @@ impl Shell {
     ) -> Result<Command, String> {
         // `command -p`: resolve explicitly against the fixed POSIX PATH so a
         // broken or hostile PATH in the parent cannot affect lookup.
-        let program = if default_path && !words[0].contains('/') {
-            find_on_path(&words[0], DEFAULT_COMMAND_PATH).unwrap_or_else(|| words[0].clone())
-        } else {
+        // PATH lookup is done here so directories and non-executables on
+        // PATH are skipped; argv[0] stays the name as typed.
+        let program = if words[0].contains('/') {
             words[0].clone()
+        } else {
+            let path = if default_path { DEFAULT_COMMAND_PATH.to_string() } else { self.var("PATH").unwrap_or_default() };
+            find_on_path(&words[0], &path).ok_or_else(|| "not found".to_string())?
         };
         let mut cmd = Command::new(&program);
+        cmd.arg0(&words[0]);
         // Children see exactly the exported variables.
         cmd.env_clear();
         if default_path {
@@ -2397,15 +2443,23 @@ impl Shell {
                 self.write_out(io, line.as_bytes());
                 Flow::normal(0)
             }
-            "exit" => {
-                let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
-                Flow { kind: FlowKind::Exit, status: code }
-            }
-            "return" => {
-                let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(self.status);
-                Flow { kind: FlowKind::Return, status: code }
+            "exit" | "return" => {
+                // Statuses wrap modulo 256 (`return -1` is 255).
+                let code = match args.first().map(|s| s.trim().parse::<i64>()) {
+                    None => self.status,
+                    Some(Ok(n)) => (n & 0xff) as i32,
+                    Some(Err(_)) => {
+                        self.error(&format!("{}: {}: numeric argument required", name, args[0]), io);
+                        return Flow { kind: FlowKind::Exit, status: 2 };
+                    }
+                };
+                let kind = if name == "exit" { FlowKind::Exit } else { FlowKind::Return };
+                Flow { kind, status: code }
             }
             "break" | "continue" => {
+                if self.loop_depth == 0 {
+                    return Flow::normal(0); // outside a loop: no effect
+                }
                 let levels = match args.first().map(|a| a.parse::<i32>()) {
                     None => 1,
                     Some(Ok(n)) if n >= 1 => n,
@@ -2569,7 +2623,7 @@ impl Shell {
                     }
                     Err(e) => {
                         self.error(&format!("eval: {}", e.message), io);
-                        Flow::normal(1)
+                        Flow::normal(2)
                     }
                 }
             }

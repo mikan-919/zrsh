@@ -6,3 +6,8 @@ for i in 1 2 3; do for j in a b; do [ $j = b ] && break 2; echo $i$j; done; done
 for i in 1 2; do for j in a b; do [ $j = a ] && continue 2; echo no; done; done; echo cont
 i=0; until [ $i -ge 2 ]; do echo u$i; i=$((i+1)); done
 k=3; while [ $k -gt 0 ]; do k=$((k-1)); [ $k -eq 1 ] && continue; echo $k; done
+echo one; continue; break; echo two
+for i in 1 2; do echo w$i; while break; do echo x; done; done
+(exit 257); echo "e=$?"
+echo $(case x in x) echo letter;; esac)
+echo hi 1>&2 2>/dev/null | wc -l | tr -d ' '

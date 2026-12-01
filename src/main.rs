@@ -62,7 +62,7 @@ fn main() {
         Ok(p) => p,
         Err(err) => {
             eprintln!("zrsh: parse error: {}", err.message);
-            exit(1);
+            exit(2); // POSIX shells report syntax errors with status 2
         }
     };
     let parse_ns = started.elapsed().as_nanos();

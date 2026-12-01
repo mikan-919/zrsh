@@ -19,6 +19,8 @@ pub enum Tok {
     /// All-digit word written directly before `<` or `>` (POSIX IO_NUMBER).
     IoNumber(String),
     Nl,
+    /// A lexical error (e.g. an unterminated quote), reported by the parser.
+    Error(String),
     /// Here-document body that follows the delimiter word emitted for `<<`.
     HereDoc(String),
 }
@@ -430,6 +432,10 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             raw.push(ch);
             i += 1;
         }
+        if quote.is_some() {
+            tokens.push(Tok::Error("unterminated quote".into()));
+            break;
+        }
         let quote_count = raw.chars().filter(|c| *c == '"' || *c == '\'').count();
         let q = if chars[start] == '"' { '"' } else { '\'' };
         let ends_with_quote = full_start && raw.chars().last() == Some(q);
@@ -519,6 +525,14 @@ impl Parser {
         }
     }
 
+    /// A `;` or `&` where a command should start is a syntax error.
+    fn reject_bare_separator(&mut self) -> Result<(), ParseError> {
+        match self.peek() {
+            Some(Tok::Op(op)) if op == ";" || op == "&" => Err(ParseError::new(format!("syntax error near unexpected '{}'", op))),
+            _ => Ok(()),
+        }
+    }
+
     fn consume_terminators(&mut self) {
         // Consume list separators only. `&&` / `||` belong to an AND-OR list
         // and are handled by parse_and_or before reaching this point.
@@ -541,7 +555,7 @@ impl Parser {
         let mut stmts: Vec<Stmt> = Vec::new();
         loop {
             self.skip_nl();
-            self.consume_terminators();
+            self.reject_bare_separator()?;
             if self.peek().is_none() {
                 break;
             }
@@ -729,7 +743,7 @@ impl Parser {
         let mut body: Vec<Stmt> = Vec::new();
         loop {
             self.skip_nl();
-            self.consume_terminators();
+            self.reject_bare_separator()?;
             if self.peek().is_none() {
                 break;
             }
@@ -745,6 +759,7 @@ impl Parser {
             }
             let stmt = self.parse_list_item()?;
             body.push(stmt);
+            self.consume_terminators();
         }
         Ok(body)
     }
@@ -853,6 +868,8 @@ impl Parser {
             let fallthrough = self.peek_op(";&");
             if fallthrough || self.peek_op(";;") {
                 self.next();
+            } else if !matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "esac") {
+                return Err(ParseError::new("expected ';;' before the next case item"));
             }
             items.push(CaseItem { patterns, body, fallthrough });
         }
@@ -964,6 +981,9 @@ impl Parser {
 /// Parse a script source into a Program.
 pub fn parse(src: &str) -> Result<Program, ParseError> {
     let tokens = token_stream(src);
+    if let Some(Tok::Error(msg)) = tokens.iter().find(|t| matches!(t, Tok::Error(_))) {
+        return Err(ParseError::new(msg.clone()));
+    }
     let mut parser = Parser::new(tokens);
     parser.parse_program()
 }
@@ -988,8 +1008,27 @@ pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
     let close = if open == '(' { ')' } else { '}' };
     let mut depth = 1;
     let mut i = start + 2;
+    // Inside `$( case x in a) ...; esac )` the pattern `)` does not close the
+    // substitution: remember the depth at which each `case` started.
+    let mut cases: Vec<i32> = Vec::new();
+    let mut word = String::new();
     while i < n {
+        if open == '(' {
+            if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+                word.push(chars[i]);
+            } else {
+                match word.as_str() {
+                    "case" => cases.push(depth),
+                    "esac" => {
+                        cases.pop();
+                    }
+                    _ => {}
+                }
+                word.clear();
+            }
+        }
         match chars[i] {
+            ')' if open == '(' && cases.last() == Some(&depth) => {}
             '\\' => {
                 i += 2;
                 continue;
