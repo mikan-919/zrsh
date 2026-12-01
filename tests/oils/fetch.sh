@@ -9,5 +9,5 @@ dest=$root/target/oils
 rm -rf "$dest" && mkdir -p "$dest"
 curl -fsSL "https://codeload.github.com/oils-for-unix/oils/tar.gz/$commit" \
   | tar xz -C "$dest" --strip-components=1 \
-      "oils-$commit/spec" "oils-$commit/LICENSE.txt"
+      "oils-$commit/spec" "oils-$commit/bin" "oils-$commit/LICENSE.txt"
 echo "Oils spec tests at $commit in $dest"

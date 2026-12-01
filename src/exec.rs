@@ -1114,6 +1114,7 @@ impl Shell {
         // values (so `x=$(cmd) 2>/dev/null` silences cmd).
         let mut raw_assignments: Vec<(String, String, QuoteKind)> = Vec::new();
         let mut words: Vec<String> = Vec::new();
+        let mut declaration = false;
         let mut saw_command = false;
         for w in &cmd.words {
             if !saw_command && is_assignment_word(w) {
@@ -1126,6 +1127,19 @@ impl Shell {
                         self.error(&e, io);
                         return Prepared::normal(1);
                     }
+                }
+            }
+            if !saw_command {
+                declaration = matches!(w.raw.as_str(), "export" | "readonly" | "local");
+            } else if declaration && is_assignment_word(w) {
+                // Declaration utilities expand `name=value` like an assignment:
+                // no field splitting or globbing (`local x=$1`).
+                if let Ok((k, v)) = assignment_parts(w) {
+                    match self.expand_text(&v, w.quoted, true, io) {
+                        Ok(value) => words.push(format!("{}={}", k, value.join(""))),
+                        Err(e) => return Prepared { flow: self.expansion_failed(&e, io), child: None },
+                    }
+                    continue;
                 }
             }
             saw_command = true;
@@ -1980,10 +1994,12 @@ impl Shell {
         }
         let mut out = Vec::new();
         for f in fields {
-            if f.glob && contains_glob(&f.text) {
-                out.extend(glob_expand(&f.text));
-            } else {
+            // No match leaves the word as it was.
+            let matches = if f.glob && contains_glob(&f.pattern) { glob_expand(&f.pattern) } else { Vec::new() };
+            if matches.is_empty() {
                 out.push(f.text);
+            } else {
+                out.extend(matches);
             }
         }
         Ok(out)
@@ -3341,16 +3357,33 @@ impl Piece {
 struct Field {
     text: String,
     glob: bool,
+    /// `text` as a glob pattern: characters that were quoted are escaped.
+    pattern: String,
+}
+
+impl Field {
+    fn literal(text: String) -> Self {
+        Field { pattern: String::new(), text, glob: false }
+    }
 }
 
 fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
-    let mut s = Splitter { ifs, fields: Vec::new(), cur: String::new(), glob: false, have: false, after_nws: true, after_ws: false };
+    let mut s = Splitter {
+        ifs,
+        fields: Vec::new(),
+        cur: String::new(),
+        pattern: String::new(),
+        glob: false,
+        have: false,
+        after_nws: true,
+        after_ws: false,
+    };
     for p in pieces {
         if let Some(values) = &p.array {
             s.end_field();
             // Array elements are fields on their own, even when empty.
             for v in values {
-                s.fields.push(Field { text: v.clone(), glob: false });
+                s.fields.push(Field::literal(v.clone()));
             }
             continue;
         }
@@ -3367,7 +3400,7 @@ fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
                     s.after_ws = true;
                 }
                 if *quoted {
-                    s.cur.push_str(v);
+                    v.chars().for_each(|c| s.push_char(c, false));
                     s.have = true;
                 } else {
                     s.split_text(v, true);
@@ -3376,15 +3409,14 @@ fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
             continue;
         }
         if !p.split {
-            s.cur.push_str(&p.text);
-            s.glob |= p.glob;
+            p.text.chars().for_each(|c| s.push_char(c, p.glob));
             s.have = true;
             continue;
         }
         s.split_text(&p.text, p.glob);
     }
     if s.have || !s.cur.is_empty() {
-        s.fields.push(Field { text: s.cur, glob: s.glob });
+        s.fields.push(Field { text: s.cur, glob: s.glob, pattern: s.pattern });
     }
     s.fields
 }
@@ -3396,6 +3428,7 @@ struct Splitter<'a> {
     ifs: &'a str,
     fields: Vec<Field>,
     cur: String,
+    pattern: String,
     glob: bool,
     have: bool,
     after_nws: bool,
@@ -3403,9 +3436,20 @@ struct Splitter<'a> {
 }
 
 impl Splitter<'_> {
+    fn push_char(&mut self, c: char, glob: bool) {
+        self.cur.push(c);
+        if !glob && matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            self.pattern.push('\\');
+        }
+        self.pattern.push(c);
+        self.glob |= glob;
+    }
+
     fn end_field(&mut self) {
         if self.have {
-            self.fields.push(Field { text: std::mem::take(&mut self.cur), glob: self.glob });
+            let text = std::mem::take(&mut self.cur);
+            let pattern = std::mem::take(&mut self.pattern);
+            self.fields.push(Field { text, glob: self.glob, pattern });
             self.have = false;
             self.glob = false;
         }
@@ -3414,8 +3458,7 @@ impl Splitter<'_> {
     fn split_text(&mut self, text: &str, glob: bool) {
         for c in text.chars() {
             if !self.ifs.contains(c) {
-                self.cur.push(c);
-                self.glob |= glob;
+                self.push_char(c, glob);
                 self.have = true;
                 self.after_nws = false;
                 self.after_ws = false;
@@ -3428,7 +3471,7 @@ impl Splitter<'_> {
                 self.after_ws = ws;
             } else if !ws {
                 if self.after_nws && !self.after_ws {
-                    self.fields.push(Field { text: String::new(), glob: false });
+                    self.fields.push(Field::literal(String::new()));
                 }
                 self.after_nws = true;
                 self.after_ws = false;
@@ -4197,29 +4240,61 @@ fn contains_glob(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
 }
 
+/// Pathname expansion. Every `/`-separated component may hold glob syntax;
+/// `\x` is a literal x. Returns no paths when nothing matches.
 fn glob_expand(pattern: &str) -> Vec<String> {
-    let (dir, base) = match pattern.rfind('/') {
-        Some(i) => (&pattern[..i + 1], &pattern[i + 1..]),
-        None => ("", pattern),
-    };
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') && !base.starts_with('.') {
+    let absolute = pattern.starts_with('/');
+    let mut paths = vec![if absolute { "/".to_string() } else { String::new() }];
+    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    for (idx, comp) in components.iter().enumerate() {
+        let last = idx + 1 == components.len();
+        let mut next = Vec::new();
+        for base in &paths {
+            if !contains_glob(comp) {
+                let path = format!("{}{}", base, unescape_glob(comp));
+                if last || std::path::Path::new(&path).is_dir() {
+                    next.push(path);
+                }
                 continue;
             }
-            if glob_match(base, &name) {
-                out.push(format!("{}{}", dir, name));
+            let dir = if base.is_empty() { "." } else { base.as_str() };
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.') || comp.starts_with('.') || comp.starts_with("\\."))
+                .filter(|n| glob_match(comp, n))
+                .collect();
+            names.sort();
+            for n in names {
+                let path = format!("{}{}", base, n);
+                if last || std::path::Path::new(&path).is_dir() {
+                    next.push(path);
+                }
             }
         }
+        paths = next.into_iter().map(|p| if idx + 1 < components.len() { format!("{}/", p) } else { p }).collect();
+        if paths.is_empty() {
+            return Vec::new();
+        }
     }
-    out.sort();
-    if out.is_empty() {
-        vec![pattern.to_string()]
-    } else {
-        out
+    if pattern.ends_with('/') {
+        paths = paths.into_iter().map(|p| format!("{}/", p)).collect();
     }
+    paths
+}
+
+fn unescape_glob(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -4231,40 +4306,64 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             '*' => m(&p[1..], t) || (!t.is_empty() && m(p, &t[1..])),
             '?' => !t.is_empty() && m(&p[1..], &t[1..]),
             '\\' if p.len() > 1 => !t.is_empty() && p[1] == t[0] && m(&p[2..], &t[1..]),
-            '[' => {
-                if t.is_empty() {
-                    return false;
-                }
-                let mut end = 1;
-                while end < p.len() && p[end] != ']' {
-                    end += 1;
-                }
-                if end >= p.len() {
-                    return p[0] == t[0] && m(&p[1..], &t[1..]);
-                }
-                let neg = matches!(p.get(1), Some('!') | Some('^'));
-                let start = if neg { 2 } else { 1 };
-                let mut hit = false;
-                let mut k = start;
-                while k < end {
-                    if k + 2 < end && p[k + 1] == '-' {
-                        if t[0] >= p[k] && t[0] <= p[k + 2] {
-                            hit = true;
-                        }
-                        k += 3;
-                    } else {
-                        if p[k] == t[0] {
-                            hit = true;
-                        }
-                        k += 1;
-                    }
-                }
-                (hit != neg) && m(&p[end + 1..], &t[1..])
-            }
+            '[' if !t.is_empty() => match bracket(p, t[0]) {
+                Some((hit, len)) => hit && m(&p[len..], &t[1..]),
+                None => t[0] == '[' && m(&p[1..], &t[1..]),
+            },
             c => !t.is_empty() && c == t[0] && m(&p[1..], &t[1..]),
         }
     }
     m(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>())
+}
+
+/// A bracket expression at the start of `p`: whether `c` matches and how
+/// many pattern chars it used, or None when `[` is not a valid expression.
+/// Handles `!`/`^`, a leading `]`, ranges, `\x` and `[:class:]`.
+fn bracket(p: &[char], c: char) -> Option<(bool, usize)> {
+    let mut i = 1;
+    let neg = matches!(p.get(1), Some('!' | '^'));
+    if neg {
+        i += 1;
+    }
+    let mut hit = false;
+    let mut first = true;
+    loop {
+        let ch = *p.get(i)?;
+        if ch == ']' && !first {
+            return Some((hit != neg, i + 1));
+        }
+        first = false;
+        if ch == '[' && p.get(i + 1) == Some(&':') {
+            let close = (i + 2..p.len().saturating_sub(1)).find(|&k| p[k] == ':' && p[k + 1] == ']')?;
+            let class: String = p[i + 2..close].iter().collect();
+            hit |= match class.as_str() {
+                "alpha" => c.is_alphabetic(),
+                "digit" => c.is_ascii_digit(),
+                "alnum" => c.is_alphanumeric(),
+                "upper" => c.is_uppercase(),
+                "lower" => c.is_lowercase(),
+                "space" => c.is_whitespace(),
+                "blank" => c == ' ' || c == '\t',
+                "punct" => c.is_ascii_punctuation(),
+                "print" => !c.is_control(),
+                "graph" => !c.is_control() && !c.is_whitespace(),
+                "cntrl" => c.is_control(),
+                "xdigit" => c.is_ascii_hexdigit(),
+                _ => false,
+            };
+            i = close + 2;
+            continue;
+        }
+        let (lo, after) = if ch == '\\' && i + 1 < p.len() { (p[i + 1], i + 2) } else { (ch, i + 1) };
+        i = after;
+        if p.get(i) == Some(&'-') && p.get(i + 1).is_some_and(|&h| h != ']') {
+            let (hi, after) = if p[i + 1] == '\\' && i + 2 < p.len() { (p[i + 2], i + 3) } else { (p[i + 1], i + 2) };
+            hit |= lo <= c && c <= hi;
+            i = after;
+        } else {
+            hit |= lo == c;
+        }
+    }
 }
 
 /// POSIX `test`: up to four arguments follow the fixed argument-count rules;

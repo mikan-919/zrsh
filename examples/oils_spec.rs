@@ -199,12 +199,14 @@ fn json_string(s: &str) -> String {
 fn run(zrsh: &Path, oils: &Path, path: &str, code: &str) -> (String, i32) {
     let tmp = env::temp_dir().join(format!("zrsh-oils-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    // Cases expect `_tmp/` in the working directory and $TMP below it.
+    let spec_tmp = tmp.join("_tmp/spec-tmp");
+    fs::create_dir_all(&spec_tmp).unwrap();
     let mut child = Command::new(zrsh)
         .args(["-c", code])
         .current_dir(&tmp)
         .env("SH", zrsh)
-        .env("TMP", &tmp)
+        .env("TMP", &spec_tmp)
         .env("REPO_ROOT", oils)
         .env("PATH", path)
         .stdin(Stdio::null())

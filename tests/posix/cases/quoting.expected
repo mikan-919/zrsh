@@ -4,4 +4,7 @@ continued
 dqcont
 ab ac $x
 a}b x{y {} !
+a.C foo.- foo.- [abc] d1/x/f d2/x/f nomatch*
+a.C *.C [abc] d1 d2 foo.-
+void  *
 status=0
