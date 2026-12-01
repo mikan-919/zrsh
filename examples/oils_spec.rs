@@ -26,6 +26,12 @@ struct Case {
 }
 
 fn main() {
+    // Invoked through a helper symlink (argv.py etc.): act as that script.
+    let me = env::args_os().next().unwrap_or_default();
+    let me = Path::new(&me).file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if HELPERS.contains(&me.as_str()) {
+        std::process::exit(helper(&me));
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let verbose = args.iter().any(|a| a == "-v");
     let filter = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
@@ -44,6 +50,13 @@ fn main() {
         .map(|e| e.unwrap().path())
         .filter(|p| p.to_string_lossy().ends_with(".test.sh") && p.to_string_lossy().contains(&filter))
         .collect();
+    let helpers = oils.join("zrsh-helpers");
+    let _ = fs::create_dir_all(&helpers);
+    for h in HELPERS {
+        let _ = fs::remove_file(helpers.join(h));
+        std::os::unix::fs::symlink(env::current_exe().unwrap(), helpers.join(h)).unwrap();
+    }
+    let path = format!("{}:{}", helpers.display(), env::var("PATH").unwrap_or_default());
     files.sort();
     let (mut pass, mut like_dash, mut fail) = (0, 0, 0);
     for file in files {
@@ -54,7 +67,7 @@ fn main() {
         }
         let (mut p, mut d, mut f) = (0, 0, 0);
         for case in parse(&src) {
-            let (out, status) = run(&zrsh, &oils, &case.code);
+            let (out, status) = run(&zrsh, &oils, &path, &case.code);
             let ok = |e: &Expect| {
                 e.stdout.as_ref().is_none_or(|s| *s == out) && e.status.unwrap_or(0) == status
             };
@@ -171,7 +184,7 @@ fn json_string(s: &str) -> String {
 }
 
 /// Run one case with `zrsh -c` in a fresh temp dir, 5 s timeout.
-fn run(zrsh: &Path, oils: &Path, code: &str) -> (String, i32) {
+fn run(zrsh: &Path, oils: &Path, path: &str, code: &str) -> (String, i32) {
     let tmp = env::temp_dir().join(format!("zrsh-oils-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
@@ -181,6 +194,7 @@ fn run(zrsh: &Path, oils: &Path, code: &str) -> (String, i32) {
         .env("SH", zrsh)
         .env("TMP", &tmp)
         .env("REPO_ROOT", oils)
+        .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -207,4 +221,81 @@ fn run(zrsh: &Path, oils: &Path, code: &str) -> (String, i32) {
     let out = reader.join().unwrap_or_default();
     let _ = fs::remove_dir_all(&tmp);
     (String::from_utf8_lossy(&out).into_owned(), status)
+}
+
+/// Stand-ins for the Python 2 helpers in oils/spec/bin (no Python needed).
+const HELPERS: &[&str] = &["argv.py", "printenv.py", "stdout_stderr.py", "read_from_fd.py"];
+
+fn helper(name: &str) -> i32 {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let mut out = std::io::stdout().lock();
+    match name {
+        "argv.py" => {
+            let items: Vec<String> = args.iter().map(|a| py2_repr(a.as_bytes())).collect();
+            let _ = writeln!(out, "[{}]", items.join(", "));
+            0
+        }
+        "printenv.py" => {
+            for a in &args {
+                match env::var_os(a) {
+                    Some(v) => {
+                        let _ = out.write_all(v.as_bytes());
+                        let _ = writeln!(out);
+                    }
+                    None => {
+                        let _ = writeln!(out, "None");
+                    }
+                }
+            }
+            0
+        }
+        "stdout_stderr.py" => {
+            let arg = |i: usize, d: &str| args.get(i).map(|a| a.to_string_lossy().into_owned()).unwrap_or_else(|| d.into());
+            let _ = writeln!(out, "{}", arg(0, "STDOUT"));
+            eprintln!("{}", arg(1, "STDERR"));
+            arg(2, "0").parse().unwrap_or(0)
+        }
+        _ => {
+            for a in &args {
+                let fd: i32 = a.to_string_lossy().parse().unwrap_or(-1);
+                let mut buf = [0u8; 1024];
+                let file = std::mem::ManuallyDrop::new(unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+                match std::io::Read::read(&mut &*file, &mut buf) {
+                    Ok(n) => {
+                        let _ = write!(out, "{}: ", fd);
+                        let _ = out.write_all(&buf[..n]);
+                    }
+                    Err(e) => {
+                        eprintln!("FATAL: Error reading from fd {}: {}", fd, e);
+                        return 1;
+                    }
+                }
+            }
+            0
+        }
+    }
+}
+
+/// Python 2 `repr()` of a byte string.
+fn py2_repr(s: &[u8]) -> String {
+    let quote = if s.contains(&b'\'') && !s.contains(&b'"') { '"' } else { '\'' };
+    let mut out = String::from(quote);
+    for &b in s {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            _ if b == quote as u8 => {
+                out.push('\\');
+                out.push(quote);
+            }
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{:02x}", b)),
+        }
+    }
+    out.push(quote);
+    out
 }

@@ -1974,6 +1974,20 @@ impl Shell {
                 let _ = quoted; // array elements are never split or globbed
                 pieces.push(Piece::array(values));
             }
+            // Scalar contexts join `$@` with spaces and `$*` with IFS[0]; so does
+            // `"$*"`. Otherwise the elements stay separate fields.
+            Expansion::Positional { values, star } if scalar || (quoted && star) => {
+                let sep = if star { self.ifs_join_sep() } else { " ".to_string() };
+                let text = values.join(&sep);
+                pieces.push(if quoted { Piece::quoted(text) } else { Piece::expansion(text) });
+            }
+            Expansion::Positional { values, .. } => pieces.push(Piece {
+                text: String::new(),
+                split: false,
+                glob: false,
+                array: None,
+                positional: Some((values, quoted)),
+            }),
         }
         Ok(())
     }
@@ -2017,8 +2031,13 @@ impl Shell {
         }
     }
 
-    fn ifs_delim(&self) -> char {
-        self.var("IFS").unwrap_or_default().chars().next().unwrap_or(' ')
+    /// Separator for `"$*"` and `"${a[*]}"`: a space when IFS is unset, else
+    /// its first character (nothing when IFS is empty).
+    fn ifs_join_sep(&self) -> String {
+        match self.var("IFS") {
+            None => " ".into(),
+            Some(ifs) => ifs.chars().next().map(String::from).unwrap_or_default(),
+        }
     }
 
     fn resolve_key(&self, s: &str) -> String {
@@ -2035,7 +2054,7 @@ impl Shell {
                 return Ok(Expansion::Multi(vals));
             }
             if spec == "*" {
-                return Ok(Expansion::Scalar(vals.join(&self.ifs_delim().to_string())));
+                return Ok(Expansion::Scalar(vals.join(&self.ifs_join_sep())));
             }
             let parse = |s: &str| -> Result<usize, String> {
                 let s = self.resolve_key(s);
@@ -2188,7 +2207,7 @@ impl Shell {
                 let exp = self.indexed_expansion(base, spec)?;
                 let len = match exp {
                     Expansion::Scalar(s) => s.chars().count(),
-                    Expansion::Multi(v) => v.len(),
+                    Expansion::Multi(v) | Expansion::Positional { values: v, .. } => v.len(),
                 };
                 return Ok(Expansion::Scalar(len.to_string()));
             }
@@ -2210,8 +2229,8 @@ impl Shell {
             "$" => Expansion::Scalar(std::process::id().to_string()),
             "!" => Expansion::Scalar(self.last_bg_pid.map(|p| p.to_string()).unwrap_or_default()),
             "-" => Expansion::Scalar(self.option_letters()),
-            "@" => Expansion::Multi(self.positional.clone()),
-            "*" => Expansion::Scalar(self.positional.join(&self.ifs_delim().to_string())),
+            "@" => Expansion::Positional { values: self.positional.clone(), star: false },
+            "*" => Expansion::Positional { values: self.positional.clone(), star: true },
             n if n.chars().all(|c| c.is_ascii_digit()) => {
                 let idx: usize = n.parse().unwrap_or(0);
                 Expansion::Scalar(if idx == 0 {
@@ -3238,6 +3257,9 @@ impl Shell {
 enum Expansion {
     Scalar(String),
     Multi(Vec<String>),
+    /// `$@` (star = false) or `$*` (star = true): POSIX positional rules,
+    /// unlike zrsh arrays.
+    Positional { values: Vec<String>, star: bool },
 }
 
 #[derive(Clone)]
@@ -3246,20 +3268,22 @@ struct Piece {
     split: bool,
     glob: bool,
     array: Option<Vec<String>>,
+    /// `$@`-style elements and whether they were inside double quotes.
+    positional: Option<(Vec<String>, bool)>,
 }
 
 impl Piece {
     fn literal(text: String) -> Self {
-        Piece { text, split: false, glob: true, array: None }
+        Piece { text, split: false, glob: true, array: None, positional: None }
     }
     fn quoted(text: String) -> Self {
-        Piece { text, split: false, glob: false, array: None }
+        Piece { text, split: false, glob: false, array: None, positional: None }
     }
     fn expansion(text: String) -> Self {
-        Piece { text, split: true, glob: true, array: None }
+        Piece { text, split: true, glob: true, array: None, positional: None }
     }
     fn array(values: Vec<String>) -> Self {
-        Piece { text: String::new(), split: false, glob: false, array: Some(values) }
+        Piece { text: String::new(), split: false, glob: false, array: Some(values), positional: None }
     }
 }
 
@@ -3270,64 +3294,97 @@ struct Field {
 }
 
 fn split_fields(pieces: &[Piece], ifs: &str) -> Vec<Field> {
-    let mut fields: Vec<Field> = Vec::new();
-    let mut cur = String::new();
-    let mut glob = false;
-    let mut have = false;
-    let is_ifs = |c: char| ifs.chars().any(|x| x == c);
-    // After a non-whitespace IFS delimiter (or at the start), another one
-    // produces an empty field: `a::b` -> a, "", b. A whitespace run next
-    // to it is part of the same delimiter.
-    let mut after_nws = true;
-    let mut after_ws = false;
+    let mut s = Splitter { ifs, fields: Vec::new(), cur: String::new(), glob: false, have: false, after_nws: true, after_ws: false };
     for p in pieces {
         if let Some(values) = &p.array {
-            if have {
-                fields.push(Field { text: std::mem::take(&mut cur), glob });
-                have = false;
-                glob = false;
-            }
+            s.end_field();
             // Array elements are fields on their own, even when empty.
             for v in values {
-                fields.push(Field { text: v.clone(), glob: false });
+                s.fields.push(Field { text: v.clone(), glob: false });
+            }
+            continue;
+        }
+        if let Some((values, quoted)) = &p.positional {
+            // `$@` / `$*`: element boundaries are field boundaries; the first
+            // element joins what came before and the last what comes after.
+            for (k, v) in values.iter().enumerate() {
+                if k > 0 {
+                    if *quoted {
+                        s.have = true;
+                    }
+                    s.end_field();
+                    s.after_nws = false;
+                    s.after_ws = true;
+                }
+                if *quoted {
+                    s.cur.push_str(v);
+                    s.have = true;
+                } else {
+                    s.split_text(v, true);
+                }
             }
             continue;
         }
         if !p.split {
-            cur.push_str(&p.text);
-            glob |= p.glob;
-            have = true;
+            s.cur.push_str(&p.text);
+            s.glob |= p.glob;
+            s.have = true;
             continue;
         }
-        for c in p.text.chars() {
-            if !is_ifs(c) {
-                cur.push(c);
-                glob |= p.glob;
-                have = true;
-                after_nws = false;
-                after_ws = false;
+        s.split_text(&p.text, p.glob);
+    }
+    if s.have || !s.cur.is_empty() {
+        s.fields.push(Field { text: s.cur, glob: s.glob });
+    }
+    s.fields
+}
+
+/// IFS field splitting state. After a non-whitespace IFS delimiter (or at
+/// the start) another one produces an empty field (`a::b` -> a, "", b); a
+/// whitespace run next to it is part of the same delimiter.
+struct Splitter<'a> {
+    ifs: &'a str,
+    fields: Vec<Field>,
+    cur: String,
+    glob: bool,
+    have: bool,
+    after_nws: bool,
+    after_ws: bool,
+}
+
+impl Splitter<'_> {
+    fn end_field(&mut self) {
+        if self.have {
+            self.fields.push(Field { text: std::mem::take(&mut self.cur), glob: self.glob });
+            self.have = false;
+            self.glob = false;
+        }
+    }
+
+    fn split_text(&mut self, text: &str, glob: bool) {
+        for c in text.chars() {
+            if !self.ifs.contains(c) {
+                self.cur.push(c);
+                self.glob |= glob;
+                self.have = true;
+                self.after_nws = false;
+                self.after_ws = false;
                 continue;
             }
             let ws = c.is_whitespace();
-            if have {
-                fields.push(Field { text: std::mem::take(&mut cur), glob });
-                have = false;
-                glob = false;
-                after_nws = !ws;
-                after_ws = ws;
+            if self.have {
+                self.end_field();
+                self.after_nws = !ws;
+                self.after_ws = ws;
             } else if !ws {
-                if after_nws && !after_ws {
-                    fields.push(Field { text: String::new(), glob: false });
+                if self.after_nws && !self.after_ws {
+                    self.fields.push(Field { text: String::new(), glob: false });
                 }
-                after_nws = true;
-                after_ws = false;
+                self.after_nws = true;
+                self.after_ws = false;
             }
         }
     }
-    if have || !cur.is_empty() {
-        fields.push(Field { text: cur, glob });
-    }
-    fields
 }
 
 fn is_name_start(c: char) -> bool {
