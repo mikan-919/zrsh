@@ -568,7 +568,7 @@ impl Shell {
                     None => Flow::normal(0),
                 }
             }
-            Stmt::While { cond, body } => {
+            Stmt::While { cond, body, until } => {
                 self.profile.flows += 1;
                 let saved = ctx.suppress_errexit;
                 let mut last_status = 0;
@@ -579,7 +579,7 @@ impl Shell {
                     if flow.kind != FlowKind::Normal {
                         return flow;
                     }
-                    if self.status != 0 {
+                    if (self.status == 0) == *until {
                         break;
                     }
                     let body_flow = self.exec_list(body, io, ctx);
@@ -626,22 +626,41 @@ impl Shell {
                 self.status = last_status;
                 Flow::normal(last_status)
             }
-            Stmt::Case { word, items, other } => {
+            Stmt::Case { word, items } => {
                 self.profile.flows += 1;
-                let w = Word { raw: word.clone(), quoted: QuoteKind::Unquoted };
-                let value = match self.expand_text(&w.raw, w.quoted, true, io) {
+                let value = match self.expand_text(&word.raw, word.quoted, true, io) {
                     Ok(v) => v.join(""),
                     Err(e) => return self.expansion_failed(&e, io),
                 };
-                for (patterns, body) in items {
-                    if patterns.iter().any(|p| glob_match(p, &value)) {
-                        return self.exec_list(body, io, ctx);
+                let mut matched = false;
+                let mut status = 0;
+                for item in items {
+                    if !matched {
+                        for p in &item.patterns {
+                            let pattern = match self.expand_pattern(p, io) {
+                                Ok(p) => p,
+                                Err(e) => return self.expansion_failed(&e, io),
+                            };
+                            if glob_match(&pattern, &value) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !matched {
+                        continue;
+                    }
+                    let flow = self.exec_list(&item.body, io, ctx);
+                    if flow.kind != FlowKind::Normal {
+                        return flow;
+                    }
+                    status = flow.status;
+                    if !item.fallthrough {
+                        break;
                     }
                 }
-                match other {
-                    Some(b) => self.exec_list(b, io, ctx),
-                    None => Flow::normal(0),
-                }
+                self.status = status;
+                Flow::normal(status)
             }
             Stmt::FunctionDef { name, body } => {
                 self.functions.insert(name.clone(), body.clone());
@@ -1535,9 +1554,46 @@ impl Shell {
         if let Some((pattern, mods)) = glob_modifier_parts(raw, quoted) {
             return glob_modified(pattern, mods);
         }
+        let pieces = self.expand_pieces(raw, scalar, io)?;
+        self.finish_fields(pieces, quoted, scalar)
+    }
+
+    /// A `case` pattern: expansions stay pattern syntax, quoted parts match
+    /// literally (escaped with `\`).
+    fn expand_pattern(&mut self, word: &Word, io: &Io) -> Result<String, String> {
+        let pieces = self.expand_pieces(&word.raw, true, io)?;
+        Ok(pieces
+            .iter()
+            .map(|p| {
+                if p.glob {
+                    return p.text.clone();
+                }
+                p.text.chars().fold(String::new(), |mut s, c| {
+                    if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                        s.push('\\');
+                    }
+                    s.push(c);
+                    s
+                })
+            })
+            .collect())
+    }
+
+    /// Expand a word into pieces that remember whether each part was quoted.
+    fn expand_pieces(&mut self, raw: &str, scalar: bool, io: &Io) -> Result<Vec<Piece>, String> {
         let chars: Vec<char> = raw.chars().collect();
         let mut pieces: Vec<Piece> = Vec::new();
         let mut i = 0;
+        // Tilde prefix: `~` or `~user` up to the first `/`.
+        if chars.first() == Some(&'~') {
+            let end = chars.iter().position(|&c| c == '/').unwrap_or(chars.len());
+            let user: String = chars[1..end].iter().collect();
+            let home = if user.is_empty() { self.var("HOME") } else { home_of(&user) };
+            if let Some(home) = home {
+                pieces.push(Piece::quoted(home));
+                i = end;
+            }
+        }
         let mut quote: Option<char> = None;
         let mut quote_start_len = 0;
         let mut literal = String::new();
@@ -1601,7 +1657,11 @@ impl Shell {
                         i += 1;
                     }
                     '\\' if i + 1 < chars.len() => {
-                        literal.push(chars[i + 1]);
+                        // An escaped character is quoted: `\*` must not glob.
+                        if !literal.is_empty() {
+                            pieces.push(Piece::literal(std::mem::take(&mut literal)));
+                        }
+                        pieces.push(Piece::quoted(chars[i + 1].to_string()));
                         i += 2;
                     }
                     '$' => {
@@ -1635,6 +1695,10 @@ impl Shell {
                 Piece::literal(literal)
             });
         }
+        Ok(pieces)
+    }
+
+    fn finish_fields(&self, pieces: Vec<Piece>, quoted: QuoteKind, scalar: bool) -> Result<Vec<String>, String> {
         if pieces.len() > 1 && pieces.iter().any(|p| p.array.is_some()) {
             return Err("array expansion must occupy a whole word (use ${a[*]} to join)".into());
         }
@@ -3268,6 +3332,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         match p[0] {
             '*' => m(&p[1..], t) || (!t.is_empty() && m(p, &t[1..])),
             '?' => !t.is_empty() && m(&p[1..], &t[1..]),
+            '\\' if p.len() > 1 => !t.is_empty() && p[1] == t[0] && m(&p[2..], &t[1..]),
             '[' => {
                 if t.is_empty() {
                     return false;
@@ -3476,4 +3541,13 @@ fn trim_pattern(value: &str, pattern: &str, op: &str) -> String {
         _ => cuts.iter().find(|&&i| glob_match(pattern, &value[i..])).map(|&i| value[..i].to_string()),
     };
     found.unwrap_or_else(|| value.to_string())
+}
+
+/// Home directory of `user` from /etc/passwd, for `~user`.
+fn home_of(user: &str) -> Option<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        (f.len() > 5 && f[0] == user).then(|| f[5].to_string())
+    })
 }

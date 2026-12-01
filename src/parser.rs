@@ -8,7 +8,7 @@
 //! Rejected: `!` negation, grouped `( ... )`, `{ ... }` extensions (catch/always).
 
 use crate::ast::{
-    AndOrOp, CatchClause, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand,
+    AndOrOp, CaseItem, CatchClause, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand,
     Stmt, Word,
 };
 
@@ -203,11 +203,6 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             i += 1;
             continue;
         }
-        if c == '!' {
-            tokens.push(Tok::Op("!".into()));
-            i += 1;
-            continue;
-        }
         if c == '(' {
             tokens.push(Tok::Op("(".into()));
             i += 1;
@@ -218,13 +213,12 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
             i += 1;
             continue;
         }
-        if c == '{' {
-            tokens.push(Tok::Op("{".into()));
-            i += 1;
-            continue;
-        }
-        if c == '}' {
-            tokens.push(Tok::Op("}".into()));
+        // `!`, `{` and `}` are reserved words: special only when they stand
+        // alone, so `a!=b`, `{}` and `x}y` stay ordinary words.
+        if matches!(c, '!' | '{' | '}')
+            && chars.get(i + 1).is_none_or(|&d| matches!(d, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'))
+        {
+            tokens.push(Tok::Op(c.to_string()));
             i += 1;
             continue;
         }
@@ -419,8 +413,7 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                     continue;
                 }
             }
-            if ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == ')'
-                || ch == '<' || ch == '>' || ch == '{' || ch == '}' || ch == '!' {
+            if ch == ';' || ch == '&' || ch == '|' || ch == '(' || ch == ')' || ch == '<' || ch == '>' {
                 break;
             }
             raw.push(ch);
@@ -554,7 +547,7 @@ impl Parser {
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         let compound = match self.peek() {
             Some(Tok::Op(op)) => op == "{" || op == "(",
-            Some(Tok::Word(w)) => matches!(w.raw.as_str(), "if" | "while" | "for" | "case"),
+            Some(Tok::Word(w)) => matches!(w.raw.as_str(), "if" | "while" | "until" | "for" | "case"),
             _ => false,
         };
         let stmt = self.parse_stmt_inner()?;
@@ -592,7 +585,11 @@ impl Parser {
             },
             Some(Tok::Word(w)) if w.raw == "while" => {
                 self.next();
-                self.parse_while()
+                self.parse_while(false)
+            },
+            Some(Tok::Word(w)) if w.raw == "until" => {
+                self.next();
+                self.parse_while(true)
             },
             Some(Tok::Word(w)) if w.raw == "for" => {
                 self.next();
@@ -746,13 +743,13 @@ impl Parser {
         Ok(Stmt::If { cond, then_body, elif, else_body })
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_while(&mut self, until: bool) -> Result<Stmt, ParseError> {
         let cond = self.parse_body(&["do"], &[])?;
         self.consume_terminators();
         self.expect_word("do")?;
         let body = self.parse_body(&["done"], &[])?;
         self.expect_word("done")?;
-        Ok(Stmt::While { cond: Some(cond), body })
+        Ok(Stmt::While { cond: Some(cond), body, until })
     }
 
     fn parse_for(&mut self) -> Result<Stmt, ParseError> {
@@ -786,40 +783,46 @@ impl Parser {
     fn parse_case(&mut self) -> Result<Stmt, ParseError> {
         // 'case' already consumed
         let word = match self.next() {
-            Some(Tok::Word(w)) => w.raw,
-            _ => return Err(ParseError::new("expected case variable")),
+            Some(Tok::Word(w)) => w,
+            _ => return Err(ParseError::new("expected case word")),
         };
+        self.skip_nl();
         self.expect_word("in")?;
-        let mut items: Vec<(Vec<String>, Vec<Stmt>)> = Vec::new();
-        let mut other: Option<Vec<Stmt>> = None;
+        let mut items: Vec<CaseItem> = Vec::new();
         loop {
             self.skip_nl();
-            self.consume_terminators();
-            if self.peek().is_none() {
-                return Err(ParseError::new("expected esac"));
-            }
             if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "esac") {
                 self.next();
                 break;
             }
-            let Some(Tok::Word(w)) = self.peek() else {
-                return Err(ParseError::new("expected case pattern or esac"));
-            };
-            let pattern = w.raw.clone();
-            self.next();
-            self.expect_op(")")?;
-            let body = self.parse_body(&["esac"], &[";;", ";&"])?;
-            // consume terminator op
-            if matches!(self.peek(), Some(Tok::Op(o)) if o == ";;" || o == ";&") {
+            if self.peek().is_none() {
+                return Err(ParseError::new("expected esac"));
+            }
+            // `(pattern)` is allowed as well as `pattern)`.
+            if self.peek_op("(") {
                 self.next();
             }
-            if pattern == "*" {
-                other = Some(body);
-            } else {
-                items.push((vec![pattern], body));
+            let mut patterns = Vec::new();
+            loop {
+                let Some(Tok::Word(w)) = self.peek().cloned() else {
+                    return Err(ParseError::new("expected case pattern"));
+                };
+                self.next();
+                patterns.push(w);
+                if !self.peek_op("|") {
+                    break;
+                }
+                self.next();
             }
+            self.expect_op(")")?;
+            let body = self.parse_body(&["esac"], &[";;", ";&"])?;
+            let fallthrough = self.peek_op(";&");
+            if fallthrough || self.peek_op(";;") {
+                self.next();
+            }
+            items.push(CaseItem { patterns, body, fallthrough });
         }
-        Ok(Stmt::Case { word, items, other })
+        Ok(Stmt::Case { word, items })
     }
 
     fn parse_simple(&mut self) -> Result<Stmt, ParseError> {
@@ -843,6 +846,17 @@ impl Parser {
                 words.push(w);
                 self.next();
                 continue;
+            }
+            // After the command name, standalone `{`, `}` and `!` are arguments
+            // (`echo }`); only `;`, `&`, `|` or a newline end a command.
+            if !words.is_empty() {
+                if let Some(Tok::Op(op)) = self.peek() {
+                    if matches!(op.as_str(), "{" | "}" | "!") {
+                        words.push(Word { raw: op.clone(), quoted: QuoteKind::Unquoted });
+                        self.next();
+                        continue;
+                    }
+                }
             }
             match self.parse_redirect()? {
                 Some(r) => redirects.push(r),

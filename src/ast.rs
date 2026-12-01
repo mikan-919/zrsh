@@ -77,6 +77,8 @@ pub enum Stmt {
     While {
         cond: Option<Vec<Stmt>>,
         body: Vec<Stmt>,
+        /// `until`: loop while the condition fails.
+        until: bool,
     },
     For {
         var: String,
@@ -84,9 +86,9 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     Case {
-        word: String,
-        items: Vec<(Vec<String>, Vec<Stmt>)>,
-        other: Option<Vec<Stmt>>,
+        word: Word,
+        /// Tried in order; the first matching item runs.
+        items: Vec<CaseItem>,
     },
     FunctionDef {
         name: String,
@@ -121,6 +123,14 @@ impl Stmt {
             Stmt::Redirected { body, .. } => body.name(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseItem {
+    pub patterns: Vec<Word>,
+    pub body: Vec<Stmt>,
+    /// Ended with `;&`: the next item's body runs too.
+    pub fallthrough: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

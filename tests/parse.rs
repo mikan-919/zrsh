@@ -129,13 +129,16 @@ fn catch_always_parse_only_when_adjacent() {
         panic!("expected braced statement");
     }
 
-    let separated = parse("{ echo a; }\ncatch e { echo b; }").unwrap();
+    // On the next line `catch` is an ordinary command (spec 3.2); `{` after a
+    // command name is a plain argument, as in POSIX.
+    let separated = parse("{ echo a; }\ncatch e { echo b").unwrap();
     if let zrsh::ast::Stmt::Braced { catch, always, .. } = &separated.stmts[0] {
         assert!(catch.is_none());
         assert!(always.is_none());
     } else {
         panic!("expected braced statement");
     }
+    assert_eq!(separated.stmts[1].name(), "simple");
 }
 
 #[test]

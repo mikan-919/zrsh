@@ -600,3 +600,25 @@ fn posix_parameter_operators_and_unsplit_assignments() {
     let (status, _) = run("set -u; : $nope; exit 0");
     assert_eq!(status, 1);
 }
+
+#[test]
+fn case_order_alternation_fallthrough_until_and_reserved_words() {
+    let out = path("case-until");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "p='a*'\n\
+         case x in *) echo star;; x) echo x;; esac > {out}\n\
+         case b in a|b) echo alt;& c) echo fell;; d) echo no;; esac >> {out}\n\
+         case abc in $p) echo patexp;; esac >> {out}\n\
+         case ab in \"a*\") echo bad;; (a*) echo glob;; esac >> {out}\n\
+         i=0; until [ $i -ge 2 ]; do echo u$i; i=$((i+1)); done >> {out}\n\
+         [ a != b ] && echo a}}b {{}} \\* ~ >> {out}\n"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("star\nalt\nfell\npatexp\nglob\nu0\nu1\na}}b {{}} * {home}\n")
+    );
+}
