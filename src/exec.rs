@@ -83,6 +83,8 @@ pub struct Shell {
     last_bg_pid: Option<i32>,
     /// Status of the last command substitution in the current command.
     last_subst_status: Option<i32>,
+    /// First failed substitution in a `{ }` body, not yet sent to `catch`.
+    subst_failure: Option<(String, i32)>,
     pub positional: Vec<String>,
     pub script: String,
     /// Script text, for best-effort `catch` line numbers.
@@ -119,6 +121,7 @@ impl Default for Shell {
             jobs: Vec::new(),
             last_bg_pid: None,
             last_subst_status: None,
+            subst_failure: None,
             positional: Vec::new(),
             script: String::new(),
             source: String::new(),
@@ -564,6 +567,9 @@ impl Shell {
             if let Some(flow) = self.run_pending_traps(io) {
                 return flow;
             }
+            if let Some(flow) = self.take_subst_failure() {
+                return flow; // substitutions outside simple commands (for lists, case words)
+            }
             if flow.kind != FlowKind::Normal {
                 return flow;
             }
@@ -933,8 +939,12 @@ impl Shell {
         let stage_status = wait_stages(&mut running);
         // POSIX: without pipefail only the last stage decides. With pipefail,
         // the rightmost non-zero stage decides (zsh-compatible with §2).
+        // Spec §8: inside a `{ }` body, a stage before the last that died of
+        // SIGPIPE (141) is not a failure, so `cmd | head` keeps working.
+        let last = stage_status.len() - 1;
+        let counted = |(i, s): (usize, &i32)| if self.strict && i < last && *s == 141 { 0 } else { *s };
         let status = if self.opts.pipefail {
-            stage_status.iter().rev().find(|&&s| s != 0).copied().unwrap_or(0)
+            stage_status.iter().enumerate().map(counted).rev().find(|&s| s != 0).unwrap_or(0)
         } else {
             stage_status[stage_status.len() - 1]
         };
@@ -1012,6 +1022,15 @@ impl Shell {
         }
         self.status = flow.status;
         self.check_errexit(flow, ctx)
+    }
+
+    /// A substitution that failed inside a `{ }` body: go to its `catch`.
+    fn take_subst_failure(&mut self) -> Option<Flow> {
+        let (cmd, status) = self.subst_failure.take()?;
+        self.error_cmd = cmd;
+        self.error_status = status;
+        self.status = status;
+        Some(Flow { kind: FlowKind::Catch, status })
     }
 
     /// Expansion errors (`${x:?}`, `set -u`, array misuse) end a script; inside
@@ -1128,6 +1147,9 @@ impl Shell {
                 Ok(value) => assignments.push((k, value.join(""))),
                 Err(e) => return Prepared { flow: self.expansion_failed(&e, &cmd_io), child: None },
             }
+        }
+        if let Some(flow) = self.take_subst_failure() {
+            return Prepared { flow, child: None };
         }
         if words.is_empty() {
             for (k, v) in assignments {
@@ -2233,6 +2255,11 @@ impl Shell {
         let flow = self.run_subshell(&program.stmts, &io, &ctx);
         // An assignment-only command reports the last substitution's status.
         self.last_subst_status = Some(flow.status);
+        // Spec §7/§8: inside a `{ }` body a failed substitution is a failure
+        // even when the command around it succeeds.
+        if self.strict && flow.status != 0 && self.subst_failure.is_none() {
+            self.subst_failure = Some((src.trim().to_string(), flow.status));
+        }
         let mut out = String::from_utf8_lossy(&buf.borrow()).into_owned();
         while out.ends_with('\n') {
             out.pop();

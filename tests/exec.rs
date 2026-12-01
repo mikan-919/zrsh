@@ -719,3 +719,24 @@ fn signal_traps_run_between_commands() {
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "caught\nafter\nignored\nbye\n");
 }
+
+#[test]
+fn strict_blocks_catch_failed_substitutions_and_ignore_sigpipe_stages() {
+    let out = path("strict-subst");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "f() {{ {{ local x=$(false); echo ran >> {out}; }} catch e {{ echo \"local ${{e[cmd]}} ${{e[status]}}\" >> {out}; }}; }}; f\n\
+         {{ echo \"$(exit 4)\" >> {out}; }} catch e {{ echo \"echo ${{e[status]}}\" >> {out}; }}\n\
+         {{ yes | head -n 1 > /dev/null; echo pipe-ok >> {out}; }} catch e {{ echo pipe-caught >> {out}; }}\n\
+         {{ true | false | true; }} catch e {{ echo \"pipefail ${{e[status]}}\" >> {out}; }}\n\
+         echo \"outside [$(false)]\" >> {out}\n"
+    );
+    // A child process: the test harness leaves SIGPIPE ignored, so `yes`
+    // would exit 1 on EPIPE here instead of dying with 141 as under zrsh.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", &src]).status().unwrap();
+    assert!(status.success());
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "local false 1\necho 4\npipe-ok\npipefail 1\noutside []\n"
+    );
+}
