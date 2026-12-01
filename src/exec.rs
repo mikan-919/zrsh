@@ -485,6 +485,8 @@ impl Shell {
     /// Execute `trap ... EXIT` (also `trap ... 0`) once. The trap's own status
     /// does not change the exit code unless it explicitly calls `exit`.
     fn run_exit_trap(&mut self, status: i32, io: &Io) -> i32 {
+        // A bare `exit` inside the trap keeps the status the shell was exiting with.
+        self.status = status;
         let Some(action) = self.traps.remove("EXIT").flatten() else {
             return status;
         };
@@ -1230,7 +1232,9 @@ impl Shell {
         }
         let name = words[0].clone();
         let args = &words[1..];
-        if let Some(body) = self.functions.get(&name).cloned() {
+        // POSIX: special builtins are found before functions.
+        let function = if is_special_builtin(&name) { None } else { self.functions.get(&name).cloned() };
+        if let Some(body) = function {
             let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
             self.locals.push(HashMap::new());
             self.local_arrays.push(HashMap::new());
@@ -2535,6 +2539,11 @@ impl Shell {
                         self.functions.remove(a);
                         continue;
                     }
+                    if !valid_name(a) {
+                        self.error(&format!("unset: {}: invalid name", a), io);
+                        status = 2;
+                        continue;
+                    }
                     if self.readonly.contains(a) {
                         self.error(&format!("unset: {}: is read only", a), io);
                         status = 1;
@@ -2703,6 +2712,10 @@ impl Shell {
     }
 
     fn builtin_trap(&mut self, args: &[String], io: &Io) -> Flow {
+        let args = match args.first().map(String::as_str) {
+            Some("--") | Some("-p") => &args[1..],
+            _ => args,
+        };
         if args.is_empty() {
             let mut names: Vec<String> = self
                 .traps
@@ -2720,7 +2733,8 @@ impl Shell {
         }
         // POSIX: a first operand that is an unsigned integer means every
         // operand is a condition to reset.
-        let (action, conditions) = if args[0].parse::<u32>().is_ok() {
+        // A single operand that names a condition also resets it (`trap EXIT`).
+        let (action, conditions) = if args[0].trim().parse::<u32>().is_ok() || (args.len() == 1 && normalize_signal(&args[0]).is_some()) {
             (None, args)
         } else {
             (if args[0] == "-" { None } else { Some(args[0].clone()) }, &args[1..])
@@ -2738,9 +2752,7 @@ impl Shell {
             };
             if let Some(num) = signal_number(&name) {
                 if name == "KILL" || name == "STOP" {
-                    self.error(&format!("trap: {} cannot be trapped", name), io);
-                    status = 1;
-                    continue;
+                    continue; // cannot be caught; accepted without effect like dash
                 }
                 let handler = match action.as_deref() {
                     None => SIG_DFL,
@@ -2920,29 +2932,48 @@ impl Shell {
         finish(self, optind, pos, &opt, 0)
     }
 
+    /// `umask [-S] [mask]`: octal or symbolic (`u=rwx,g-w,o=`) masks;
+    /// `-S` prints the allowed permissions symbolically.
     fn builtin_umask(&mut self, args: &[String], io: &Io) -> Flow {
-        if args.len() > 1 {
+        let symbolic_out = args.first().is_some_and(|a| a == "-S");
+        let rest: Vec<&String> = args.iter().filter(|a| a.as_str() != "-S").collect();
+        if rest.len() > 1 {
             self.error("umask: too many arguments", io);
             return Flow::normal(2);
         }
-        let requested = match args.first() {
-            Some(s) => match u32::from_str_radix(s, 8) {
-                Ok(v) if v <= 0o777 => Some(v),
-                _ => {
-                    self.error(&format!("umask: invalid mask '{}'", s), io);
-                    return Flow::normal(1);
-                }
-            },
-            None => None,
-        };
         // POSIX has no read-only umask: query by setting a temporary mask and
         // immediately restoring it.
         let old = unsafe { umask(0o777) };
-        unsafe { umask(requested.unwrap_or(old)) };
-        if requested.is_none() {
-            self.write_out(io, format!("{:04o}\n", old).as_bytes());
+        unsafe { umask(old) };
+        let Some(spec) = rest.first() else {
+            let out = if symbolic_out {
+                let allowed = !old & 0o777;
+                let class = |shift: u32| {
+                    let bits = (allowed >> shift) & 7;
+                    ["r", "w", "x"].iter().zip([4, 2, 1]).filter(|(_, b)| bits & b != 0).map(|(c, _)| *c).collect::<String>()
+                };
+                format!("u={},g={},o={}\n", class(6), class(3), class(0))
+            } else {
+                format!("{:04o}\n", old)
+            };
+            self.write_out(io, out.as_bytes());
+            return Flow::normal(0);
+        };
+        let new = if !spec.is_empty() && spec.chars().all(|c| c.is_digit(8)) {
+            u32::from_str_radix(spec, 8).ok().map(|m| m & 0o777)
+        } else {
+            symbolic_umask(old, spec)
+        };
+        match new {
+            Some(mask) => {
+                unsafe { umask(mask) };
+                Flow::normal(0)
+            }
+            None => {
+                self.error(&format!("umask: invalid mask '{}'", spec), io);
+                Flow::normal(1)
+            }
         }
-        Flow::normal(0)
     }
 
     fn builtin_times(&self, io: &Io) -> Flow {
@@ -3081,7 +3112,8 @@ impl Shell {
     /// after `--`) become the positional parameters.
     fn builtin_set(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
-            let mut vars: Vec<(&String, &String)> = self.globals.iter().collect();
+            // Only valid names: the output must read back through eval.
+            let mut vars: Vec<(&String, &String)> = self.globals.iter().filter(|(k, _)| valid_name(k)).collect();
             vars.sort();
             let out: String = vars.iter().map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''"))).collect();
             self.write_out(io, out.as_bytes());
@@ -4986,4 +5018,60 @@ fn escape_single_quotes(word: &str) -> String {
         }
     }
     out
+}
+
+/// Apply a symbolic umask (`[ugoa]*[-+=][rwxXst]*` or a class to copy,
+/// comma separated) to the current mask. The clauses edit the permissions
+/// the mask allows.
+fn symbolic_umask(mask: u32, spec: &str) -> Option<u32> {
+    let mut allowed = !mask & 0o777;
+    for clause in spec.split(',') {
+        let chars: Vec<char> = clause.chars().collect();
+        let mut i = 0;
+        let mut who = 0u32;
+        while i < chars.len() && "ugoa".contains(chars[i]) {
+            who |= match chars[i] {
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 0o007,
+                _ => 0o777,
+            };
+            i += 1;
+        }
+        if who == 0 {
+            who = 0o777;
+        }
+        if i >= chars.len() {
+            return None;
+        }
+        while i < chars.len() {
+            let op = chars[i];
+            if !"+-=".contains(op) {
+                return None;
+            }
+            i += 1;
+            let mut perm = 0u32;
+            while i < chars.len() && !"+-=".contains(chars[i]) {
+                perm |= match chars[i] {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' | 'X' => 0o111,
+                    's' | 't' => 0,
+                    // Copy another class's current bits to every class.
+                    'u' => ((allowed >> 6) & 7) * 0o111,
+                    'g' => ((allowed >> 3) & 7) * 0o111,
+                    'o' => (allowed & 7) * 0o111,
+                    _ => return None,
+                };
+                i += 1;
+            }
+            let bits = perm & who;
+            allowed = match op {
+                '+' => allowed | bits,
+                '-' => allowed & !bits,
+                _ => (allowed & !who) | bits,
+            };
+        }
+    }
+    Some(!allowed & 0o777)
 }

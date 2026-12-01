@@ -7,5 +7,12 @@ out
 caught
 after-signal
 body
+u=rwx,g=rx,o=rx
+0022
+0027
+0007
+0
+0
+special-first
 top-exit
 status=0

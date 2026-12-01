@@ -6,3 +6,6 @@ trap 'echo caught' USR1; kill -USR1 $$; echo after-signal
 trap - USR1
 trap 'echo top-exit' EXIT
 echo body
+umask 022; umask -S; umask g-w,o-w; umask; umask u=rwx,g=rx,o=; umask; umask 077; umask g=u; umask
+trap -- 'echo trap-list' USR2; trap | grep -c USR2; trap USR2; trap | grep -c USR2
+true() { echo fn; }; : ok; eval 'echo special-first'
