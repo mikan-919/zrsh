@@ -224,4 +224,4 @@ deploy()  { cp a b; ssh host run; }
 - [x] **`pipefail` と `SIGPIPE` (141)**：パイプライン内の最後以外の要素の `SIGPIPE` のみ例外扱いとする（§7 に記載）。
 - [x] **`{ ... }` 内の `set -u` のスコープ**：動的に波及させる（§7 に記載）。
 - [ ] **修飾子・メソッドの追加語彙の最終精査**：修飾子条件（`symlink_target`、時間・サイズ比較の細部等）や追加メソッドの要否。
-- [ ] **POSIX.1-2024 適合検証基盤の構築**：XCU（Shell Command Language / Built-in Utilities）をベースに、`dash` / `bash --posix` / `busybox` で挙動が割れるテストケースを集め、**Smoosh**、**Oils spec tests**、**yash-rs** 等を参照しながらテストスイートを構築する。リポジトリ内の比較用ケース（`tests/posix`）は作成済み。外部スイートは **Oils spec tests** を取り込む方針。
+- [ ] **POSIX.1-2024 適合検証基盤の構築**：XCU（Shell Command Language / Built-in Utilities）をベースに、`dash` / `bash --posix` / `busybox` で挙動が割れるテストケースを集め、**Smoosh**、**Oils spec tests**、**yash-rs** 等を参照しながらテストスイートを構築する。リポジトリ内の比較用ケース（`tests/posix`）は作成済み。外部スイートは **Oils spec tests** を `tests/oils/fetch.sh` と `examples/oils_spec.rs` で実行する（初回: 通過 718、dash と同じ逸脱 133、失敗 770）。
