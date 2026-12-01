@@ -80,6 +80,7 @@ fn main() {
 
     let mut shell = Shell::default();
     shell.script = script;
+    shell.source = src.clone();
     shell.profile.parse_ns = parse_ns;
     let status = shell.run(&program, &script_args);
     if profile || std::env::var_os("ZRSH_PROFILE").is_some() {

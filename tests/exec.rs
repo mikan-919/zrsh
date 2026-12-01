@@ -578,3 +578,25 @@ fn command_substitution_inherits_stdin_stderr_and_read_is_unbuffered() {
         "x=cap v=piped\na=l1\nl2\nl3\n"
     );
 }
+
+#[test]
+fn posix_parameter_operators_and_unsplit_assignments() {
+    let out = path("param-ops");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "unset u; e=; v=file.tar.gz; y='a  b'; x=$y\n\
+         echo \"${{u:-def}} ${{u-d2}} ${{e:-ne}} ${{e-kept}}|${{u:+a}}|${{v:+set}}\" > {out}\n\
+         echo \"${{v%.gz}} ${{v%%.*}} ${{v#*.}} ${{v##*.}}\" >> {out}\n\
+         : ${{w:=assigned}}; echo \"$w [$x]\" >> {out}\n"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "def d2 ne ||set\nfile.tar file tar.gz gz\nassigned [a  b]\n"
+    );
+    let (status, _) = run("echo ${u:?missing}; touch /should-not-run");
+    assert_eq!(status, 1);
+    let (status, _) = run("set -u; : $nope; exit 0");
+    assert_eq!(status, 1);
+}

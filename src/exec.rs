@@ -70,6 +70,8 @@ pub struct Shell {
     pub functions: HashMap<String, Vec<Stmt>>,
     pub positional: Vec<String>,
     pub script: String,
+    /// Script text, for best-effort `catch` line numbers.
+    pub source: String,
     pub status: i32,
     /// Dynamic strict mode for `{ ... } catch ... always ...` bodies.
     pub strict: bool,
@@ -94,6 +96,7 @@ impl Default for Shell {
             functions: HashMap::new(),
             positional: Vec::new(),
             script: String::new(),
+            source: String::new(),
             status: 0,
             strict: false,
             error_cmd: String::new(),
@@ -601,8 +604,7 @@ impl Shell {
                             match self.expand_word(w, io) {
                                 Ok(mut v) => all.append(&mut v),
                                 Err(e) => {
-                                    self.error(&e, io);
-                                    return Flow::normal(1);
+                                    return self.expansion_failed(&e, io);
                                 }
                             }
                         }
@@ -627,7 +629,10 @@ impl Shell {
             Stmt::Case { word, items, other } => {
                 self.profile.flows += 1;
                 let w = Word { raw: word.clone(), quoted: QuoteKind::Unquoted };
-                let value = self.expand_word(&w, io).unwrap_or_default().join(" ");
+                let value = match self.expand_text(&w.raw, w.quoted, true, io) {
+                    Ok(v) => v.join(""),
+                    Err(e) => return self.expansion_failed(&e, io),
+                };
                 for (patterns, body) in items {
                     if patterns.iter().any(|p| glob_match(p, &value)) {
                         return self.exec_list(body, io, ctx);
@@ -848,6 +853,18 @@ impl Shell {
         self.check_errexit(flow, ctx)
     }
 
+    /// Expansion errors (`${x:?}`, `set -u`, array misuse) end a script; inside
+    /// a `{ } catch` body they go to the handler instead.
+    fn expansion_failed(&mut self, msg: &str, io: &Io) -> Flow {
+        self.error(msg, io);
+        self.status = 1;
+        if self.strict {
+            self.error_status = 1;
+            return Flow { kind: FlowKind::Catch, status: 1 };
+        }
+        Flow { kind: FlowKind::Exit, status: 1 }
+    }
+
     fn check_errexit(&mut self, flow: Flow, ctx: &ExecCtx) -> Flow {
         if flow.kind != FlowKind::Normal {
             return flow;
@@ -870,9 +887,9 @@ impl Shell {
         let pos = if self.error_cmd.is_empty() {
             0
         } else {
-            self.script.find(&self.error_cmd).unwrap_or(0)
+            self.source.find(&self.error_cmd).unwrap_or(0)
         };
-        (self.script[..pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string()
+        (self.source[..pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string()
     }
 
     /// Expand words, apply redirections and either run a builtin/function or
@@ -930,8 +947,7 @@ impl Shell {
             match self.expand_word(w, io) {
                 Ok(mut v) => words.append(&mut v),
                 Err(e) => {
-                    self.error(&e, io);
-                    return Prepared::normal(1);
+                    return Prepared { flow: self.expansion_failed(&e, io), child: None };
                 }
             }
         }
@@ -943,13 +959,13 @@ impl Shell {
         if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
             return Prepared { flow, child: None };
         }
-        let assignments: Vec<(String, String)> = raw_assignments
-            .into_iter()
-            .map(|(k, v, quoted)| {
-                let value = self.expand_text(&v, quoted, true, &cmd_io).unwrap_or_default().join("");
-                (k, value)
-            })
-            .collect();
+        let mut assignments: Vec<(String, String)> = Vec::with_capacity(raw_assignments.len());
+        for (k, v, quoted) in raw_assignments {
+            match self.expand_text(&v, quoted, true, &cmd_io) {
+                Ok(value) => assignments.push((k, value.join(""))),
+                Err(e) => return Prepared { flow: self.expansion_failed(&e, &cmd_io), child: None },
+            }
+        }
         if words.is_empty() {
             for (k, v) in assignments {
                 self.set_var(&k, v);
@@ -1091,8 +1107,7 @@ impl Shell {
                 let v = match self.expand_text(&v, w.quoted, true, io) {
                     Ok(fields) => fields.join(" "),
                     Err(e) => {
-                        self.error(&e, &cmd_io);
-                        return Some(Flow::normal(1));
+                        return Some(self.expansion_failed(&e, &cmd_io));
                     }
                 };
                 self.set_var(&k, v);
@@ -1118,8 +1133,7 @@ impl Shell {
                 let (key, value) = match (self.expand_scalar_word(&key_word, io), self.expand_scalar_word(&value_word, io)) {
                     (Ok(k), Ok(v)) => (k, v),
                     (Err(e), _) | (_, Err(e)) => {
-                        self.error(&e, io);
-                        return Prepared::normal(1);
+                        return Prepared { flow: self.expansion_failed(&e, io), child: None };
                     }
                 };
                 if let Some(pair) = entries.iter_mut().find(|(k, _)| *k == key) {
@@ -1135,8 +1149,7 @@ impl Shell {
                 match self.expand_word(item, io) {
                     Ok(mut v) => values.append(&mut v),
                     Err(e) => {
-                        self.error(&e, io);
-                        return Prepared::normal(1);
+                    return Prepared { flow: self.expansion_failed(&e, io), child: None };
                     }
                 }
             }
@@ -1151,8 +1164,7 @@ impl Shell {
             match self.expand_word(arg, io) {
                 Ok(mut v) => values.append(&mut v),
                 Err(e) => {
-                    self.error(&e, io);
-                    return Prepared::normal(1);
+                    return Prepared { flow: self.expansion_failed(&e, io), child: None };
                 }
             }
         }
@@ -1232,8 +1244,7 @@ impl Shell {
             let target = match expanded {
                 Ok(t) => t,
                 Err(e) => {
-                    self.error(&e, io);
-                    return Some(Flow::normal(1));
+                    return Some(self.expansion_failed(&e, io));
                 }
             };
             let fd = r.descriptor.unwrap_or(match r.op {
@@ -1627,8 +1638,11 @@ impl Shell {
         if pieces.len() > 1 && pieces.iter().any(|p| p.array.is_some()) {
             return Err("array expansion must occupy a whole word (use ${a[*]} to join)".into());
         }
-        let fields = split_fields(&pieces, &self.var("IFS").unwrap_or_else(|| " \t\n".into()));
-        if self.opts.noglob || quoted == QuoteKind::Single {
+        // Scalar contexts (assignments, redirect targets, here-docs, `${x:-w}`)
+        // get neither field splitting nor pathname expansion.
+        let ifs = if scalar { String::new() } else { self.var("IFS").unwrap_or_else(|| " \t\n".into()) };
+        let fields = split_fields(&pieces, &ifs);
+        if scalar || self.opts.noglob || quoted == QuoteKind::Single {
             return Ok(fields.into_iter().map(|f| f.text).collect());
         }
         let mut out = Vec::new();
@@ -1684,7 +1698,7 @@ impl Shell {
                     return Err("unmatched '{'".into());
                 }
                 let inner: String = chars[start + 1..end - 1].iter().collect();
-                Ok((self.expand_parameter(&inner)?, end))
+                Ok((self.expand_braced(&inner, io)?, end))
             }
             '(' if chars.get(start + 1) == Some(&'(') => {
                 // `start` points at the first '('; the second '(' must also be
@@ -1791,6 +1805,90 @@ impl Shell {
             Err(format!("{}: unbound array", name))
         } else {
             Ok(Expansion::Multi(Vec::new()))
+        }
+    }
+
+    /// `${...}`: POSIX operators (`-`, `=`, `?`, `+`, each with optional `:`,
+    /// and `%`, `%%`, `#`, `##`). Plain names, `${#x}` and zrsh's array forms
+    /// (`${a[1]}`, `${m.keys}`) go to `expand_parameter`.
+    fn expand_braced(&mut self, inner: &str, io: &Io) -> Result<Expansion, String> {
+        let chars: Vec<char> = inner.chars().collect();
+        let bad = || format!("bad substitution: ${{{}}}", inner);
+        let name_end = match chars.first() {
+            Some('#') if chars.len() > 1 => return self.expand_parameter(inner),
+            Some(&c) if is_name_start(c) => {
+                let mut e = 1;
+                while e < chars.len() && is_name_char(chars[e]) {
+                    e += 1;
+                }
+                if e < chars.len() && (chars[e] == '[' || chars[e] == '.') {
+                    return self.expand_parameter(inner);
+                }
+                e
+            }
+            Some(c) if c.is_ascii_digit() => chars.iter().take_while(|c| c.is_ascii_digit()).count(),
+            Some(&c) if "@*#?$!-".contains(c) => 1,
+            _ => return Err(bad()),
+        };
+        if name_end == chars.len() {
+            return self.expand_parameter(inner);
+        }
+        let name: String = chars[..name_end].iter().collect();
+        let rest: String = chars[name_end..].iter().collect();
+        let (op, word) = ["%%", "##", ":-", ":=", ":?", ":+", "%", "#", "-", "=", "?", "+"]
+            .iter()
+            .find_map(|op| rest.strip_prefix(op).map(|w| (*op, w)))
+            .ok_or_else(bad)?;
+        let value = self.param_value(&name);
+        let use_word = match &value {
+            None => true,
+            Some(v) => op.starts_with(':') && v.is_empty(),
+        };
+        let expand_word = |shell: &mut Self| -> Result<String, String> {
+            let kind = if word.contains(['\'', '"', '\\']) { QuoteKind::Mixed } else { QuoteKind::Unquoted };
+            Ok(shell.expand_text(word, kind, true, io)?.join(" "))
+        };
+        let result = match op.trim_start_matches(':') {
+            "-" if use_word => expand_word(self)?,
+            "=" if use_word => {
+                if !valid_name(&name) {
+                    return Err(format!("${{{}}}: cannot assign in this way", inner));
+                }
+                let w = expand_word(self)?;
+                self.set_var(&name, w.clone());
+                w
+            }
+            "?" if use_word => {
+                let w = expand_word(self)?;
+                return Err(if w.is_empty() { format!("{}: parameter null or not set", name) } else { format!("{}: {}", name, w) });
+            }
+            "+" => if use_word { String::new() } else { expand_word(self)? },
+            "-" | "=" | "?" => value.unwrap_or_default(),
+            trim => {
+                if value.is_none() && self.opts.nounset {
+                    return Err(format!("{}: unbound variable", name));
+                }
+                // ponytail: quoted pattern characters are still treated as glob syntax.
+                let pattern = expand_word(self)?;
+                trim_pattern(&value.unwrap_or_default(), &pattern, trim)
+            }
+        };
+        Ok(Expansion::Scalar(result))
+    }
+
+    /// Value of a parameter for `${...}` operators; `None` when unset.
+    fn param_value(&self, name: &str) -> Option<String> {
+        match name {
+            "@" | "*" => (!self.positional.is_empty()).then(|| self.positional.join(" ")),
+            "#" => Some(self.positional.len().to_string()),
+            "?" => Some(self.status.to_string()),
+            "$" => Some(std::process::id().to_string()),
+            "!" | "-" => Some(String::new()),
+            n if n.chars().all(|c| c.is_ascii_digit()) => match n.parse::<usize>().unwrap_or(0) {
+                0 => Some(self.script.clone()),
+                i => self.positional.get(i - 1).cloned(),
+            },
+            n => self.var(n).or_else(|| self.array_values(n).map(|v| v.join(" "))),
         }
     }
 
@@ -3365,4 +3463,17 @@ mod tests {
         let fields = split_fields(&pieces, " \t\n");
         assert_eq!(fields.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), vec!["a", "bc"]);
     }
+}
+
+/// `${v%p}`, `${v%%p}`, `${v#p}`, `${v##p}`: remove the shortest/longest
+/// suffix or prefix matching the glob `pattern`.
+fn trim_pattern(value: &str, pattern: &str, op: &str) -> String {
+    let cuts: Vec<usize> = value.char_indices().map(|(i, _)| i).chain([value.len()]).collect();
+    let found = match op {
+        "#" => cuts.iter().find(|&&i| glob_match(pattern, &value[..i])).map(|&i| value[i..].to_string()),
+        "##" => cuts.iter().rev().find(|&&i| glob_match(pattern, &value[..i])).map(|&i| value[i..].to_string()),
+        "%" => cuts.iter().rev().find(|&&i| glob_match(pattern, &value[i..])).map(|&i| value[..i].to_string()),
+        _ => cuts.iter().find(|&&i| glob_match(pattern, &value[i..])).map(|&i| value[..i].to_string()),
+    };
+    found.unwrap_or_else(|| value.to_string())
 }
