@@ -7,6 +7,8 @@
 //!
 //! Rejected: `!` negation, grouped `( ... )`, `{ ... }` extensions (catch/always).
 
+use std::collections::HashMap;
+
 use crate::ast::{
     AndOrOp, CaseItem, CatchClause, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand,
     Stmt, Word,
@@ -466,11 +468,77 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
 pub struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    aliases: HashMap<String, String>,
+    /// Tokens produced by an alias, as (alias name, end index): the alias is
+    /// not expanded again inside its own expansion.
+    alias_regions: Vec<(String, usize)>,
+    /// Token index of the word after an alias whose value ends in a blank;
+    /// that word is checked for an alias too.
+    alias_next_at: Option<usize>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Tok>) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser { tokens, pos: 0, aliases: HashMap::new(), alias_regions: Vec::new(), alias_next_at: None }
+    }
+
+    /// Aliases to substitute from here on (callers update them between lines).
+    pub fn set_aliases(&mut self, aliases: &HashMap<String, String>) {
+        self.aliases.clone_from(aliases);
+    }
+
+    /// Parse the commands on the next line (a compound command may span
+    /// several lines). `None` at end of input.
+    pub fn parse_next_line(&mut self) -> Result<Option<Vec<Stmt>>, ParseError> {
+        self.skip_nl();
+        self.reject_bare_separator()?;
+        if self.peek().is_none() {
+            return Ok(None);
+        }
+        let mut stmts = Vec::new();
+        loop {
+            stmts.push(self.parse_list_item()?);
+            if self.peek_op(";") {
+                self.next();
+            }
+            match self.peek() {
+                None => break,
+                Some(Tok::Nl) => {
+                    self.next();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(stmts))
+    }
+
+    /// POSIX 2.3.1: replace an alias name at the cursor with the tokens of
+    /// its value. Returns true when a substitution happened.
+    fn expand_alias_here(&mut self) -> bool {
+        let Some(Tok::Word(w)) = self.tokens.get(self.pos) else { return false };
+        if w.quoted != QuoteKind::Unquoted {
+            return false;
+        }
+        let Some(value) = self.aliases.get(&w.raw).cloned() else { return false };
+        let pos = self.pos;
+        self.alias_regions.retain(|(_, end)| *end > pos);
+        if self.alias_regions.iter().any(|(name, _)| *name == w.raw) {
+            return false;
+        }
+        let name = w.raw.clone();
+        let mut replacement = token_stream(&value);
+        while matches!(replacement.last(), Some(Tok::Nl)) && !value.ends_with('\n') {
+            replacement.pop();
+        }
+        let len = replacement.len();
+        self.tokens.splice(pos..pos + 1, replacement);
+        for (_, end) in &mut self.alias_regions {
+            *end = *end + len - 1;
+        }
+        self.alias_regions.push((name, pos + len));
+        self.alias_next_at = value.ends_with([' ', '\t']).then_some(pos + len);
+        true
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -570,6 +638,7 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        while self.expand_alias_here() {}
         let compound = match self.peek() {
             Some(Tok::Op(op)) => op == "{" || op == "(",
             Some(Tok::Word(w)) => matches!(w.raw.as_str(), "if" | "while" | "until" | "for" | "case"),
@@ -888,6 +957,12 @@ impl Parser {
         let mut words: Vec<Word> = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         loop {
+            // Alias substitution: the command name (after any assignments), and
+            // the word after an alias whose value ends in a blank.
+            let at_name = words.iter().all(|w| looks_like_assignment(&w.raw));
+            if (at_name || self.alias_next_at == Some(self.pos)) && self.expand_alias_here() {
+                continue;
+            }
             if let Some(Tok::Word(w)) = self.peek().cloned() {
                 // Reserved words terminate a command only in command
                 // position; after a command name they are ordinary args.
@@ -1071,4 +1146,9 @@ pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// `name=...` with a valid name: an assignment word before the command name.
+fn looks_like_assignment(raw: &str) -> bool {
+    raw.split_once('=').is_some_and(|(name, _)| valid_name(name))
 }

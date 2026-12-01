@@ -1,0 +1,10 @@
+listing echo
+chained
+q
+after
+in-func
+in-subst
+in-eval
+e='echo'
+
+status=0

@@ -78,6 +78,7 @@ pub struct Shell {
     /// (readonly variable); raised after the statement.
     pending_error: Option<String>,
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
+    pub aliases: HashMap<String, String>,
     /// Background job pids not yet waited for, and `$!`.
     jobs: Vec<i32>,
     /// Number of enclosing loops being executed.
@@ -120,6 +121,7 @@ impl Default for Shell {
             getopts_state: (1, 0),
             pending_error: None,
             functions: HashMap::new(),
+            aliases: HashMap::new(),
             jobs: Vec::new(),
             loop_depth: 0,
             last_bg_pid: None,
@@ -484,6 +486,98 @@ impl Shell {
 
     /// Execute `trap ... EXIT` (also `trap ... 0`) once. The trap's own status
     /// does not change the exit code unless it explicitly calls `exit`.
+    /// Parse and run `src` one line at a time, so an alias defined on one
+    /// line applies to the next (POSIX 2.3.1) and the lines before a syntax
+    /// error run. Used for scripts, eval, `.`, `$(...)` and trap actions.
+    fn run_source(&mut self, src: &str, io: &Io, ctx: &mut ExecCtx) -> Flow {
+        let tokens = crate::parser::token_stream(src);
+        if let Some(crate::parser::Tok::Error(msg)) = tokens.iter().find(|t| matches!(t, crate::parser::Tok::Error(_))) {
+            self.error(&format!("parse error: {}", msg), io);
+            return Flow { kind: FlowKind::Exit, status: 2 };
+        }
+        let mut parser = crate::parser::Parser::new(tokens);
+        let mut flow = Flow::normal(self.status);
+        loop {
+            parser.set_aliases(&self.aliases);
+            match parser.parse_next_line() {
+                Ok(None) => return flow,
+                Ok(Some(stmts)) => {
+                    flow = self.exec_list(&stmts, io, ctx);
+                    if flow.kind != FlowKind::Normal {
+                        return flow;
+                    }
+                }
+                Err(e) => {
+                    self.error(&format!("parse error: {}", e.message), io);
+                    return Flow { kind: FlowKind::Exit, status: 2 };
+                }
+            }
+        }
+    }
+
+    /// Run a whole script (what `zrsh FILE` and `zrsh -c` do).
+    pub fn run_script(&mut self, src: &str, script_args: &[String]) -> i32 {
+        self.positional = script_args.to_vec();
+        self.source = src.to_string();
+        let started = Instant::now();
+        let io = Io::default();
+        let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+        let flow = self.run_source(src, &io, &mut ctx);
+        self.profile.exec_ns = started.elapsed().as_nanos();
+        let status = match flow.kind {
+            FlowKind::Exit => flow.status,
+            _ => self.status,
+        };
+        self.run_exit_trap(status, &io)
+    }
+
+    /// `alias [name[=value]...]`: define, or print as `name='value'`.
+    fn builtin_alias(&mut self, args: &[String], io: &Io) -> Flow {
+        let quote = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
+        if args.is_empty() {
+            let mut names: Vec<&String> = self.aliases.keys().collect();
+            names.sort();
+            let out: String = names.iter().map(|n| format!("{}={}\n", n, quote(&self.aliases[*n]))).collect();
+            self.write_out(io, out.as_bytes());
+            return Flow::normal(0);
+        }
+        let mut status = 0;
+        for a in args {
+            match a.split_once('=') {
+                Some((name, value)) => {
+                    self.aliases.insert(name.to_string(), value.to_string());
+                }
+                None => match self.aliases.get(a) {
+                    Some(v) => {
+                        let line = format!("{}={}\n", a, quote(v));
+                        self.write_out(io, line.as_bytes());
+                    }
+                    None => {
+                        self.error(&format!("alias: {}: not found", a), io);
+                        status = 1;
+                    }
+                },
+            }
+        }
+        Flow::normal(status)
+    }
+
+    /// `unalias -a` or `unalias name...`.
+    fn builtin_unalias(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.first().is_some_and(|a| a == "-a") {
+            self.aliases.clear();
+            return Flow::normal(0);
+        }
+        let mut status = 0;
+        for a in args {
+            if self.aliases.remove(a).is_none() {
+                self.error(&format!("unalias: {}: not found", a), io);
+                status = 1;
+            }
+        }
+        Flow::normal(status)
+    }
+
     fn run_exit_trap(&mut self, status: i32, io: &Io) -> i32 {
         // A bare `exit` inside the trap keeps the status the shell was exiting with.
         self.status = status;
@@ -493,22 +587,15 @@ impl Shell {
         if action.is_empty() {
             return status;
         }
-        let program = match crate::parse(&action) {
-            Ok(p) => p,
-            Err(e) => {
-                self.error(&format!("trap: {}", e.message), io);
-                return status;
-            }
-        };
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        let flow = self.exec_list(&program.stmts, io, &mut ctx);
+        let flow = self.run_source(&action, io, &mut ctx);
         if flow.kind == FlowKind::Exit { flow.status } else { status }
     }
 
     /// Run `body` as a subshell: `( ... )` and `$( ... )`. The shell state is
     /// cloned; process-wide state (cwd, umask) is restored afterwards; traps
     /// other than ignored ones are reset and the subshell's own EXIT trap runs.
-    fn run_subshell(&mut self, body: &[Stmt], io: &Io, ctx: &ExecCtx) -> Flow {
+    fn run_subshell(&mut self, io: &Io, ctx: &ExecCtx, body: impl FnOnce(&mut Shell, &mut ExecCtx) -> Flow) -> Flow {
         let mut sub = self.clone();
         sub.profile = Profile::default();
         sub.traps.retain(|_, action| action.as_deref() == Some(""));
@@ -518,7 +605,7 @@ impl Shell {
         // ponytail: `exec` redirections inside an in-process subshell still
         // change the parent's fds; forking would isolate them.
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
-        let flow = sub.exec_list(body, io, &mut sub_ctx);
+        let flow = body(&mut sub, &mut sub_ctx);
         let status = match flow.kind {
             FlowKind::Normal | FlowKind::Break | FlowKind::Continue => sub.status,
             FlowKind::Exit | FlowKind::Return | FlowKind::Catch => flow.status,
@@ -553,10 +640,9 @@ impl Shell {
             if action.is_empty() || !PENDING_SIGNALS[*num as usize].swap(false, std::sync::atomic::Ordering::SeqCst) {
                 continue;
             }
-            let Ok(program) = crate::parse(&action) else { continue };
             let saved = self.status;
             let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
-            let flow = self.exec_list(&program.stmts, io, &mut ctx);
+            let flow = self.run_source(&action, io, &mut ctx);
             if flow.kind == FlowKind::Exit {
                 return Some(flow);
             }
@@ -638,7 +724,7 @@ impl Shell {
             }
             Stmt::Group(body) => {
                 self.profile.flows += 1;
-                let flow = self.run_subshell(body, io, ctx);
+                let flow = self.run_subshell(io, ctx, |sub, c| sub.exec_list(body, io, c));
                 self.status = flow.status;
                 if flow.kind == FlowKind::Catch {
                     return flow;
@@ -2372,10 +2458,6 @@ impl Shell {
     }
 
     fn command_substitution(&mut self, src: &str, io: &Io) -> String {
-        let program = match crate::parse(src) {
-            Ok(p) => p,
-            Err(_) => return String::new(),
-        };
         let buf: Capture = Rc::new(RefCell::new(Vec::new()));
         // The substitution inherits the current stdin, stderr and fds; only
         // stdout is captured.
@@ -2386,7 +2468,7 @@ impl Shell {
             extra: io.extra.clone(),
         };
         let ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        let flow = self.run_subshell(&program.stmts, &io, &ctx);
+        let flow = self.run_subshell(&io, &ctx, |sub, c| sub.run_source(src, &io, c));
         // An assignment-only command reports the last substitution's status.
         self.last_subst_status = Some(flow.status);
         // Spec §7/§8: inside a `{ }` body a failed substitution is a failure
@@ -2437,6 +2519,8 @@ impl Shell {
             }
             "cd" => self.builtin_cd(args, io),
             "getopts" => self.builtin_getopts(args, io),
+            "alias" => self.builtin_alias(args, io),
+            "unalias" => self.builtin_unalias(args, io),
             "pwd" => {
                 let dir = if args.iter().any(|a| a == "-P") {
                     std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
@@ -2611,30 +2695,15 @@ impl Shell {
                         return Flow { kind: FlowKind::Exit, status: 2 };
                     }
                 };
-                let program = match crate::parse(&src) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.error(&format!(".: {}: {}", file, e.message), io);
-                        return Flow { kind: FlowKind::Exit, status: 2 };
-                    }
-                };
                 let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
-                let flow = self.exec_list(&program.stmts, io, &mut ctx);
+                let flow = self.run_source(&src, io, &mut ctx);
                 // `return` in a sourced file ends only that file.
                 if flow.kind == FlowKind::Return { Flow::normal(flow.status) } else { flow }
             }
             "eval" => {
                 let src = args.join(" ");
-                match crate::parse(&src) {
-                    Ok(p) => {
-                        let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
-                        self.exec_list(&p.stmts, io, &mut ctx)
-                    }
-                    Err(e) => {
-                        self.error(&format!("eval: {}", e.message), io);
-                        Flow::normal(2)
-                    }
-                }
+                let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+                self.run_source(&src, io, &mut ctx)
             }
             "type" => {
                 let mut status = 0;
@@ -3710,7 +3779,7 @@ fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias"
     )
 }
 

@@ -57,6 +57,14 @@ fn main() {
         }
     };
 
+    let mut shell = Shell::default();
+    shell.script = script;
+    let profiling = profile || std::env::var_os("ZRSH_PROFILE").is_some();
+    if !parse_only && !profiling {
+        // Line by line, so aliases defined in the script apply to later lines.
+        exit(shell.run_script(&src, &script_args));
+    }
+
     let started = Instant::now();
     let program = match parse(&src) {
         Ok(p) => p,
@@ -78,12 +86,10 @@ fn main() {
         return;
     }
 
-    let mut shell = Shell::default();
-    shell.script = script;
     shell.source = src.clone();
     shell.profile.parse_ns = parse_ns;
     let status = shell.run(&program, &script_args);
-    if profile || std::env::var_os("ZRSH_PROFILE").is_some() {
+    if profiling {
         eprint!("{}", shell.profile.report());
     }
     exit(status);
