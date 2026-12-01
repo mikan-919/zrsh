@@ -77,7 +77,7 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
   `push` / `pop` / `set` / `insert` / `remove` / `has`、`collect <var>`
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`, `readonly`,
-  `local`, `unset`, `read`, `collect`, `test`, `[`, `eval`, `type`,
+  `local`, `unset`（`-f`）, `read`, `collect`, `test`（`-a` / `-o` / 括弧）, `[`, `eval`, `type`, `getopts`,
   `command`（`-p` / `-v` / `-V`）, `trap`, `umask`, `times`, `wait`, `ulimit`,
   `.`（PATH のみ探索）, `exec`（コマンド置換と、リダイレクトのみの永続化）
 - `set -e`, `set -u`, `set -f`, `set -x`, `set -o pipefail`
@@ -89,7 +89,8 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - `trap` は `EXIT` のみ実行する。シグナル名の登録・一覧・解除はできるが、シグナルハンドラは設置しない
 - `&` はバックグラウンド実行せず同期実行するため、`wait` は常に即座に返る
 - パイプラインの最後以外の要素は、外部コマンドは直接起動、`echo` / `printf` 等の出力専用組み込みはメモリにバッファして渡し、それ以外（複合コマンド・関数・状態を変える組み込み）は fork したサブシェルで実行する。ここ専用の `fork` / `memfd_create` 宣言は Linux の ABI 前提
-- 代入値のグロブ抑制や IFS の詳細、動的スコープの厳密な再現は未完了
+- IFS に空白以外の文字（`:` 等）を指定したときの空フィールドの扱いは未対応
+- 通常の組み込みコマンド（`echo` 等）の前に置いた代入も残る（POSIX では特殊組み込みのみ）
 - `echo` は `-n` とバックスラッシュ解釈のみ（仕様の dash 方式に合わせた簡略版）
 - `catch` の `line` は AST に位置情報がないため、ソース中のコマンド文字列の
   初出から推定した行番号（最善値）

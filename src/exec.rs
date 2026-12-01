@@ -67,6 +67,12 @@ pub struct Shell {
     pub local_arrays: Vec<HashMap<String, Vec<String>>>,
     pub local_assocs: Vec<HashMap<String, Vec<(String, String)>>>,
     pub exported: HashSet<String>,
+    pub readonly: HashSet<String>,
+    /// getopts position: (OPTIND it last set, char index in that word).
+    getopts_state: (usize, usize),
+    /// Error from an assignment the current statement could not make
+    /// (readonly variable); raised after the statement.
+    pending_error: Option<String>,
     pub functions: HashMap<String, Vec<Stmt>>,
     pub positional: Vec<String>,
     pub script: String,
@@ -85,14 +91,21 @@ pub struct Shell {
 
 impl Default for Shell {
     fn default() -> Self {
+        // The environment is imported once; afterwards the shell's variables
+        // are the only source, so `unset HOME` really unsets it.
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let exported: HashSet<String> = env.keys().cloned().collect();
         Shell {
-            globals: HashMap::new(),
+            globals: env,
             locals: Vec::new(),
             arrays: HashMap::new(),
             assocs: HashMap::new(),
             local_arrays: Vec::new(),
             local_assocs: Vec::new(),
-            exported: HashSet::new(),
+            exported,
+            readonly: HashSet::new(),
+            getopts_state: (1, 0),
+            pending_error: None,
             functions: HashMap::new(),
             positional: Vec::new(),
             script: String::new(),
@@ -149,6 +162,8 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn raise(sig: i32) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
+    fn access(path: *const u8, mode: i32) -> i32;
+    fn isatty(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn memfd_create(name: *const u8, flags: u32) -> i32;
 }
@@ -466,6 +481,11 @@ impl Shell {
         let mut flow = Flow::normal(self.status);
         for stmt in stmts {
             flow = self.exec_stmt(stmt, io, ctx);
+            if let Some(e) = self.pending_error.take() {
+                // ponytail: raised after the statement, so the rest of a
+                // simple command like `ro=1 cmd` still runs; dash stops first.
+                return self.expansion_failed(&e, io);
+            }
             if flow.kind != FlowKind::Normal {
                 return flow;
             }
@@ -998,7 +1018,9 @@ impl Shell {
             self.locals.push(HashMap::new());
             self.local_arrays.push(HashMap::new());
             self.local_assocs.push(HashMap::new());
+            // `x=1 f`: x is set for the call only.
             for (k, v) in &assignments {
+                self.make_local(k);
                 self.set_var(k, v.clone());
             }
             let saved = ctx.in_function;
@@ -1111,6 +1133,9 @@ impl Shell {
                     self.error("export: arrays cannot be exported", &cmd_io);
                     return Some(Flow::normal(1));
                 }
+                if decl == "local" {
+                    self.make_local_array(&name, assoc);
+                }
                 let prepared = self.assign_array(&name, assoc, &items, &cmd_io);
                 if prepared.flow.status != 0 {
                     return Some(prepared.flow);
@@ -1129,7 +1154,13 @@ impl Shell {
                         return Some(self.expansion_failed(&e, &cmd_io));
                     }
                 };
+                if decl == "local" {
+                    self.make_local(&k);
+                }
                 self.set_var(&k, v);
+                if decl == "readonly" {
+                    self.readonly.insert(k);
+                }
             }
         }
         Some(Flow::normal(0))
@@ -1380,6 +1411,8 @@ impl Shell {
             words[0].clone()
         };
         let mut cmd = Command::new(&program);
+        // Children see exactly the exported variables.
+        cmd.env_clear();
         if default_path {
             cmd.env("PATH", DEFAULT_COMMAND_PATH);
         }
@@ -1432,17 +1465,7 @@ impl Shell {
     }
 
     fn env_vars(&self) -> Vec<(String, String)> {
-        let mut env: Vec<(String, String)> = std::env::vars().collect();
-        for k in &self.exported {
-            if let Some(v) = self.var(k) {
-                if let Some(pair) = env.iter_mut().find(|(ek, _)| ek == k) {
-                    pair.1 = v;
-                } else {
-                    env.push((k.clone(), v));
-                }
-            }
-        }
-        env
+        self.exported.iter().filter_map(|k| self.var(k).map(|v| (k.clone(), v))).collect()
     }
 
     pub fn var(&self, name: &str) -> Option<String> {
@@ -1451,17 +1474,39 @@ impl Shell {
                 return Some(v.clone());
             }
         }
-        if let Some(v) = self.globals.get(name) {
-            return Some(v.clone());
-        }
-        std::env::var(name).ok()
+        self.globals.get(name).cloned()
     }
 
+    /// Assign with dynamic scope: the innermost function frame that declared
+    /// `name` with `local`, otherwise the global. Readonly names are left
+    /// alone and reported through `pending_error`.
     pub fn set_var(&mut self, name: &str, value: impl Into<String>) {
+        if self.readonly.contains(name) {
+            self.pending_error = Some(format!("{}: is read only", name));
+            return;
+        }
+        match self.locals.iter_mut().rev().find(|f| f.contains_key(name)) {
+            Some(frame) => frame.insert(name.to_string(), value.into()),
+            None => self.globals.insert(name.to_string(), value.into()),
+        };
+    }
+
+    /// `local name`: a binding in the current function frame, starting from
+    /// the visible value (as dash does). Outside a function it is the global.
+    fn make_local(&mut self, name: &str) {
+        let current = self.var(name).unwrap_or_default();
         if let Some(frame) = self.locals.last_mut() {
-            frame.insert(name.to_string(), value.into());
-        } else {
-            self.globals.insert(name.to_string(), value.into());
+            frame.entry(name.to_string()).or_insert(current);
+        }
+    }
+
+    fn make_local_array(&mut self, name: &str, assoc: bool) {
+        if assoc {
+            if let Some(frame) = self.local_assocs.last_mut() {
+                frame.entry(name.to_string()).or_default();
+            }
+        } else if let Some(frame) = self.local_arrays.last_mut() {
+            frame.entry(name.to_string()).or_default();
         }
     }
 
@@ -1475,11 +1520,10 @@ impl Shell {
     }
 
     fn set_array(&mut self, name: &str, values: Vec<String>) {
-        if let Some(frame) = self.local_arrays.last_mut() {
-            frame.insert(name.to_string(), values);
-        } else {
-            self.arrays.insert(name.to_string(), values);
-        }
+        match self.local_arrays.iter_mut().rev().find(|f| f.contains_key(name)) {
+            Some(frame) => frame.insert(name.to_string(), values),
+            None => self.arrays.insert(name.to_string(), values),
+        };
     }
 
     fn assoc_entries(&self, name: &str) -> Option<Vec<(String, String)>> {
@@ -1492,11 +1536,10 @@ impl Shell {
     }
 
     fn set_assoc(&mut self, name: &str, entries: Vec<(String, String)>) {
-        if let Some(frame) = self.local_assocs.last_mut() {
-            frame.insert(name.to_string(), entries);
-        } else {
-            self.assocs.insert(name.to_string(), entries);
-        }
+        match self.local_assocs.iter_mut().rev().find(|f| f.contains_key(name)) {
+            Some(frame) => frame.insert(name.to_string(), entries),
+            None => self.assocs.insert(name.to_string(), entries),
+        };
     }
 
     fn assoc_set(&mut self, name: &str, key: &str, value: &str) {
@@ -1871,8 +1914,11 @@ impl Shell {
             }
         } else if self.opts.nounset {
             Err(format!("{}: unbound array", name))
-        } else {
+        } else if spec == "@" || spec.contains("..") {
             Ok(Expansion::Multi(Vec::new()))
+        } else {
+            // `${nope[*]}` and `${nope[1]}` are empty strings, usable inside a word.
+            Ok(Expansion::Scalar(String::new()))
         }
     }
 
@@ -2085,21 +2131,15 @@ impl Shell {
                 self.write_out(io, out.as_bytes());
                 Flow::normal(0)
             }
-            "cd" => {
-                let dir = args.first().cloned().unwrap_or_else(|| self.var("HOME").unwrap_or_default());
-                match std::env::set_current_dir(&dir) {
-                    Ok(_) => {
-                        self.set_var("PWD", std::env::current_dir().unwrap().to_string_lossy().into_owned());
-                        Flow::normal(0)
-                    }
-                    Err(e) => {
-                        self.error(&format!("cd: {}: {}", dir, e), io);
-                        Flow::normal(1)
-                    }
-                }
-            }
+            "cd" => self.builtin_cd(args, io),
+            "getopts" => self.builtin_getopts(args, io),
             "pwd" => {
-                let line = format!("{}\n", std::env::current_dir().unwrap().display());
+                let dir = if args.iter().any(|a| a == "-P") {
+                    std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                } else {
+                    self.logical_pwd()
+                };
+                let line = format!("{}\n", dir);
                 self.write_out(io, line.as_bytes());
                 Flow::normal(0)
             }
@@ -2125,55 +2165,100 @@ impl Shell {
                 }
             }
             "export" | "readonly" => {
-                for a in args {
+                let names: Vec<&String> = args.iter().filter(|a| a.as_str() != "-p").collect();
+                if names.is_empty() {
+                    let set = if name == "export" { &self.exported } else { &self.readonly };
+                    let mut keys: Vec<&String> = set.iter().collect();
+                    keys.sort();
+                    let mut out = String::new();
+                    for k in keys {
+                        match self.var(k) {
+                            Some(v) => out.push_str(&format!("{} {}='{}'\n", name, k, v.replace('\'', "'\\''"))),
+                            None => out.push_str(&format!("{} {}\n", name, k)),
+                        }
+                    }
+                    self.write_out(io, out.as_bytes());
+                    return Flow::normal(0);
+                }
+                for a in names {
                     let key = a.split('=').next().unwrap_or(a);
-                    if self.array_values(key).is_some() || self.assoc_entries(key).is_some() {
+                    if name == "export" && (self.array_values(key).is_some() || self.assoc_entries(key).is_some()) {
                         self.error(&format!("{}: arrays cannot be exported", key), io);
                         return Flow::normal(1);
                     }
                     if let Some((k, v)) = a.split_once('=') {
                         self.set_var(k, v);
                     }
-                    self.exported.insert(key.to_string());
+                    if name == "export" {
+                        self.exported.insert(key.to_string());
+                    } else {
+                        self.readonly.insert(key.to_string());
+                    }
                 }
                 Flow::normal(0)
             }
             "local" => {
                 for a in args {
-                    if let Some((k, v)) = a.split_once('=') {
+                    let (k, v) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+                    self.make_local(k);
+                    if let Some(v) = v {
                         self.set_var(k, v);
-                    } else if self.var(a).is_none() {
-                        self.set_var(a, "");
                     }
                 }
                 Flow::normal(0)
             }
             "unset" => {
-                for a in args {
-                    self.globals.remove(a);
-                    for frame in &mut self.locals {
-                        frame.remove(a);
+                let functions = args.first().is_some_and(|a| a == "-f");
+                let names = args.iter().skip_while(|a| a.as_str() == "-f" || a.as_str() == "-v");
+                let mut status = 0;
+                for a in names {
+                    if functions {
+                        self.functions.remove(a);
+                        continue;
                     }
-                    self.arrays.remove(a);
-                    self.assocs.remove(a);
-                    for frame in &mut self.local_arrays {
-                        frame.remove(a);
+                    if self.readonly.contains(a) {
+                        self.error(&format!("unset: {}: is read only", a), io);
+                        status = 1;
+                        continue;
                     }
-                    for frame in &mut self.local_assocs {
+                    // Remove the innermost binding only (dynamic scope).
+                    if let Some(frame) = self.locals.iter_mut().rev().find(|f| f.contains_key(a)) {
                         frame.remove(a);
+                    } else {
+                        self.globals.remove(a);
+                        self.exported.remove(a);
                     }
-                    self.exported.remove(a);
+                    if let Some(frame) = self.local_arrays.iter_mut().rev().find(|f| f.contains_key(a)) {
+                        frame.remove(a);
+                    } else {
+                        self.arrays.remove(a);
+                    }
+                    if let Some(frame) = self.local_assocs.iter_mut().rev().find(|f| f.contains_key(a)) {
+                        frame.remove(a);
+                    } else {
+                        self.assocs.remove(a);
+                    }
                 }
-                Flow::normal(0)
+                Flow::normal(status)
             }
             "read" => self.builtin_read(args, io),
             "collect" => self.builtin_collect(args, io),
             "test" | "[" => {
                 let mut a = args.to_vec();
-                if name == "[" && a.last().map(|s| s.as_str()) == Some("]") {
+                if name == "[" {
+                    if a.last().map(|s| s.as_str()) != Some("]") {
+                        self.error("[: missing ']'", io);
+                        return Flow::normal(2);
+                    }
                     a.pop();
                 }
-                Flow::normal(if test_expr(&a, self) { 0 } else { 1 })
+                match test_expr(&a) {
+                    Ok(v) => Flow::normal(if v { 0 } else { 1 }),
+                    Err(e) => {
+                        self.error(&format!("{}: {}", name, e), io);
+                        Flow::normal(2)
+                    }
+                }
             }
             "." => {
                 let Some(file) = args.first() else {
@@ -2327,6 +2412,165 @@ impl Shell {
             }
         }
         Flow::normal(status)
+    }
+
+    /// `cd [-L|-P] [dir|-]`: logical by default (PWD keeps symlinks and `..`
+    /// is resolved lexically), CDPATH lookup, OLDPWD/PWD updates.
+    fn builtin_cd(&mut self, args: &[String], io: &Io) -> Flow {
+        let mut physical = false;
+        let mut rest = args;
+        while let Some(opt) = rest.first().filter(|a| a.starts_with('-') && a.len() > 1 && *a != "-") {
+            match opt.as_str() {
+                "-L" => physical = false,
+                "-P" => physical = true,
+                "--" => {
+                    rest = &rest[1..];
+                    break;
+                }
+                _ => {
+                    self.error(&format!("cd: {}: invalid option", opt), io);
+                    return Flow::normal(2);
+                }
+            }
+            rest = &rest[1..];
+        }
+        let mut print = false;
+        let mut dir = match rest.first().map(String::as_str) {
+            None => match self.var("HOME") {
+                Some(h) if !h.is_empty() => h,
+                _ => {
+                    self.error("cd: HOME not set", io);
+                    return Flow::normal(1);
+                }
+            },
+            Some("-") => match self.var("OLDPWD") {
+                Some(o) => {
+                    print = true;
+                    o
+                }
+                None => {
+                    self.error("cd: OLDPWD not set", io);
+                    return Flow::normal(1);
+                }
+            },
+            Some(d) => d.to_string(),
+        };
+        if !dir.starts_with('/') && !dir.starts_with('.') {
+            if let Some(cdpath) = self.var("CDPATH") {
+                for entry in cdpath.split(':') {
+                    let candidate = if entry.is_empty() { dir.clone() } else { format!("{}/{}", entry.trim_end_matches('/'), dir) };
+                    if std::path::Path::new(&candidate).is_dir() {
+                        print |= !entry.is_empty();
+                        dir = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        let old = self.logical_pwd();
+        let logical = if dir.starts_with('/') { normalize_path(&dir) } else { normalize_path(&format!("{}/{}", old, dir)) };
+        let ok = if physical {
+            std::env::set_current_dir(&dir)
+        } else {
+            std::env::set_current_dir(&logical).or_else(|_| std::env::set_current_dir(&dir))
+        };
+        if let Err(e) = ok {
+            self.error(&format!("cd: {}: {}", dir, e), io);
+            return Flow::normal(1);
+        }
+        let physical_now = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let new = if physical || !same_dir(&logical, ".") { physical_now } else { logical };
+        self.set_var("OLDPWD", old);
+        self.set_var("PWD", new.clone());
+        if print {
+            self.write_out(io, format!("{}\n", new).as_bytes());
+        }
+        Flow::normal(0)
+    }
+
+    /// PWD when it still names the current directory, otherwise the real path.
+    fn logical_pwd(&self) -> String {
+        match self.var("PWD") {
+            Some(p) if p.starts_with('/') && same_dir(&p, ".") => p,
+            _ => std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        }
+    }
+
+    /// `getopts optstring name [arg...]`, with OPTIND/OPTARG and grouped
+    /// options (`-ab`). A leading `:` in optstring selects silent errors.
+    fn builtin_getopts(&mut self, args: &[String], io: &Io) -> Flow {
+        let [optstring, name, rest @ ..] = args else {
+            self.error("getopts: usage: getopts optstring name [arg...]", io);
+            return Flow::normal(2);
+        };
+        let argv: Vec<String> = if rest.is_empty() { self.positional.clone() } else { rest.to_vec() };
+        let mut optind: usize = self.var("OPTIND").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        // A script resetting OPTIND restarts option parsing within a word.
+        if self.getopts_state.0 != optind {
+            self.getopts_state.1 = 0;
+        }
+        let mut pos = self.getopts_state.1;
+        let silent = optstring.starts_with(':');
+        let finish = |shell: &mut Shell, optind: usize, pos: usize, opt: &str, status: i32| {
+            shell.set_var("OPTIND", optind.to_string());
+            shell.getopts_state = (optind, pos);
+            shell.set_var(name, opt);
+            Flow::normal(status)
+        };
+        let Some(arg) = argv.get(optind - 1) else {
+            return finish(self, optind, 0, "?", 1);
+        };
+        if pos == 0 {
+            if arg == "--" {
+                return finish(self, optind + 1, 0, "?", 1);
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                return finish(self, optind, 0, "?", 1);
+            }
+            pos = 1;
+        }
+        let chars: Vec<char> = arg.chars().collect();
+        let c = chars[pos];
+        pos += 1;
+        let spec = optstring.trim_start_matches(':');
+        let takes_arg = spec.find(c).filter(|_| c != ':').map(|i| spec[i + c.len_utf8()..].starts_with(':'));
+        let mut opt = c.to_string();
+        match takes_arg {
+            None => {
+                if silent {
+                    self.set_var("OPTARG", c.to_string());
+                } else {
+                    self.error(&format!("getopts: illegal option -- {}", c), io);
+                    self.globals.remove("OPTARG");
+                }
+                opt = "?".into();
+            }
+            Some(true) => {
+                if pos < chars.len() {
+                    self.set_var("OPTARG", chars[pos..].iter().collect::<String>());
+                    pos = chars.len();
+                } else if let Some(next) = argv.get(optind) {
+                    self.set_var("OPTARG", next.clone());
+                    optind += 1;
+                    pos = chars.len();
+                } else if silent {
+                    self.set_var("OPTARG", c.to_string());
+                    opt = ":".into();
+                } else {
+                    self.error(&format!("getopts: option requires an argument -- {}", c), io);
+                    self.globals.remove("OPTARG");
+                    opt = "?".into();
+                }
+            }
+            Some(false) => {
+                self.globals.remove("OPTARG");
+            }
+        }
+        if pos >= chars.len() {
+            optind += 1;
+            pos = 0;
+        }
+        finish(self, optind, pos, &opt, 0)
     }
 
     fn builtin_umask(&mut self, args: &[String], io: &Io) -> Flow {
@@ -2824,7 +3068,7 @@ fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts"
     )
 }
 
@@ -2870,56 +3114,194 @@ fn expand_escapes(s: &str) -> String {
     out
 }
 
+/// POSIX printf: `%[flags][width][.precision]conv` with flags `-+ #0`,
+/// `*` widths, conversions d i o u x X c s b e E f F g G, and format reuse
+/// while arguments remain.
 fn printf_format(fmt: &str, args: &[String]) -> String {
     let chars: Vec<char> = fmt.chars().collect();
     let mut out = String::new();
-    let mut i = 0;
-    let mut argi = 0;
-    let mut consumed = 0;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            let pair: String = chars[i..i + 2].iter().collect();
-            let e = expand_escapes(&pair);
-            out.push_str(&e);
-            i += 2;
-            continue;
-        }
-        if chars[i] != '%' {
-            out.push(chars[i]);
+    let mut args = args.iter();
+    loop {
+        let mut used = false;
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                // `\ooo` takes up to three octal digits here (not `\0ooo`).
+                if chars[i + 1].is_digit(8) {
+                    let mut val = 0u32;
+                    let mut j = i + 1;
+                    while j < chars.len() && j < i + 4 && chars[j].is_digit(8) {
+                        val = val * 8 + chars[j].to_digit(8).unwrap();
+                        j += 1;
+                    }
+                    out.extend(char::from_u32(val));
+                    i = j;
+                } else {
+                    out.push_str(&expand_escapes(&chars[i..i + 2].iter().collect::<String>()));
+                    i += 2;
+                }
+                continue;
+            }
+            if chars[i] != '%' {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
             i += 1;
-            continue;
-        }
-        i += 1;
-        if i < chars.len() && chars[i] == '%' {
-            out.push('%');
+            if chars.get(i) == Some(&'%') {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            let mut flags = String::new();
+            while i < chars.len() && "-+ #0".contains(chars[i]) {
+                flags.push(chars[i]);
+                i += 1;
+            }
+            let number = |i: &mut usize, args: &mut std::slice::Iter<String>, used: &mut bool| -> Option<i64> {
+                if chars.get(*i) == Some(&'*') {
+                    *i += 1;
+                    *used = true;
+                    return Some(args.next().map_or(0, |a| printf_int(a)));
+                }
+                let start = *i;
+                while *i < chars.len() && chars[*i].is_ascii_digit() {
+                    *i += 1;
+                }
+                (*i > start).then(|| chars[start..*i].iter().collect::<String>().parse().unwrap_or(0))
+            };
+            let mut width = number(&mut i, &mut args, &mut used);
+            if width.is_some_and(|w| w < 0) {
+                flags.push('-');
+                width = width.map(|w| -w);
+            }
+            let precision = if chars.get(i) == Some(&'.') {
+                i += 1;
+                Some(number(&mut i, &mut args, &mut used).unwrap_or(0).max(0) as usize)
+            } else {
+                None
+            };
+            let Some(&conv) = chars.get(i) else { break };
             i += 1;
-            continue;
+            let arg = args.next();
+            used |= arg.is_some();
+            let arg = arg.map(String::as_str).unwrap_or("");
+            let body = match conv {
+                's' => arg.chars().take(precision.unwrap_or(usize::MAX)).collect(),
+                // %b also accepts \ddd (as dash and bash do), not only \0ddd.
+                'b' => expand_escapes(&b_octal(arg)).chars().take(precision.unwrap_or(usize::MAX)).collect(),
+                'c' => arg.chars().next().map(String::from).unwrap_or_default(),
+                'd' | 'i' => printf_signed(printf_int(arg), &flags, precision),
+                'u' | 'o' | 'x' | 'X' => {
+                    let n = printf_int(arg) as u64;
+                    let digits = match conv {
+                        'u' => n.to_string(),
+                        'o' => format!("{:o}", n),
+                        'x' => format!("{:x}", n),
+                        _ => format!("{:X}", n),
+                    };
+                    let digits = zero_extend(digits, precision);
+                    match (flags.contains('#'), conv) {
+                        (true, 'o') if !digits.starts_with('0') => format!("0{}", digits),
+                        (true, 'x') if n != 0 => format!("0x{}", digits),
+                        (true, 'X') if n != 0 => format!("0X{}", digits),
+                        _ => digits,
+                    }
+                }
+                'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
+                    let v: f64 = arg.trim().parse().unwrap_or(0.0);
+                    let s = printf_float(v.abs(), conv, precision.unwrap_or(6));
+                    let sign = if v.is_sign_negative() && v != 0.0 { "-" } else if flags.contains('+') { "+" } else if flags.contains(' ') { " " } else { "" };
+                    format!("{}{}", sign, s)
+                }
+                other => format!("%{}", other),
+            };
+            out.push_str(&printf_pad(body, width.unwrap_or(0) as usize, &flags, conv, precision));
         }
-        while i < chars.len() && "+-#0 123456789.*".contains(chars[i]) {
-            i += 1;
-        }
-        if i >= chars.len() {
+        // Reuse the format while arguments remain (only if it consumed some).
+        if !used || args.len() == 0 {
             break;
         }
-        let conv = chars[i];
-        i += 1;
-        let arg = args.get(argi).cloned().unwrap_or_default();
-        argi += 1;
-        consumed += 1;
-        match conv {
-            's' => out.push_str(&arg),
-            'c' => out.push(arg.chars().next().unwrap_or('\0')),
-            'd' | 'i' => out.push_str(&arg.parse::<i64>().unwrap_or(0).to_string()),
-            'o' => out.push_str(&format!("{:o}", arg.parse::<i64>().unwrap_or(0))),
-            'x' => out.push_str(&format!("{:x}", arg.parse::<i64>().unwrap_or(0))),
-            'X' => out.push_str(&format!("{:X}", arg.parse::<i64>().unwrap_or(0))),
-            _ => out.push(conv),
-        }
-    }
-    if consumed > 0 && argi < args.len() {
-        out.push_str(&printf_format(fmt, &args[argi..]));
     }
     out
+}
+
+fn printf_int(arg: &str) -> i64 {
+    let a = arg.trim();
+    // `'c` / `"c`: the character's code point.
+    if let Some(c) = a.strip_prefix(['\'', '"']).and_then(|r| r.chars().next()) {
+        return c as i64;
+    }
+    let (neg, digits) = match a.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, a.strip_prefix('+').unwrap_or(a)),
+    };
+    let v = parse_arith_number(digits).unwrap_or(0);
+    if neg { -v } else { v }
+}
+
+fn zero_extend(digits: String, precision: Option<usize>) -> String {
+    match precision {
+        Some(p) if digits.len() < p => format!("{}{}", "0".repeat(p - digits.len()), digits),
+        _ => digits,
+    }
+}
+
+fn printf_signed(n: i64, flags: &str, precision: Option<usize>) -> String {
+    let digits = zero_extend(n.unsigned_abs().to_string(), precision);
+    let sign = if n < 0 { "-" } else if flags.contains('+') { "+" } else if flags.contains(' ') { " " } else { "" };
+    format!("{}{}", sign, digits)
+}
+
+/// C-style float text for a non-negative value.
+fn printf_float(v: f64, conv: char, precision: usize) -> String {
+    let exp_form = |p: usize| {
+        let s = format!("{:.*e}", p, v);
+        let (mant, exp) = s.split_once('e').unwrap();
+        let exp: i32 = exp.parse().unwrap();
+        format!("{}e{}{:02}", mant, if exp < 0 { '-' } else { '+' }, exp.abs())
+    };
+    let s = match conv.to_ascii_lowercase() {
+        'f' => format!("{:.*}", precision, v),
+        'e' => exp_form(precision),
+        _ => {
+            let p = precision.max(1);
+            let exp = if v == 0.0 { 0 } else { v.log10().floor() as i32 };
+            let s = if exp < -4 || exp >= p as i32 {
+                exp_form(p - 1)
+            } else {
+                format!("{:.*}", (p as i32 - 1 - exp).max(0) as usize, v)
+            };
+            // %g drops trailing zeros (and a trailing point) from the fraction.
+            let (num, exp_part) = match s.split_once('e') {
+                Some((n, e)) => (n.to_string(), format!("e{}", e)),
+                None => (s.clone(), String::new()),
+            };
+            let num = if num.contains('.') { num.trim_end_matches('0').trim_end_matches('.').to_string() } else { num };
+            format!("{}{}", num, exp_part)
+        }
+    };
+    if conv.is_ascii_uppercase() { s.to_uppercase() } else { s }
+}
+
+fn printf_pad(body: String, width: usize, flags: &str, conv: char, precision: Option<usize>) -> String {
+    let len = body.chars().count();
+    if len >= width {
+        return body;
+    }
+    let fill = width - len;
+    if flags.contains('-') {
+        return format!("{}{}", body, " ".repeat(fill));
+    }
+    let numeric = "diouxXeEfFgG".contains(conv);
+    // `0` pads after the sign; ignored for integers with a precision.
+    if flags.contains('0') && numeric && !(precision.is_some() && "diouxX".contains(conv)) {
+        let sign_len = body.chars().take_while(|c| "+- ".contains(*c)).count()
+            + if body.starts_with("0x") || body.starts_with("0X") { 2 } else { 0 };
+        let (sign, rest) = body.split_at(sign_len);
+        return format!("{}{}{}", sign, "0".repeat(fill), rest);
+    }
+    format!("{}{}", " ".repeat(fill), body)
 }
 
 // ---------- glob modifiers (spec §4) ----------
@@ -3373,37 +3755,162 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     m(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>())
 }
 
-fn num(s: &str, shell: &Shell) -> i64 {
-    s.parse().unwrap_or_else(|_| shell.var(s).and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-fn test_expr(args: &[String], shell: &Shell) -> bool {
-    fn go(a: &[&str], shell: &Shell) -> bool {
-        match a {
-            [] => false,
-            [x] => !x.is_empty(),
-            ["!", rest @ ..] => !go(rest, shell),
-            [x, "-n"] | ["-n", x] => !x.is_empty(),
-            [x, "-z"] | ["-z", x] => x.is_empty(),
-            [x, "-e"] | ["-e", x] => std::path::Path::new(x).exists(),
-            [x, "-f"] | ["-f", x] => std::path::Path::new(x).is_file(),
-            [x, "-d"] | ["-d", x] => std::path::Path::new(x).is_dir(),
-            [x, "-r"] | ["-r", x] => std::path::Path::new(x).exists(),
-            [x, "-w"] | ["-w", x] => std::path::Path::new(x).exists(),
-            [x, "-x"] | ["-x", x] => std::path::Path::new(x).exists(),
-            [x, "-eq", y] => num(x, shell) == num(y, shell),
-            [x, "-ne", y] => num(x, shell) != num(y, shell),
-            [x, "-lt", y] => num(x, shell) < num(y, shell),
-            [x, "-le", y] => num(x, shell) <= num(y, shell),
-            [x, "-gt", y] => num(x, shell) > num(y, shell),
-            [x, "-ge", y] => num(x, shell) >= num(y, shell),
-            [x, "=", y] | [x, "==", y] => x == y,
-            [x, "!=", y] => x != y,
-            _ => false,
+/// POSIX `test`: up to four arguments follow the fixed argument-count rules;
+/// longer expressions use `!`, `-a` (binds tighter), `-o` and parentheses.
+fn test_expr(args: &[String]) -> Result<bool, String> {
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    match a.as_slice() {
+        [] => Ok(false),
+        [x] => Ok(!x.is_empty()),
+        ["!", x] => Ok(x.is_empty()),
+        [op, x] if is_test_unary(op) => test_unary(op, x),
+        [_, _] => Err(format!("{}: unary operator expected", a[0])),
+        [x, op, y] if is_test_binary(op) => test_binary(x, op, y),
+        ["!", x, y] => test_expr(&[x.to_string(), y.to_string()]).map(|v| !v),
+        ["(", x, ")"] => Ok(!x.is_empty()),
+        ["!", ..] if a.len() == 4 => test_expr(&args[1..]).map(|v| !v),
+        ["(", x, y, ")"] => test_expr(&[x.to_string(), y.to_string()]),
+        _ => {
+            let mut p = TestParser { a: &a, pos: 0 };
+            let v = p.or()?;
+            if p.pos != a.len() {
+                return Err(format!("{}: unexpected argument", a[p.pos]));
+            }
+            Ok(v)
         }
     }
-    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    go(&refs, shell)
+}
+
+struct TestParser<'a> {
+    a: &'a [&'a str],
+    pos: usize,
+}
+
+impl<'a> TestParser<'a> {
+    fn peek(&self, k: usize) -> Option<&'a str> {
+        self.a.get(self.pos + k).copied()
+    }
+    fn or(&mut self) -> Result<bool, String> {
+        let mut v = self.and()?;
+        while self.peek(0) == Some("-o") {
+            self.pos += 1;
+            v |= self.and()?;
+        }
+        Ok(v)
+    }
+    fn and(&mut self) -> Result<bool, String> {
+        let mut v = self.not()?;
+        while self.peek(0) == Some("-a") {
+            self.pos += 1;
+            v &= self.not()?;
+        }
+        Ok(v)
+    }
+    fn not(&mut self) -> Result<bool, String> {
+        if self.peek(0) == Some("!") && self.peek(1).is_some() {
+            self.pos += 1;
+            return Ok(!self.not()?);
+        }
+        self.primary()
+    }
+    fn primary(&mut self) -> Result<bool, String> {
+        let Some(first) = self.peek(0) else {
+            return Err("argument expected".into());
+        };
+        if let (Some(op), Some(y)) = (self.peek(1), self.peek(2)) {
+            if is_test_binary(op) {
+                self.pos += 3;
+                return test_binary(first, op, y);
+            }
+        }
+        if first == "(" {
+            self.pos += 1;
+            let v = self.or()?;
+            if self.peek(0) != Some(")") {
+                return Err("')' expected".into());
+            }
+            self.pos += 1;
+            return Ok(v);
+        }
+        if let (true, Some(x)) = (is_test_unary(first), self.peek(1)) {
+            self.pos += 2;
+            return test_unary(first, x);
+        }
+        self.pos += 1;
+        Ok(!first.is_empty())
+    }
+}
+
+fn is_test_unary(op: &str) -> bool {
+    matches!(op, "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-L" | "-n" | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z")
+}
+
+fn is_test_binary(op: &str) -> bool {
+    matches!(op, "=" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt" | "-ot" | "-ef")
+}
+
+fn test_unary(op: &str, x: &str) -> Result<bool, String> {
+    let meta = || std::fs::metadata(x).ok();
+    let mode = || meta().map_or(0, |m| m.mode());
+    let can = |how: i32| {
+        let Ok(path) = std::ffi::CString::new(x) else { return false };
+        unsafe { access(path.as_ptr() as *const u8, how) == 0 }
+    };
+    Ok(match op {
+        "-n" => !x.is_empty(),
+        "-z" => x.is_empty(),
+        "-e" => meta().is_some(),
+        "-f" => meta().is_some_and(|m| m.is_file()),
+        "-d" => meta().is_some_and(|m| m.is_dir()),
+        "-b" => meta().is_some_and(|m| m.file_type().is_block_device()),
+        "-c" => meta().is_some_and(|m| m.file_type().is_char_device()),
+        "-p" => meta().is_some_and(|m| m.file_type().is_fifo()),
+        "-S" => meta().is_some_and(|m| m.file_type().is_socket()),
+        "-h" | "-L" => std::fs::symlink_metadata(x).is_ok_and(|m| m.file_type().is_symlink()),
+        "-s" => meta().is_some_and(|m| m.len() > 0),
+        "-g" => mode() & 0o2000 != 0,
+        "-u" => mode() & 0o4000 != 0,
+        "-r" => can(4),
+        "-w" => can(2),
+        "-x" => can(1),
+        "-t" => {
+            let fd: i32 = x.trim().parse().map_err(|_| format!("{}: bad number", x))?;
+            unsafe { isatty(fd) == 1 }
+        }
+        _ => unreachable!(),
+    })
+}
+
+fn test_binary(x: &str, op: &str, y: &str) -> Result<bool, String> {
+    let int = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("{}: integer expression expected", s));
+    let mtime = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    Ok(match op {
+        "=" => x == y,
+        "!=" => x != y,
+        "<" => x < y,
+        ">" => x > y,
+        "-eq" => int(x)? == int(y)?,
+        "-ne" => int(x)? != int(y)?,
+        "-lt" => int(x)? < int(y)?,
+        "-le" => int(x)? <= int(y)?,
+        "-gt" => int(x)? > int(y)?,
+        "-ge" => int(x)? >= int(y)?,
+        "-nt" => match (mtime(x), mtime(y)) {
+            (Some(a), Some(b)) => a > b,
+            (Some(_), None) => true,
+            _ => false,
+        },
+        "-ot" => match (mtime(x), mtime(y)) {
+            (Some(a), Some(b)) => a < b,
+            (None, Some(_)) => true,
+            _ => false,
+        },
+        "-ef" => match (std::fs::metadata(x), std::fs::metadata(y)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        },
+        _ => unreachable!(),
+    })
 }
 
 /// POSIX arithmetic: C integer operators by precedence, assignment
@@ -3648,4 +4155,43 @@ fn home_of(user: &str) -> Option<String> {
         let f: Vec<&str> = line.split(':').collect();
         (f.len() > 5 && f[0] == user).then(|| f[5].to_string())
     })
+}
+
+/// Rewrite `\ddd` (first digit 1-7) as `\0ddd` so `expand_escapes` reads it.
+fn b_octal(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut chars = arg.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '\\' {
+            match chars.peek() {
+                Some('1'..='7') => out.push('0'),
+                Some(_) => out.push(chars.next().unwrap()),
+                None => {}
+            }
+        }
+    }
+    out
+}
+
+/// Resolve `.` and `..` textually, as `cd -L` does.
+fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
 }

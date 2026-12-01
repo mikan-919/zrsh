@@ -622,3 +622,26 @@ fn case_order_alternation_fallthrough_until_and_reserved_words() {
         format!("star\nalt\nfell\npatexp\nglob\nu0\nu1\na}}b {{}} * {home}\n")
     );
 }
+
+#[test]
+fn scoping_readonly_unset_test_printf_getopts() {
+    let out = path("builtins-posix");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "f() {{ x=1; }}; f\n\
+         g() {{ local y=1; h; echo \"x=$x y-in-g=$y\" > {out}; }}; h() {{ y=2; }}; g; echo \"y=[$y]\" >> {out}\n\
+         test -d / -a ! -e /nonexistent && [ \\( 1 -lt 2 \\) -o x = y ] && echo test-ok >> {out}\n\
+         printf '%5s|%-3s|%03d|%x|%.2f|%b\\n' ab c 7 255 3.14159 'a\\101' >> {out}\n\
+         while getopts ab: o -a -b v; do echo \"$o${{OPTARG-}}\" >> {out}; done\n\
+         FOO=bar; sh -c 'echo \"child=[$FOO]\"' >> {out}; export FOO; sh -c 'echo \"child=[$FOO]\"' >> {out}\n\
+         readonly r=1; unset r 2>/dev/null; echo \"r=$r\" >> {out}\n"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "x=1 y-in-g=2\ny=[]\ntest-ok\n   ab|c  |007|ff|3.14|aA\na\nbv\nchild=[]\nchild=[bar]\nr=1\n"
+    );
+    let (status, _) = run("readonly q=1; q=2; exit 0");
+    assert_eq!(status, 1);
+}
