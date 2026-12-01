@@ -45,6 +45,11 @@ fn is_reserved(name: &str) -> bool {
     RESERVED.contains(&name)
 }
 
+/// Delimiter text a here-doc body line must match: the word after quote removal.
+fn here_doc_delimiter(raw: &str) -> String {
+    raw.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect()
+}
+
 fn is_digit(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
 }
@@ -233,16 +238,24 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                 // here-doc: emit `<<`, a delimiter word, then a HereDoc token with the body
                 tokens.push(Tok::Op("<<".into()));
                 i += 2;
+                // `<<-` strips leading tabs from body lines and the delimiter.
+                let strip_tabs = i < n && chars[i] == '-';
+                if strip_tabs {
+                    i += 1;
+                }
                 while i < n && (chars[i] == ' ' || chars[i] == '\t') {
                     i += 1;
                 }
-                let mut delim = String::new();
-                while i < n && chars[i] != '\n' && chars[i] != ' ' && chars[i] != '\t' {
-                    delim.push(chars[i]);
+                let mut delim_raw = String::new();
+                while i < n && !matches!(chars[i], '\n' | ' ' | '\t' | ';' | '&' | '|' | '<' | '>' | ')') {
+                    delim_raw.push(chars[i]);
                     i += 1;
                 }
+                // The word keeps its quotes so the parser can tell `<<'EOF'`
+                // (literal body) from `<<EOF` (expanded body).
+                let delim = here_doc_delimiter(&delim_raw);
                 tokens.push(Tok::Word(Word {
-                    raw: delim.clone(),
+                    raw: delim_raw,
                     quoted: QuoteKind::Unquoted,
                 }));
                 // The here-doc body starts on the line *after* the command
@@ -269,8 +282,12 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
                             line.push(chars[k]);
                             k += 1;
                         }
+                        if strip_tabs {
+                            line = line.trim_start_matches('\t').to_string();
+                        }
                         if line == delim {
-                            i = k + 1;
+                            // Stay on the newline so it still ends the command.
+                            i = k;
                             break;
                         }
                         body.push_str(&line);
@@ -535,8 +552,29 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let compound = match self.peek() {
+            Some(Tok::Op(op)) => op == "{" || op == "(",
+            Some(Tok::Word(w)) => matches!(w.raw.as_str(), "if" | "while" | "for" | "case"),
+            _ => false,
+        };
+        let stmt = self.parse_stmt_inner()?;
+        if !compound {
+            return Ok(stmt);
+        }
+        let redirects = self.parse_trailing_redirects()?;
+        if redirects.is_empty() {
+            return Ok(stmt);
+        }
+        Ok(Stmt::Redirected { body: Box::new(stmt), redirects })
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, ParseError> {
         match self.peek().cloned() {
             Some(Tok::Op(op)) if op == "{" => self.parse_braced(),
+            // Redirects may come before the command name: `>out echo hi`.
+            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<") => {
+                self.parse_simple()
+            }
             Some(Tok::Op(op)) if op == "!" => {
                 self.next();
                 let inner = self.parse_stmt()?;
@@ -791,96 +829,82 @@ impl Parser {
         let mut words: Vec<Word> = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         loop {
-            if self.peek().is_none() {
-                break;
-            }
-            if matches!(self.peek(), Some(Tok::Nl)) {
-                break;
-            }
-            match self.peek().cloned() {
-                Some(Tok::Word(w)) => {
-                    // Reserved words terminate a command only in command
-                    // position; after a command name they are ordinary args.
-                    if words.is_empty() && is_reserved(w.raw.as_str()) {
-                        break;
-                    }
-                    words.push(w.clone());
-                    self.next();
-                    continue;
-                },
-                // descriptor + redirect: the tokenizer only emits IoNumber when
-                // the digits touch `<`/`>`, so `echo 5 > f` keeps `5` as an arg.
-                Some(Tok::IoNumber(num)) => {
-                    let Some(Tok::Op(o)) = self.peek_at(1).cloned() else {
-                        return Err(ParseError::new("redirect requires operator"));
-                    };
-                    if !matches!(o.as_str(), ">" | ">>" | "<" | ">&" | "<&") {
-                        return Err(ParseError::new(format!("unsupported redirect '{}{}'", num, o)));
-                    }
-                    let d = num
-                        .parse::<u8>()
-                        .map_err(|_| ParseError::new(format!("bad file descriptor '{}'", num)))?;
-                    self.next(); // consume digit
-                    self.next(); // consume op
-                    let Some(Tok::Word(t)) = self.peek().cloned() else {
-                        return Err(ParseError::new("redirect requires target"));
-                    };
-                    self.next();
-                    redirects.push(Redirect {
-                        descriptor: Some(d),
-                        op: redirect_op_of(&o),
-                        target: RedirectTarget::Word(t.raw.clone()),
-                    });
-                    continue;
-                },
-                Some(Tok::Op(op)) => {
-                    if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&") {
-                        self.next();
-                        if let Some(Tok::Word(t)) = self.peek().cloned() {
-                            self.next();
-                            redirects.push(Redirect {
-                                descriptor: None,
-                                op: redirect_op_of(&op),
-                                target: RedirectTarget::Word(t.raw.clone()),
-                            });
-                            continue;
-                        } else {
-                            return Err(ParseError::new("redirect requires target"));
-                        }
-                    }
-                    if op == "<<" {
-                        self.next();
-                        if let Some(Tok::Word(d)) = self.peek().cloned() {
-                            self.next();
-                            let body = match self.peek().cloned() {
-                                Some(Tok::HereDoc(body)) => {
-                                    self.next();
-                                    body
-                                }
-                                _ => String::new(),
-                            };
-                            redirects.push(Redirect {
-                                descriptor: None,
-                                op: RedirectOp::InputHereDoc,
-                                target: RedirectTarget::HereDoc {
-                                    delim: d.raw.clone(),
-                                    body,
-                                },
-                            });
-                            continue;
-                        } else {
-                            return Err(ParseError::new("'<<' requires a delimiter word"));
-                        }
-                    }
-                    if op == "|" {
-                        break;
-                    }
+            if let Some(Tok::Word(w)) = self.peek().cloned() {
+                // Reserved words terminate a command only in command
+                // position; after a command name they are ordinary args.
+                if words.is_empty() && is_reserved(w.raw.as_str()) {
                     break;
-                },
-                _ => break,
+                }
+                words.push(w);
+                self.next();
+                continue;
+            }
+            match self.parse_redirect()? {
+                Some(r) => redirects.push(r),
+                None => break,
             }
         }
         Ok(SimpleCommand { words, redirects })
+    }
+
+    /// Redirects written after a compound command (`done <f`, `fi >out`).
+    fn parse_trailing_redirects(&mut self) -> Result<Vec<Redirect>, ParseError> {
+        let mut redirects = Vec::new();
+        while let Some(r) = self.parse_redirect()? {
+            redirects.push(r);
+        }
+        Ok(redirects)
+    }
+
+    /// One redirect at the cursor, or `None` when the next token is not one.
+    fn parse_redirect(&mut self) -> Result<Option<Redirect>, ParseError> {
+        // The tokenizer only emits IoNumber when the digits touch `<`/`>`,
+        // so `echo 5 > f` keeps `5` as an argument.
+        let descriptor = match self.peek().cloned() {
+            Some(Tok::IoNumber(num)) => {
+                let d = num
+                    .parse::<u8>()
+                    .map_err(|_| ParseError::new(format!("bad file descriptor '{}'", num)))?;
+                self.next();
+                Some(d)
+            }
+            _ => None,
+        };
+        let op = match self.peek().cloned() {
+            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<") => op,
+            _ if descriptor.is_some() => return Err(ParseError::new("redirect requires operator")),
+            _ => return Ok(None),
+        };
+        self.next();
+        let Some(Tok::Word(target)) = self.peek().cloned() else {
+            return Err(ParseError::new(if op == "<<" {
+                "'<<' requires a delimiter word"
+            } else {
+                "redirect requires target"
+            }));
+        };
+        self.next();
+        if op != "<<" {
+            return Ok(Some(Redirect {
+                descriptor,
+                op: redirect_op_of(&op),
+                target: RedirectTarget::Word(target),
+            }));
+        }
+        let body = match self.peek().cloned() {
+            Some(Tok::HereDoc(body)) => {
+                self.next();
+                body
+            }
+            _ => String::new(),
+        };
+        // A quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) keeps the body literal.
+        let expand = !target.raw.contains(['\'', '"', '\\']);
+        Ok(Some(Redirect {
+            descriptor,
+            op: RedirectOp::InputHereDoc,
+            target: RedirectTarget::HereDoc { delim: here_doc_delimiter(&target.raw), body, expand },
+        }))
     }
 }
 

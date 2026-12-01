@@ -26,8 +26,9 @@ pub enum RedirectOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedirectTarget {
-    Word(String),
-    HereDoc { delim: String, body: String },
+    Word(Word),
+    /// `expand` is false when the delimiter was quoted (`<<'EOF'`).
+    HereDoc { delim: String, body: String, expand: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +96,11 @@ pub enum Stmt {
         catch: Option<CatchClause>,
         always: Option<Vec<Stmt>>,
     },
+    /// Compound command with redirects after it, e.g. `while ...; done <f`.
+    Redirected {
+        body: Box<Stmt>,
+        redirects: Vec<Redirect>,
+    },
 }
 
 impl Stmt {
@@ -111,6 +117,7 @@ impl Stmt {
             Stmt::Case { .. } => "case",
             Stmt::FunctionDef { .. } => "function-def",
             Stmt::Braced { .. } => "braced",
+            Stmt::Redirected { body, .. } => body.name(),
         }
     }
 }

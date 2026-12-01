@@ -463,3 +463,34 @@ fn digits_before_redirect_are_fd_only_when_adjacent() {
     assert!(!fs::read_to_string(&err).unwrap().is_empty());
     assert!(zrsh::parser::parse("echo x 300>/dev/null").is_err());
 }
+
+#[test]
+fn here_docs_expand_and_end_at_delimiter() {
+    let out = path("heredoc");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "v=1\ncat <<EOF >{out}\n$v \"q\" \\\"x\\\" \\$v $(echo s)\nEOF\ncat <<'EOF' >>{out}\n$v\nEOF\ncat <<-E >>{out}\n\tt\n\tE\nwhile read l; do echo \"[$l]\"; done <<EOF >>{out}\na\nb\nEOF\necho after >>{out}\n"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "1 \"q\" \\\"x\\\" $v s\n$v\nt\n[a]\n[b]\nafter\n"
+    );
+}
+
+#[test]
+fn redirect_targets_expand_and_compound_commands_redirect() {
+    let out = path("redir-expand");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "f={out}\nif true; then echo in; fi > \"$f\"\nfor i in 1 2; do echo $i; done >> $f\n>>$f echo lead\n{{ echo b; }} >> $f\nwhile read l; do echo \"<$l>\"; done < $f >> $f.2\ncat $f.2 >> $f"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "in\n1\n2\nlead\nb\n<in>\n<1>\n<2>\n<lead>\n<b>\n"
+    );
+    let _ = fs::remove_file(format!("{out}.2"));
+}

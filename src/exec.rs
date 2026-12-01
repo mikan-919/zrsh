@@ -172,7 +172,8 @@ enum InputStream {
     Inherit,
     File(File),
     Pipe(UnixStream),
-    Bytes(Cursor<Vec<u8>>),
+    /// Shared so `while read` over a here-doc advances one position.
+    Bytes(Rc<RefCell<Cursor<Vec<u8>>>>),
 }
 
 enum OutputStream {
@@ -188,7 +189,7 @@ impl Clone for InputStream {
             InputStream::Inherit => InputStream::Inherit,
             InputStream::File(f) => InputStream::File(f.try_clone().expect("clone file")),
             InputStream::Pipe(s) => InputStream::Pipe(s.try_clone().expect("clone pipe")),
-            InputStream::Bytes(c) => InputStream::Bytes(c.clone()),
+            InputStream::Bytes(c) => InputStream::Bytes(Rc::clone(c)),
         }
     }
 }
@@ -484,6 +485,14 @@ impl Shell {
                 self.functions.insert(name.clone(), body.clone());
                 Flow::normal(0)
             }
+            Stmt::Redirected { body, redirects } => {
+                let mut body_io = io.clone();
+                if let Some(flow) = self.apply_redirects(redirects, &mut body_io) {
+                    self.status = flow.status;
+                    return self.check_errexit(flow, ctx);
+                }
+                self.exec_stmt(body, &body_io, ctx)
+            }
             Stmt::Braced { body, catch, always } => {
                 self.profile.flows += 1;
                 let saved_opts = self.opts.clone();
@@ -678,7 +687,7 @@ impl Shell {
             return Err(format!("unsupported fd duplication source {}", src));
         }
         if target == "-" {
-            io.stdin = InputStream::Bytes(Cursor::new(Vec::new()));
+            io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(Vec::new()))));
         } else {
             let fd: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
             if fd != 0 {
@@ -1025,9 +1034,18 @@ impl Shell {
     fn apply_redirects(&mut self, redirects: &[Redirect], io: &mut Io) -> Option<Flow> {
         for r in redirects {
             self.profile.redirects += 1;
-            let target = match &r.target {
-                RedirectTarget::Word(w) => w.clone(),
-                RedirectTarget::HereDoc { body, .. } => body.clone(),
+            // Targets get the usual expansions but no field splitting.
+            let expanded = match &r.target {
+                RedirectTarget::Word(w) => self.expand_scalar_word(w),
+                RedirectTarget::HereDoc { body, expand: true, .. } => self.expand_here_doc(body),
+                RedirectTarget::HereDoc { body, .. } => Ok(body.clone()),
+            };
+            let target = match expanded {
+                Ok(t) => t,
+                Err(e) => {
+                    self.error(&e, io);
+                    return Some(Flow::normal(1));
+                }
             };
             match r.op {
                 RedirectOp::Input => match File::open(&target) {
@@ -1059,7 +1077,7 @@ impl Shell {
                     }
                 }
                 RedirectOp::InputHereDoc => {
-                    io.stdin = InputStream::Bytes(Cursor::new(target.into_bytes()));
+                    io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(target.into_bytes()))));
                 }
                 RedirectOp::DuplicateOut => {
                     let src = r.descriptor.unwrap_or(1);
@@ -1120,7 +1138,12 @@ impl Shell {
         self.profile.forks += 1;
         if let InputStream::Bytes(data) = &io.stdin {
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&data.clone().into_inner());
+                // The child takes everything not yet read by builtins.
+                // ponytail: written before wait; a here-doc over the pipe buffer
+                // (64 KiB) blocks if the child fills its stdout pipe first.
+                let mut rest = Vec::new();
+                let _ = data.borrow_mut().read_to_end(&mut rest);
+                let _ = stdin.write_all(&rest);
             }
         }
         Ok(child)
@@ -1208,6 +1231,26 @@ impl Shell {
 
     fn expand_word(&mut self, word: &Word) -> Result<Vec<String>, String> {
         self.expand_text(&word.raw, word.quoted, false)
+    }
+
+    /// Unquoted here-doc bodies expand `$`, `` ` `` and `\` like double quotes,
+    /// except that `"` is an ordinary character (`\"` stays `\"`).
+    fn expand_here_doc(&mut self, body: &str) -> Result<String, String> {
+        let mut quoted = String::with_capacity(body.len() + 2);
+        quoted.push('"');
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    quoted.push_str("\\\\\\\"");
+                }
+                '"' => quoted.push_str("\\\""),
+                _ => quoted.push(c),
+            }
+        }
+        quoted.push('"');
+        Ok(self.expand_text(&quoted, QuoteKind::Double, true)?.join(""))
     }
 
     fn expand_scalar_word(&mut self, word: &Word) -> Result<String, String> {
@@ -2022,7 +2065,7 @@ impl Shell {
                 InputStream::Inherit => io::stdin().read(&mut chunk),
                 InputStream::File(f) => f.read(&mut chunk),
                 InputStream::Pipe(s) => s.read(&mut chunk),
-                InputStream::Bytes(c) => c.read(&mut chunk),
+                InputStream::Bytes(c) => c.borrow_mut().read(&mut chunk),
             };
             match n {
                 Ok(0) => break,
@@ -2057,7 +2100,7 @@ impl Shell {
                 InputStream::Inherit => io::stdin().read(&mut byte),
                 InputStream::File(f) => f.read(&mut byte),
                 InputStream::Pipe(s) => s.read(&mut byte),
-                InputStream::Bytes(c) => c.read(&mut byte),
+                InputStream::Bytes(c) => c.borrow_mut().read(&mut byte),
             };
             match n {
                 Ok(0) => break,
