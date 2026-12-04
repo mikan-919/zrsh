@@ -119,13 +119,14 @@ pub struct Shell {
     subst_failure: Option<(String, i32)>,
     pub positional: Vec<String>,
     pub script: String,
-    /// Script text, for best-effort `catch` line numbers.
-    pub source: String,
+    /// Line of the command being executed (`$LINENO`).
+    pub lineno: u32,
     pub status: i32,
     /// Dynamic strict mode for `{ ... } catch ... always ...` bodies.
     pub strict: bool,
     pub error_cmd: String,
     pub error_status: i32,
+    pub error_line: u32,
     /// Signal/EXIT trap actions. `None` means default, `Some("")` means ignore.
     pub traps: HashMap<String, Option<String>>,
     pub opts: Options,
@@ -158,11 +159,12 @@ impl Default for Shell {
             subst_failure: None,
             positional: Vec::new(),
             script: String::new(),
-            source: String::new(),
+            lineno: 0,
             status: 0,
             strict: false,
             error_cmd: String::new(),
             error_status: 0,
+            error_line: 0,
             traps: HashMap::default(),
             opts: Options::default(),
             profile: Profile::default(),
@@ -517,14 +519,15 @@ impl Shell {
     /// does not change the exit code unless it explicitly calls `exit`.
     /// Parse and run `src` one line at a time, so an alias defined on one
     /// line applies to the next (POSIX 2.3.1) and the lines before a syntax
-    /// error run. Used for scripts, eval, `.`, `$(...)` and trap actions.
-    fn run_source(&mut self, src: &str, io: &Io, ctx: &mut ExecCtx) -> Flow {
-        let tokens = crate::parser::token_stream(src);
+    /// error run. `first_line` numbers the first line of `src` for `$LINENO`.
+    /// Used for scripts, eval, `.`, `$(...)` and trap actions.
+    fn run_source(&mut self, src: &str, first_line: u32, io: &Io, ctx: &mut ExecCtx) -> Flow {
+        let (tokens, lines) = crate::parser::token_lines(src, first_line);
         if let Some(crate::parser::Tok::Error(msg)) = tokens.iter().find(|t| matches!(t, crate::parser::Tok::Error(_))) {
             self.error(&format!("parse error: {}", msg), io);
             return Flow { kind: FlowKind::Exit, status: 2 };
         }
-        let mut parser = crate::parser::Parser::new(tokens);
+        let mut parser = crate::parser::Parser::new(tokens, lines);
         let mut flow = Flow::normal(self.status);
         loop {
             parser.set_aliases(&self.aliases);
@@ -547,11 +550,10 @@ impl Shell {
     /// Run a whole script (what `zrsh FILE` and `zrsh -c` do).
     pub fn run_script(&mut self, src: &str, script_args: &[String]) -> i32 {
         self.positional = script_args.to_vec();
-        self.source = src.to_string();
         let started = Instant::now();
         let io = Io::default();
         let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
-        let flow = self.run_source(src, &io, &mut ctx);
+        let flow = self.run_source(src, 1, &io, &mut ctx);
         self.profile.exec_ns = started.elapsed().as_nanos();
         let status = match flow.kind {
             FlowKind::Exit => flow.status,
@@ -617,7 +619,7 @@ impl Shell {
             return status;
         }
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        let flow = self.run_source(&action, io, &mut ctx);
+        let flow = self.run_source(&action, self.lineno.max(1), io, &mut ctx);
         if flow.kind == FlowKind::Exit { flow.status } else { status }
     }
 
@@ -654,6 +656,7 @@ impl Shell {
         if flow.kind == FlowKind::Catch {
             self.error_status = sub.error_status;
             self.error_cmd = sub.error_cmd;
+            self.error_line = sub.error_line;
             return Flow { kind: FlowKind::Catch, status };
         }
         Flow::normal(status)
@@ -671,7 +674,7 @@ impl Shell {
             }
             let saved = self.status;
             let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
-            let flow = self.run_source(&action, io, &mut ctx);
+            let flow = self.run_source(&action, self.lineno.max(1), io, &mut ctx);
             if flow.kind == FlowKind::Exit {
                 return Some(flow);
             }
@@ -837,7 +840,8 @@ impl Shell {
                 self.status = last_status;
                 Flow::normal(last_status)
             }
-            Stmt::For { var, list, body } => {
+            Stmt::For { var, list, body, line } => {
+                self.lineno = *line;
                 self.profile.flows += 1;
                 let items: Vec<String> = match list {
                     Some(words) => {
@@ -880,7 +884,8 @@ impl Shell {
                 self.status = last_status;
                 Flow::normal(last_status)
             }
-            Stmt::Case { word, items } => {
+            Stmt::Case { word, items, line } => {
+                self.lineno = *line;
                 self.profile.flows += 1;
                 let value = match self.expand_text(&word.raw, word.quoted, true, io) {
                     Ok(v) => v.join(""),
@@ -975,7 +980,7 @@ impl Shell {
                                 ("cmd".to_string(), self.error_cmd.clone()),
                                 ("status".to_string(), self.error_status.to_string()),
                                 ("file".to_string(), self.script.clone()),
-                                ("line".to_string(), self.error_line()),
+                                ("line".to_string(), self.error_line.to_string()),
                             ];
                             self.local_assocs.push(HashMap::from_iter([(name.clone(), entries)]));
                             pushed = true;
@@ -1180,6 +1185,7 @@ impl Shell {
     fn take_subst_failure(&mut self) -> Option<Flow> {
         let (cmd, status) = self.subst_failure.take()?;
         self.error_cmd = cmd;
+        self.error_line = self.lineno;
         self.error_status = status;
         self.status = status;
         Some(Flow { kind: FlowKind::Catch, status })
@@ -1213,26 +1219,17 @@ impl Shell {
         flow
     }
 
-    /// Best-effort line number: the first occurrence of the failing command
-    /// text in the source script (AST nodes do not carry positions).
-    fn error_line(&self) -> String {
-        let pos = if self.error_cmd.is_empty() {
-            0
-        } else {
-            self.source.find(&self.error_cmd).unwrap_or(0)
-        };
-        (self.source[..pos].bytes().filter(|&b| b == b'\n').count() + 1).to_string()
-    }
-
     /// Expand words, apply redirections and either run a builtin/function or
     /// spawn an external command. External children are returned un-waited so
     /// pipelines can start every stage before blocking on any of them.
     fn prepare_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Prepared {
         self.last_subst_status = None;
+        self.lineno = cmd.line;
         // Only `catch` reads the failing command text, and only `{ }` bodies
         // (strict mode) catch, so skip building it elsewhere.
         if self.strict && !cmd.words.is_empty() {
             self.error_cmd = cmd.words.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(" ");
+            self.error_line = cmd.line;
         }
         if cmd.words.len() == 1 {
             if let Some((name, assoc, items)) = array_literal_parts(&cmd.words[0].raw) {
@@ -1879,7 +1876,8 @@ impl Shell {
                 return Some(v.clone());
             }
         }
-        self.globals.get(name).cloned()
+        // `$LINENO` is computed unless the script assigned it.
+        self.globals.get(name).cloned().or_else(|| (name == "LINENO").then(|| self.lineno.to_string()))
     }
 
     /// Assign with dynamic scope: the innermost function frame that declared
@@ -2549,7 +2547,7 @@ impl Shell {
             extra: io.extra.clone(),
         };
         let ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        let flow = self.run_subshell(&io, &ctx, |sub, c| sub.run_source(src, &io, c));
+        let flow = self.run_subshell(&io, &ctx, |sub, c| sub.run_source(src, sub.lineno.max(1), &io, c));
         // An assignment-only command reports the last substitution's status.
         self.last_subst_status = Some(flow.status);
         // Spec §7/§8: inside a `{ }` body a failed substitution is a failure
@@ -2785,14 +2783,14 @@ impl Shell {
                     }
                 };
                 let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
-                let flow = self.run_source(&src, io, &mut ctx);
+                let flow = self.run_source(&src, 1, io, &mut ctx);
                 // `return` in a sourced file ends only that file.
                 if flow.kind == FlowKind::Return { Flow::normal(flow.status) } else { flow }
             }
             "eval" => {
                 let src = args.join(" ");
                 let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
-                self.run_source(&src, io, &mut ctx)
+                self.run_source(&src, self.lineno.max(1), io, &mut ctx)
             }
             "type" => {
                 let mut status = 0;

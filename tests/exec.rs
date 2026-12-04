@@ -229,6 +229,18 @@ fn catch_receives_error_info_and_always_runs() {
 }
 
 #[test]
+fn lineno_and_catch_line_come_from_the_ast() {
+    let out = path("lineno");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "echo false > /dev/null\nf() {{\n  echo $LINENO >> {out}\n}}\nf\n{{ echo $LINENO >> {out}\n  false\n}} catch e {{ echo ${{e[line]}} >> {out}; }}"
+    );
+    let (status, _) = run(&src);
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "3\n6\n7\n");
+}
+
+#[test]
 fn always_runs_on_success_but_not_on_exit() {
     let out = path("always");
     let _ = fs::remove_file(&out);

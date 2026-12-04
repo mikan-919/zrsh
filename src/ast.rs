@@ -44,6 +44,8 @@ pub struct Redirect {
 pub struct SimpleCommand {
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
+    /// Source line the command starts on (`$LINENO`, `catch` line).
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,11 +88,15 @@ pub enum Stmt {
         var: String,
         list: Option<Vec<Word>>,
         body: Vec<Stmt>,
+        /// Line of `for`, for `$LINENO` in the word list.
+        line: u32,
     },
     Case {
         word: Word,
         /// Tried in order; the first matching item runs.
         items: Vec<CaseItem>,
+        /// Line of `case`, for `$LINENO` in the word.
+        line: u32,
     },
     FunctionDef {
         name: String,

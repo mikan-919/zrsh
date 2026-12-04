@@ -86,7 +86,6 @@ fn main() {
         return;
     }
 
-    shell.source = src.clone();
     shell.profile.parse_ns = parse_ns;
     let status = shell.run(&program, &script_args);
     if profiling {

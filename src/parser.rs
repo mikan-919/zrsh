@@ -156,13 +156,23 @@ fn scan_paren_group(chars: &[char], open: usize) -> Option<(usize, String)> {
 }
 
 pub fn token_stream(src: &str) -> Vec<Tok> {
+    token_lines(src, 1).0
+}
+
+/// Tokens and the source line each starts on, numbering from `first_line`.
+pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut tokens: Vec<Tok> = Vec::new();
+    // Char index each token starts at; every token comes from one loop pass.
+    let mut starts: Vec<usize> = Vec::new();
     // Here-docs whose body has not been read yet: (token index, delimiter, <<-).
     let mut pending_here_docs: Vec<(usize, String, bool)> = Vec::new();
     let mut i = 0usize;
+    let mut tok_start = 0usize;
     while i < n {
+        starts.resize(tokens.len(), tok_start);
+        tok_start = i;
         let c = chars[i];
         if c == '\\' && chars.get(i + 1) == Some(&'\n') {
             i += 2; // line continuation between words
@@ -461,12 +471,24 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
         }
         tokens.push(Tok::Word(Word { raw, quoted: kind }));
     }
-    tokens
+    starts.resize(tokens.len(), tok_start);
+    let (mut line, mut at) = (first_line, 0);
+    let lines = starts
+        .iter()
+        .map(|&s| {
+            line += chars[at..s].iter().filter(|&&c| c == '\n').count() as u32;
+            at = s;
+            line
+        })
+        .collect();
+    (tokens, lines)
 }
 
 #[derive(Debug, Clone)]
 pub struct Parser {
     tokens: Vec<Tok>,
+    /// Source line of each token.
+    lines: Vec<u32>,
     pos: usize,
     aliases: HashMap<String, String>,
     /// Tokens produced by an alias, as (alias name, end index): the alias is
@@ -478,8 +500,8 @@ pub struct Parser {
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Tok>) -> Self {
-        Parser { tokens, pos: 0, aliases: HashMap::new(), alias_regions: Vec::new(), alias_next_at: None }
+    pub fn new(tokens: Vec<Tok>, lines: Vec<u32>) -> Self {
+        Parser { tokens, lines, pos: 0, aliases: HashMap::new(), alias_regions: Vec::new(), alias_next_at: None }
     }
 
     /// Aliases to substitute from here on (callers update them between lines).
@@ -532,13 +554,20 @@ impl Parser {
             replacement.pop();
         }
         let len = replacement.len();
+        let line = self.line();
         self.tokens.splice(pos..pos + 1, replacement);
+        self.lines.splice(pos..pos + 1, std::iter::repeat_n(line, len));
         for (_, end) in &mut self.alias_regions {
             *end = *end + len - 1;
         }
         self.alias_regions.push((name, pos + len));
         self.alias_next_at = value.ends_with([' ', '\t']).then_some(pos + len);
         true
+    }
+
+    /// Line of the token at the cursor (the last line at end of input).
+    fn line(&self) -> u32 {
+        self.lines.get(self.pos).or(self.lines.last()).copied().unwrap_or(0)
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -872,6 +901,7 @@ impl Parser {
 
     fn parse_for(&mut self) -> Result<Stmt, ParseError> {
         // 'for' already consumed
+        let line = self.line();
         let var = match self.next() {
             Some(Tok::Word(w)) => w.raw,
             _ => return Err(ParseError::new("expected variable after 'for'")),
@@ -895,11 +925,12 @@ impl Parser {
         self.expect_word("do")?;
         let body = self.parse_body(&["done"], &[])?;
         self.expect_word("done")?;
-        Ok(Stmt::For { var, list, body })
+        Ok(Stmt::For { var, list, body, line })
     }
 
     fn parse_case(&mut self) -> Result<Stmt, ParseError> {
         // 'case' already consumed
+        let line = self.line();
         let word = match self.next() {
             Some(Tok::Word(w)) => w,
             _ => return Err(ParseError::new("expected case word")),
@@ -942,7 +973,7 @@ impl Parser {
             }
             items.push(CaseItem { patterns, body, fallthrough });
         }
-        Ok(Stmt::Case { word, items })
+        Ok(Stmt::Case { word, items, line })
     }
 
     fn parse_simple(&mut self) -> Result<Stmt, ParseError> {
@@ -954,6 +985,7 @@ impl Parser {
     }
 
     fn parse_simple_nopipe(&mut self) -> Result<SimpleCommand, ParseError> {
+        let line = self.line();
         let mut words: Vec<Word> = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         loop {
@@ -989,7 +1021,7 @@ impl Parser {
                 None => break,
             }
         }
-        Ok(SimpleCommand { words, redirects })
+        Ok(SimpleCommand { words, redirects, line })
     }
 
     /// Redirects written after a compound command (`done <f`, `fi >out`).
@@ -1055,11 +1087,11 @@ impl Parser {
 
 /// Parse a script source into a Program.
 pub fn parse(src: &str) -> Result<Program, ParseError> {
-    let tokens = token_stream(src);
+    let (tokens, lines) = token_lines(src, 1);
     if let Some(Tok::Error(msg)) = tokens.iter().find(|t| matches!(t, Tok::Error(_))) {
         return Err(ParseError::new(msg.clone()));
     }
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new(tokens, lines);
     parser.parse_program()
 }
 

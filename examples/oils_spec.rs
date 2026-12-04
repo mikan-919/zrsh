@@ -126,7 +126,7 @@ fn parse(src: &str) -> Vec<Case> {
                 (Some(false), meta.to_string())
             };
             // `STDOUT:` / `STDERR:` blocks end at `## END` or at the next `## ` line.
-            if rest.trim_end().ends_with(':') && !rest.contains(": ") {
+            if rest.trim_end().ends_with(':') && !rest.trim_end().contains(": ") {
                 let mut text = String::new();
                 while let Some(&b) = lines.peek() {
                     if b == "## END" {

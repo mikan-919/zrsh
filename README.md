@@ -90,7 +90,5 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - ジョブ制御（`jobs` / `fg` / `bg` / `%n`）は未対応。`&` と `wait [pid]` / `$!` のみ
 - パイプラインの最後以外の要素は、外部コマンドは直接起動、`echo` / `printf` 等の出力専用組み込みはメモリにバッファして渡し、それ以外（複合コマンド・関数・状態を変える組み込み）は fork したサブシェルで実行する。ここ専用の `fork` / `memfd_create` 宣言は Linux の ABI 前提
 - `echo` は `-n` とバックスラッシュ解釈のみ（仕様の dash 方式に合わせた簡略版）
-- `catch` の `line` は AST に位置情報がないため、ソース中のコマンド文字列の
-  初出から推定した行番号（最善値）
 
 POSIX 適合テスト（仕様 §8）は `tests/posix/cases/*.sh` に話題ごとの台本と期待出力（dash で生成し、dash が POSIX.1-2024 に追いついていない箇所は手で確認）を置き、`cargo test --test posix` で検査する。`tests/posix/compare.sh` は zrsh と dash / bash --posix / busybox sh の差分を表示し、`--update` で期待出力を作り直す。外部スイートは Oils spec tests を使う。`tests/oils/fetch.sh` が固定コミットを `target/oils` に取得し（リポジトリには含めない）、`cargo run --release --example oils_spec [-- -v] [ファイル名の一部]` で dash を比較対象に含むファイルのケースを実行する。
