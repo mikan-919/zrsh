@@ -2625,17 +2625,22 @@ impl Shell {
                     newline = false;
                     start = 1;
                 }
-                let mut out = String::new();
+                let mut out = Vec::new();
                 for (i, a) in args[start..].iter().enumerate() {
                     if i > 0 {
-                        out.push(' ');
+                        out.push(b' ');
                     }
-                    out.push_str(&expand_escapes(a));
+                    if !a.contains('\\') {
+                        out.extend_from_slice(a.as_bytes());
+                    } else if echo_escapes(a, &mut out) {
+                        newline = false; // `\c`
+                        break;
+                    }
                 }
                 if newline {
-                    out.push('\n');
+                    out.push(b'\n');
                 }
-                self.write_out(io, out.as_bytes());
+                self.write_out(io, &out);
                 Flow::normal(0)
             }
             "printf" => {
@@ -4040,6 +4045,51 @@ fn is_builtin(name: &str) -> bool {
     )
 }
 
+/// dash `echo` escapes (the same set as `printf %b`): `\0ddd` and `\ddd`
+/// are octal bytes (mod 256), unknown escapes stay as written. Returns
+/// true at `\c`, which ends all output.
+fn echo_escapes(s: &str, out: &mut Vec<u8>) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c != b'\\' || i == b.len() {
+            out.push(c);
+            continue;
+        }
+        let e = b[i];
+        i += 1;
+        let byte = match e {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'v' => 0x0b,
+            b'\\' => b'\\',
+            b'c' => return true,
+            b'0'..=b'7' => {
+                // `\0` takes up to three more digits, `\1`-`\7` up to two.
+                let end = (i + if e == b'0' { 3 } else { 2 }).min(b.len());
+                let mut v = (e - b'0') as u32;
+                while i < end && (b'0'..=b'7').contains(&b[i]) {
+                    v = v * 8 + (b[i] - b'0') as u32;
+                    i += 1;
+                }
+                v as u8
+            }
+            _ => {
+                out.push(b'\\');
+                e
+            }
+        };
+        out.push(byte);
+    }
+    false
+}
+
 fn expand_escapes(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -5186,6 +5236,11 @@ mod tests {
     #[test]
     fn echo_escape_and_printf() {
         assert_eq!(expand_escapes("a\\nb"), "a\nb");
+        let mut out = Vec::new();
+        assert!(!echo_escapes("\\03777\\0400\\18\\8\\", &mut out));
+        assert_eq!(out, b"\xff7\x00\x018\\8\\");
+        assert!(echo_escapes("ab\\cde", &mut out));
+        assert!(out.ends_with(b"ab"));
         assert_eq!(printf_format("%s-%d\n", &["x".into(), "3".into()]).0, "x-3\n");
     }
 

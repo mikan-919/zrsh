@@ -92,7 +92,7 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - `trap` のシグナル処理はコマンドとコマンドの間で実行する（実行中の組み込みループの途中では割り込まない）
 - ジョブ制御（`jobs` / `fg` / `bg` / `%n`）は未対応。`&` と `wait [pid]` / `$!` のみ
 - パイプラインの最後以外の要素は、外部コマンドは直接起動、`echo` / `printf` 等の出力専用組み込みはメモリにバッファして渡し、それ以外（複合コマンド・関数・状態を変える組み込み）は fork したサブシェルで実行する。ここ専用の `fork` / `memfd_create` 宣言は Linux の ABI 前提
-- `echo` は `-n` とバックスラッシュ解釈のみ（仕様の dash 方式に合わせた簡略版）
+- `echo` は dash と同じく第1引数の `-n` だけをオプションとして扱い、`-e` / `-E` / `--` はそのまま出力する。エスケープは常に解釈する（`printf %b` と同じ集合: `\0ddd` と `\ddd` の8進バイト、`\c` で出力打ち切り）。bash の `\x` / `\u` / `\e` は未対応
 - 標準入力から読むスクリプト（`zrsh -s` やパイプ）は全体を読んでから実行する。スクリプト内のコマンドは残りの行を標準入力として読めない
 
 POSIX 適合テスト（仕様 §8）は `tests/posix/cases/*.sh` に話題ごとの台本と期待出力（dash で生成し、dash が POSIX.1-2024 に追いついていない箇所は手で確認）を置き、`cargo test --test posix` で検査する。`tests/posix/compare.sh` は zrsh と dash / bash --posix / busybox sh の差分を表示し、`--update` で期待出力を作り直す。外部スイートは Oils spec tests を使う。`tests/oils/fetch.sh` が固定コミットを `target/oils` に取得し（リポジトリには含めない）、`cargo run --release --example oils_spec [-- -v] [ファイル名の一部]` で dash を比較対象に含むファイルのケースを実行する。

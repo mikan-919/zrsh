@@ -981,6 +981,10 @@ impl Parser {
         if simple.words.is_empty() && simple.redirects.is_empty() {
             return Err(ParseError::new("empty command"));
         }
+        // `echo (42)`: a `(` after the words is not a new command.
+        if !simple.words.is_empty() && self.peek_op("(") {
+            return Err(ParseError::new("syntax error near unexpected token '('"));
+        }
         Ok(Stmt::Simple(simple))
     }
 
