@@ -1,63 +1,108 @@
+use std::io::{IsTerminal, Read};
 use std::process::exit;
 use std::time::Instant;
 use zrsh::{parse, Shell};
 
+const USAGE: &str = "usage: zrsh [--profile] [--parse-only] [-aCefnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let mut shell = Shell::default();
     let mut profile = false;
     let mut parse_only = false;
-    let mut command: Option<String> = None;
-    let mut rest: Vec<String> = Vec::new();
+    let mut command = false;
     let mut i = 1;
+    // POSIX `sh` options: `-e`, `+e`, `-eu`, `-o name`, `-c`, `-s`; `--` or
+    // `-` ends them. `-oo a b` takes one name per `o`, in order.
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        i += 1;
+        match arg {
             "--profile" => profile = true,
             "--parse-only" => parse_only = true,
-            "-c" => {
-                command = Some(args.get(i + 1).cloned().unwrap_or_default());
-                i += 1;
-                rest.extend_from_slice(&args[i + 1..]);
-                break;
-            }
             "--help" | "-h" => {
-                println!("usage: zrsh [--profile] [--parse-only] [-c SCRIPT] [FILE [ARG...]]");
+                println!("{}", USAGE);
                 return;
             }
-            arg if arg.starts_with('-') => {
+            "--" | "-" => break,
+            _ if arg.len() > 1 && (arg.starts_with('-') || arg.starts_with('+')) && !arg.starts_with("--") => {
+                let enable = arg.starts_with('-');
+                for c in arg[1..].chars() {
+                    let flag = match c {
+                        'c' => Some(&mut command),
+                        's' => Some(&mut shell.opts.stdin),
+                        'l' => None, // login shell: no profile files to read
+                        'o' => {
+                            let Some(name) = args.get(i) else {
+                                eprintln!("zrsh: -o: option requires an argument");
+                                exit(2);
+                            };
+                            i += 1;
+                            let Some(flag) = shell.option_by_name(name) else {
+                                eprintln!("zrsh: {}: invalid option name", name);
+                                exit(2);
+                            };
+                            Some(flag)
+                        }
+                        _ => match shell.option_by_letter(c) {
+                            Some(flag) => Some(flag),
+                            None => {
+                                eprintln!("zrsh: -{}: invalid option", c);
+                                exit(2);
+                            }
+                        },
+                    };
+                    // `+c` still means "run a command string", as in dash.
+                    if let Some(flag) = flag {
+                        *flag = enable || c == 'c';
+                    }
+                }
+            }
+            _ if arg.starts_with("--") => {
                 eprintln!("zrsh: unknown option: {}", arg);
                 exit(2);
             }
-            arg => {
-                command = None;
-                rest.push(arg.to_string());
-                rest.extend_from_slice(&args[i + 1..]);
+            _ => {
+                i -= 1;
                 break;
             }
         }
-        i += 1;
     }
+    let mut operands = args[i..].iter().cloned();
 
-    let (src, script, script_args) = match command {
-        Some(src) => (src, "zrsh".to_string(), rest),
-        None => {
-            let file = match rest.first() {
-                Some(f) => f.clone(),
-                None => {
-                    eprintln!("usage: zrsh [--profile] [--parse-only] [-c SCRIPT] [FILE [ARG...]]");
-                    exit(2);
-                }
-            };
-            match std::fs::read_to_string(&file) {
-                Ok(s) => (s, file, rest[1..].to_vec()),
-                Err(e) => {
-                    eprintln!("zrsh: cannot read {}: {}", file, e);
-                    exit(1);
-                }
+    // $0 is the command name after -c's string, else the script, else argv[0].
+    let (src, script) = if command {
+        let Some(src) = operands.next() else {
+            eprintln!("zrsh: -c: option requires an argument");
+            exit(2);
+        };
+        (src, operands.next().unwrap_or_else(|| args[0].clone()))
+    } else if shell.opts.stdin || operands.len() == 0 {
+        if std::io::stdin().is_terminal() {
+            eprintln!("{}", USAGE); // no interactive mode yet
+            exit(2);
+        }
+        shell.opts.stdin = true;
+        // ponytail: reads all of stdin before running, so the script cannot
+        // share stdin with commands it runs; read line by line if needed.
+        let mut src = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut src) {
+            eprintln!("zrsh: cannot read stdin: {}", e);
+            exit(1);
+        }
+        (src, args[0].clone())
+    } else {
+        let file = operands.next().unwrap();
+        match std::fs::read_to_string(&file) {
+            Ok(s) => (s, file),
+            Err(e) => {
+                eprintln!("zrsh: cannot read {}: {}", file, e);
+                exit(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });
             }
         }
     };
+    let script_args: Vec<String> = operands.collect();
 
-    let mut shell = Shell::default();
     shell.script = script;
     let profiling = profile || std::env::var_os("ZRSH_PROFILE").is_some();
     if !parse_only && !profiling {

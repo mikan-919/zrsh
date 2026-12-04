@@ -61,6 +61,8 @@ pub struct Options {
     pub noclobber: bool,
     pub noexec: bool,
     pub verbose: bool,
+    /// Commands come from standard input (`zrsh -s`); only shows in `$-`.
+    pub stdin: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -137,9 +139,14 @@ impl Default for Shell {
     fn default() -> Self {
         // The environment is imported once; afterwards the shell's variables
         // are the only source, so `unset HOME` really unsets it.
-        let env: HashMap<String, String> = std::env::vars().collect();
+        let mut env: HashMap<String, String> = std::env::vars().collect();
         let exported: HashSet<String> = env.keys().cloned().collect();
-        Shell {
+        // POSIX startup variables, as dash sets them: IFS from the
+        // environment is ignored, PATH gets a default, PPID is our parent.
+        env.insert("IFS".into(), " \t\n".into());
+        env.entry("PATH".into()).or_insert_with(|| DEFAULT_COMMAND_PATH.into());
+        env.insert("PPID".into(), std::os::unix::process::parent_id().to_string());
+        let mut shell = Shell {
             globals: env,
             locals: Vec::new(),
             arrays: HashMap::default(),
@@ -147,7 +154,7 @@ impl Default for Shell {
             local_arrays: Vec::new(),
             local_assocs: Vec::new(),
             exported,
-            readonly: HashSet::new(),
+            readonly: HashSet::from(["PPID".to_string()]),
             getopts_state: (1, 0),
             pending_error: None,
             functions: HashMap::default(),
@@ -168,7 +175,10 @@ impl Default for Shell {
             traps: HashMap::default(),
             opts: Options::default(),
             profile: Profile::default(),
-        }
+        };
+        let pwd = shell.logical_pwd();
+        shell.globals.insert("PWD".into(), pwd);
+        shell
     }
 }
 
@@ -2028,7 +2038,7 @@ impl Shell {
                 match self.var(name) {
                     Some(v) if dq || scalar => return Ok(vec![v]),
                     Some(v) if v.is_empty() => return Ok(Vec::new()),
-                    Some(v) if !v.contains(|c: char| c.is_whitespace() || "*?[".contains(c)) && self.var("IFS").is_none() => {
+                    Some(v) if !v.contains(|c: char| c.is_whitespace() || "*?[".contains(c)) && self.ifs_is_default() => {
                         return Ok(vec![v]);
                     }
                     None if !self.opts.nounset => return Ok(if dq || scalar { vec![String::new()] } else { Vec::new() }),
@@ -2296,6 +2306,11 @@ impl Shell {
             }
             _ => Ok((Expansion::Scalar("$".into()), start)),
         }
+    }
+
+    /// IFS unset or `<space><tab><newline>`, checked without cloning it.
+    fn ifs_is_default(&self) -> bool {
+        self.locals.iter().rev().find_map(|f| f.get("IFS")).or(self.globals.get("IFS")).map_or(true, |i| i == " \t\n")
     }
 
     /// Separator for `"$*"` and `"${a[*]}"`: a space when IFS is unset, else
@@ -3307,28 +3322,34 @@ impl Shell {
                     *flag = enable;
                     continue;
                 }
-                let name = match c {
-                    'e' => "errexit",
-                    'u' => "nounset",
-                    'f' => "noglob",
-                    'x' => "xtrace",
-                    'a' => "allexport",
-                    'C' => "noclobber",
-                    'n' => "noexec",
-                    'v' => "verbose",
-                    _ => {
-                        self.error(&format!("set: -{}: invalid option", c), io);
-                        return Flow { kind: FlowKind::Exit, status: 2 };
-                    }
+                let Some(flag) = self.option_by_letter(c) else {
+                    self.error(&format!("set: -{}: invalid option", c), io);
+                    return Flow { kind: FlowKind::Exit, status: 2 };
                 };
-                *self.option_by_name(name).unwrap() = enable;
+                *flag = enable;
             }
             i += 1;
         }
         Flow::normal(0)
     }
 
-    fn option_by_name(&mut self, name: &str) -> Option<&mut bool> {
+    /// The flag behind a `set -e`-style letter (also `zrsh -e`).
+    pub fn option_by_letter(&mut self, c: char) -> Option<&mut bool> {
+        let name = match c {
+            'e' => "errexit",
+            'u' => "nounset",
+            'f' => "noglob",
+            'x' => "xtrace",
+            'a' => "allexport",
+            'C' => "noclobber",
+            'n' => "noexec",
+            'v' => "verbose",
+            _ => return None,
+        };
+        self.option_by_name(name)
+    }
+
+    pub fn option_by_name(&mut self, name: &str) -> Option<&mut bool> {
         let o = &mut self.opts;
         Some(match name {
             "errexit" => &mut o.errexit,
@@ -3362,7 +3383,7 @@ impl Shell {
     /// `$-`: the single-letter options that are on.
     fn option_letters(&self) -> String {
         let o = &self.opts;
-        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.noexec, 'n'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
+        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, c)| *c)
