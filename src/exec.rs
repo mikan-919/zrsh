@@ -93,10 +93,19 @@ impl Profile {
     }
 }
 
+/// A `local` binding. `value` is `None` while unset; `exported` and
+/// `readonly` are the outer variable's attributes, restored on return.
+#[derive(Clone)]
+pub struct Local {
+    pub value: Option<String>,
+    exported: bool,
+    readonly: bool,
+}
+
 #[derive(Clone)]
 pub struct Shell {
     pub globals: HashMap<String, String>,
-    pub locals: Vec<HashMap<String, String>>,
+    pub locals: Vec<HashMap<String, Local>>,
     pub arrays: HashMap<String, Vec<String>>,
     pub assocs: HashMap<String, Vec<(String, String)>>,
     pub local_arrays: Vec<HashMap<String, Vec<String>>>,
@@ -1273,6 +1282,9 @@ impl Shell {
         let mut words: Vec<String> = Vec::new();
         let mut declaration = false;
         let mut saw_command = false;
+        // Words so far are all `command`: `command export x=$y` is still a
+        // declaration (POSIX.1-2024).
+        let mut only_command = false;
         for w in &cmd.words {
             if !saw_command && is_assignment_word(w) {
                 match assignment_parts(w) {
@@ -1286,8 +1298,9 @@ impl Shell {
                     }
                 }
             }
-            if !saw_command {
+            if !saw_command || only_command {
                 declaration = matches!(w.raw.as_str(), "export" | "readonly" | "local");
+                only_command = w.raw == "command";
             } else if declaration && is_assignment_word(w) {
                 // Declaration utilities expand `name=value` like an assignment:
                 // no field splitting or globbing (`local x=$1`).
@@ -1372,25 +1385,19 @@ impl Shell {
             self.local_arrays.push(HashMap::default());
             self.local_assocs.push(HashMap::default());
             // `x=1 f`: x is set, and exported, for the call only.
-            let mut exported_here = Vec::new();
             for (k, v) in &assignments {
                 self.make_local(k);
                 self.set_var(k, v.clone());
-                if self.exported.insert(k.clone()) {
-                    exported_here.push(k.clone());
-                }
+                self.exported.insert(k.clone());
             }
             let saved = ctx.in_function;
             ctx.in_function = true;
             let flow = self.exec_list(&body, &cmd_io, ctx);
             ctx.in_function = saved;
-            self.locals.pop();
+            self.pop_locals();
             self.local_arrays.pop();
             self.local_assocs.pop();
             self.positional = saved_positional;
-            for k in exported_here {
-                self.exported.remove(&k);
-            }
             self.status = flow.status;
             // `return` ends the function; it must not escape to the caller's
             // statement list. Catches and loop controls keep propagating.
@@ -1405,11 +1412,13 @@ impl Shell {
         // `-v`/`-V` are queries handled wholly by the builtin.
         if name == "command" {
             let mut j = 1;
+            let mut first = 1; // after the last nested `command`
             let mut default_path = false;
             let mut query = false;
             let mut bad = false;
             while j < words.len() {
                 match words[j].as_str() {
+                    "command" if !query => { j += 1; first = j; } // `command command cmd`
                     "-p" => { default_path = true; j += 1; }
                     "-v" | "-V" => { query = true; j += 1; }
                     "--" => { j += 1; break; }
@@ -1426,7 +1435,7 @@ impl Shell {
                 for (k, v) in assignments {
                     self.set_var(&k, v);
                 }
-                let flow = self.builtin("command", &words[1..], &cmd_io);
+                let flow = self.builtin("command", &words[first..], &cmd_io);
                 self.status = flow.status;
                 return Prepared { flow, child: None };
             }
@@ -1882,8 +1891,8 @@ impl Shell {
 
     pub fn var(&self, name: &str) -> Option<String> {
         for frame in self.locals.iter().rev() {
-            if let Some(v) = frame.get(name) {
-                return Some(v.clone());
+            if let Some(l) = frame.get(name) {
+                return l.value.clone();
             }
         }
         // `$LINENO` is computed unless the script assigned it.
@@ -1901,18 +1910,39 @@ impl Shell {
         if self.opts.allexport {
             self.exported.insert(name.to_string());
         }
-        match self.locals.iter_mut().rev().find(|f| f.contains_key(name)) {
-            Some(frame) => frame.insert(name.to_string(), value.into()),
-            None => self.globals.insert(name.to_string(), value.into()),
-        };
+        match self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
+            Some(l) => l.value = Some(value.into()),
+            None => {
+                self.globals.insert(name.to_string(), value.into());
+            }
+        }
     }
 
     /// `local name`: a binding in the current function frame, starting from
-    /// the visible value (as dash does). Outside a function it is the global.
+    /// the visible value and attributes (as dash does; unset stays unset).
+    /// Outside a function it is the global.
     fn make_local(&mut self, name: &str) {
-        let current = self.var(name).unwrap_or_default();
-        if let Some(frame) = self.locals.last_mut() {
-            frame.entry(name.to_string()).or_insert(current);
+        if self.locals.last().map_or(true, |f| f.contains_key(name)) {
+            return;
+        }
+        let local = Local {
+            value: self.var(name),
+            exported: self.exported.contains(name),
+            readonly: self.readonly.contains(name),
+        };
+        self.locals.last_mut().unwrap().insert(name.to_string(), local);
+    }
+
+    /// Leave a function frame: outer variables get their attributes back.
+    fn pop_locals(&mut self) {
+        for (k, l) in self.locals.pop().unwrap_or_default() {
+            for (set, on) in [(&mut self.exported, l.exported), (&mut self.readonly, l.readonly)] {
+                if on {
+                    set.insert(k.clone());
+                } else {
+                    set.remove(&k);
+                }
+            }
         }
     }
 
@@ -2310,7 +2340,11 @@ impl Shell {
 
     /// IFS unset or `<space><tab><newline>`, checked without cloning it.
     fn ifs_is_default(&self) -> bool {
-        self.locals.iter().rev().find_map(|f| f.get("IFS")).or(self.globals.get("IFS")).map_or(true, |i| i == " \t\n")
+        match self.locals.iter().rev().find_map(|f| f.get("IFS")) {
+            Some(l) => l.value.as_deref(),
+            None => self.globals.get("IFS").map(String::as_str),
+        }
+        .map_or(true, |i| i == " \t\n")
     }
 
     /// Separator for `"$*"` and `"${a[*]}"`: a space when IFS is unset, else
@@ -2674,7 +2708,23 @@ impl Shell {
                 }
             }
             "export" | "readonly" => {
-                let names: Vec<&String> = args.iter().filter(|a| a.as_str() != "-p").collect();
+                // `-p` prints, `-n` (export only, as in bash) un-exports.
+                let mut unexport = false;
+                let mut i = 0;
+                while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+                    i += 1;
+                    match a.as_str() {
+                        "--" => break,
+                        "-p" => {}
+                        "-n" if name == "export" => unexport = true,
+                        "-a" | "-A" if name == "readonly" => {} // arrays are typed by their literal
+                        _ => {
+                            self.error(&format!("{}: {}: invalid option", name, a), io);
+                            return Flow { kind: FlowKind::Exit, status: 2 };
+                        }
+                    }
+                }
+                let names = &args[i..];
                 if names.is_empty() {
                     let set = if name == "export" { &self.exported } else { &self.readonly };
                     let mut keys: Vec<&String> = set.iter().collect();
@@ -2682,7 +2732,7 @@ impl Shell {
                     let mut out = String::new();
                     for k in keys {
                         match self.var(k) {
-                            Some(v) => out.push_str(&format!("{} {}='{}'\n", name, k, v.replace('\'', "'\\''"))),
+                            Some(v) => out.push_str(&format!("{} {}={}\n", name, k, single_quote(&v))),
                             None => out.push_str(&format!("{} {}\n", name, k)),
                         }
                     }
@@ -2690,13 +2740,25 @@ impl Shell {
                     return Flow::normal(0);
                 }
                 for a in names {
-                    let key = a.split('=').next().unwrap_or(a);
+                    let (key, value) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+                    if !valid_name(key) {
+                        self.error(&format!("{}: {}: bad variable name", name, key), io);
+                        return Flow { kind: FlowKind::Exit, status: 1 };
+                    }
+                    if unexport {
+                        if value.is_some() {
+                            self.error(&format!("export: {}: -n cannot assign", key), io);
+                            return Flow::normal(2);
+                        }
+                        self.exported.remove(key);
+                        continue;
+                    }
                     if name == "export" && (self.array_values(key).is_some() || self.assoc_entries(key).is_some()) {
                         self.error(&format!("{}: arrays cannot be exported", key), io);
                         return Flow::normal(1);
                     }
-                    if let Some((k, v)) = a.split_once('=') {
-                        self.set_var(k, v);
+                    if let Some(v) = value {
+                        self.set_var(key, v);
                     }
                     if name == "export" {
                         self.exported.insert(key.to_string());
@@ -2709,6 +2771,10 @@ impl Shell {
             "local" => {
                 for a in args {
                     let (k, v) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+                    if !valid_name(k) {
+                        self.error(&format!("local: {}: bad variable name", k), io);
+                        return Flow::normal(1);
+                    }
                     self.make_local(k);
                     if let Some(v) = v {
                         self.set_var(k, v);
@@ -2735,12 +2801,19 @@ impl Shell {
                         status = 1;
                         continue;
                     }
-                    // Remove the innermost binding only (dynamic scope).
-                    if let Some(frame) = self.locals.iter_mut().rev().find(|f| f.contains_key(a)) {
-                        frame.remove(a);
-                    } else {
-                        self.globals.remove(a);
-                        self.exported.remove(a);
+                    // Remove the innermost binding only (dynamic scope): the
+                    // outer variable shows again, with its attributes.
+                    match self.locals.iter_mut().rev().find_map(|f| f.remove(a)) {
+                        Some(l) if l.exported => {
+                            self.exported.insert(a.clone());
+                        }
+                        Some(_) => {
+                            self.exported.remove(a);
+                        }
+                        None => {
+                            self.globals.remove(a);
+                            self.exported.remove(a);
+                        }
                     }
                     if let Some(frame) = self.local_arrays.iter_mut().rev().find(|f| f.contains_key(a)) {
                         frame.remove(a);
@@ -3283,10 +3356,12 @@ impl Shell {
     /// after `--`) become the positional parameters.
     fn builtin_set(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
-            // Only valid names: the output must read back through eval.
-            let mut vars: Vec<(&String, &String)> = self.globals.iter().filter(|(k, _)| valid_name(k)).collect();
-            vars.sort();
-            let out: String = vars.iter().map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''"))).collect();
+            // Visible values (locals included); only valid names, so the
+            // output reads back through eval.
+            let mut names: Vec<&String> = self.globals.keys().chain(self.locals.iter().flat_map(|f| f.keys())).filter(|k| valid_name(k)).collect();
+            names.sort();
+            names.dedup();
+            let out: String = names.iter().filter_map(|k| Some(format!("{}={}\n", k, single_quote(&self.var(k)?)))).collect();
             self.write_out(io, out.as_bytes());
             return Flow::normal(0);
         }
@@ -3796,6 +3871,31 @@ fn valid_name(s: &str) -> bool {
         _ => return false,
     }
     chars.all(is_name_char)
+}
+
+/// Quote a value for `set` / `export -p` output the way dash does:
+/// `a'b` becomes `'a'"'"'b'`.
+fn single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    let mut rest = s;
+    loop {
+        let n = rest.find('\'').unwrap_or(rest.len());
+        out.push('\'');
+        out.push_str(&rest[..n]);
+        out.push('\'');
+        rest = &rest[n..];
+        if rest.is_empty() {
+            return out;
+        }
+        let n = rest.len() - rest.trim_start_matches('\'').len();
+        out.push('"');
+        out.push_str(&rest[..n]);
+        out.push('"');
+        rest = &rest[n..];
+        if rest.is_empty() {
+            return out;
+        }
+    }
 }
 
 fn is_assignment_word(w: &Word) -> bool {

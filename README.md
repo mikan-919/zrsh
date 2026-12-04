@@ -77,7 +77,7 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
   `${m.keys}` / `${m.values}` / `${m[$k]}`、メソッド
   `push` / `pop` / `set` / `insert` / `remove` / `has`、`collect <var>`
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
-  `return`, `break`, `continue`, `set`, `shift`, `export`, `readonly`,
+  `return`, `break`, `continue`, `set`, `shift`, `export`（`-p` / `-n`）, `readonly`（`-p`）,
   `local`, `unset`（`-f`）, `read`, `collect`, `test`（`-a` / `-o` / 括弧）, `[`, `eval`, `type`, `getopts`,
   `command`（`-p` / `-v` / `-V`）, `trap`, `umask`, `times`, `wait`, `ulimit`,
   `.`（PATH のみ探索）, `exec`（コマンド置換と、リダイレクトのみの永続化）, `alias` / `unalias`

@@ -751,3 +751,19 @@ fn strict_blocks_catch_failed_substitutions_and_ignore_sigpipe_stages() {
         "local false 1\necho 4\npipe-ok\npipefail 1\noutside []\n"
     );
 }
+
+#[test]
+fn local_attributes_end_with_the_function() {
+    let out = path("local-attrs");
+    let _ = fs::remove_file(&out);
+    let src = format!(
+        "V=global\n\
+         f() {{ local V=local; export V; readonly V; local U; echo \"${{U-unset}}\" >> {out}; }}; f\n\
+         export -p | grep -c ' V=' >> {out}\n\
+         V=new; echo $V >> {out}\n\
+         x=\"a'b\"; export x; export -p | grep ' x=' >> {out}\n\
+         export -n x; export -p | grep -c ' x=' >> {out}\n"
+    );
+    run(&src);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "unset\n0\nnew\nexport x='a'\"'\"'b'\n0\n");
+}
