@@ -231,6 +231,7 @@ extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn close(fd: i32) -> i32;
     fn raise(sig: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn dup2(old: i32, new: i32) -> i32;
     fn access(path: *const u8, mode: i32) -> i32;
     fn isatty(fd: i32) -> i32;
@@ -2907,6 +2908,7 @@ impl Shell {
             "umask" => self.builtin_umask(args, io),
             "times" => self.builtin_times(io),
             "wait" => self.builtin_wait(args, io),
+            "kill" => self.builtin_kill(args, io),
             "ulimit" => self.builtin_ulimit(args, io),
             _ => Flow::normal(0),
         }
@@ -3252,6 +3254,72 @@ impl Shell {
             };
             let pid = self.jobs.remove(idx);
             status = wait_stages(&mut [Stage::Forked(pid)])[0];
+        }
+        Flow::normal(status)
+    }
+
+    /// `kill [-s sig | -n num | -SIG | -NUM] pid...` and `kill -l [status...]`.
+    /// Job specs (`%n`) need job control and are rejected.
+    fn builtin_kill(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.first().is_some_and(|a| a == "-l") {
+            if args.len() == 1 {
+                let names: String = SIGNALS.iter().map(|(n, _)| format!("{}\n", n)).collect();
+                self.write_out(io, names.as_bytes());
+                return Flow::normal(0);
+            }
+            let mut status = 0;
+            for a in &args[1..] {
+                // A number is a signal or an exit status (128 + signal);
+                // a name is translated to its number.
+                let line = match a.parse::<i32>() {
+                    Ok(n) => {
+                        let n = if n > 128 { n - 128 } else { n };
+                        if n == 0 { Some("EXIT".to_string()) } else { SIGNALS.iter().find(|s| s.1 == n).map(|s| s.0.to_string()) }
+                    }
+                    Err(_) => normalize_signal(a).map(|name| signal_number(&name).unwrap_or(0).to_string()),
+                };
+                match line {
+                    Some(l) => self.write_out(io, format!("{}\n", l).as_bytes()),
+                    None => {
+                        self.error(&format!("kill: {}: invalid signal specification", a), io);
+                        status = 1;
+                    }
+                }
+            }
+            return Flow::normal(status);
+        }
+        let (spec, pids) = match args.first().map(String::as_str) {
+            Some("-s" | "-n") if args.len() > 1 => (Some(args[1].as_str()), &args[2..]),
+            Some("-s" | "-n") => (None, &args[1..]),
+            Some("--") => (Some("TERM"), &args[1..]),
+            Some(a) if a.starts_with('-') && a.len() > 1 => (Some(&a[1..]), &args[1..]),
+            _ => (Some("TERM"), args),
+        };
+        let (Some(spec), false) = (spec, pids.is_empty()) else {
+            self.error("kill: usage: kill [-s sigspec | -signum] pid... or kill -l [exit_status]", io);
+            return Flow::normal(2);
+        };
+        // Numbers pass through for signals without a name in the table;
+        // `EXIT` (or 0) is the null signal.
+        let sig = match spec.parse::<i32>() {
+            Ok(n) if (0..=64).contains(&n) => Some(n),
+            Ok(_) => None,
+            Err(_) => normalize_signal(spec).map(|name| signal_number(&name).unwrap_or(0)),
+        };
+        let Some(sig) = sig else {
+            self.error(&format!("kill: {}: invalid signal specification", spec), io);
+            return Flow::normal(1);
+        };
+        let mut status = 0;
+        for p in pids {
+            let err = match p.parse::<i32>() {
+                _ if p.starts_with('%') => format!("kill: {}: no job control", p),
+                Ok(pid) if unsafe { kill(pid, sig) } == 0 => continue,
+                Ok(_) => format!("kill: {}: {}", p, std::io::Error::last_os_error()),
+                Err(_) => format!("kill: {}: arguments must be process IDs", p),
+            };
+            self.error(&err, io);
+            status = 1;
         }
         Flow::normal(status)
     }
@@ -3968,7 +4036,7 @@ fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill"
     )
 }
 
