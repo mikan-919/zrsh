@@ -6,7 +6,7 @@ use zrsh::{parse, Shell};
 const USAGE: &str = "usage: zrsh [--profile] [--parse-only] [-aCefimnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args_os().map(|a| zrsh::bytes::from_os(&a)).collect();
     let mut shell = Shell::default();
     let mut profile = false;
     let mut parse_only = false;
@@ -99,16 +99,16 @@ fn main() {
             let script_args: Vec<String> = operands.collect();
             exit(shell.run_stdin(&script_args));
         }
-        let mut src = String::new();
-        if let Err(e) = std::io::stdin().read_to_string(&mut src) {
+        let mut src = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut src) {
             eprintln!("zrsh: cannot read stdin: {}", e);
             exit(1);
         }
-        (src, args[0].clone())
+        (zrsh::bytes::decode_vec(src), args[0].clone())
     } else {
         let file = operands.next().unwrap();
-        match std::fs::read_to_string(&file) {
-            Ok(s) => (s, file),
+        match std::fs::read(&*zrsh::bytes::os(&file)) {
+            Ok(s) => (zrsh::bytes::decode_vec(s), file),
             Err(e) => {
                 eprintln!("zrsh: cannot read {}: {}", file, e);
                 exit(if e.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 });

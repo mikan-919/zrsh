@@ -39,6 +39,7 @@ impl Hasher for Fnv {
         }
     }
 }
+use crate::bytes::{byte_char, char_byte, decode, decode_vec, encode, encode_into, from_os, normalize, os};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -172,7 +173,8 @@ impl Default for Shell {
     fn default() -> Self {
         // The environment is imported once; afterwards the shell's variables
         // are the only source, so `unset HOME` really unsets it.
-        let mut env: HashMap<String, String> = std::env::vars().collect();
+        let mut env: HashMap<String, String> =
+            std::env::vars_os().map(|(k, v)| (crate::bytes::from_os(&k), crate::bytes::from_os(&v))).collect();
         let exported: HashSet<String> = env.keys().cloned().collect();
         // POSIX startup variables, as dash sets them: IFS from the
         // environment is ignored, PATH gets a default, PPID is our parent.
@@ -846,7 +848,7 @@ impl Shell {
         }
         if let Some(env) = self.var("ENV") {
             let path = self.expand_here_doc(&env, io).unwrap_or(env);
-            if std::path::Path::new(&path).is_file() {
+            if std::path::Path::new(&*os(&path)).is_file() {
                 self.builtin(".", &[path], io);
             }
         }
@@ -871,7 +873,7 @@ impl Shell {
             }
         }
         if let Some(p) = prompt {
-            let _ = io::stderr().write_all(p.as_bytes());
+            let _ = io::stderr().write_all(&encode(p));
         }
         READING.store(true, std::sync::atomic::Ordering::SeqCst);
         let seekable = unsafe { lseek(0, 0, SEEK_CUR) } >= 0;
@@ -901,7 +903,7 @@ impl Shell {
             }
         };
         READING.store(false, std::sync::atomic::Ordering::SeqCst);
-        got.then(|| String::from_utf8_lossy(&line).into_owned())
+        got.then(|| decode_vec(line))
     }
 
     /// `alias [name[=value]...]`: define, or print as `name='value'`.
@@ -911,7 +913,7 @@ impl Shell {
             let mut names: Vec<&String> = self.aliases.keys().collect();
             names.sort();
             let out: String = names.iter().map(|n| format!("{}={}\n", n, quote(&self.aliases[*n]))).collect();
-            self.write_out(io, out.as_bytes());
+            self.write_str(io, &out);
             return Flow::normal(0);
         }
         let mut status = 0;
@@ -923,7 +925,7 @@ impl Shell {
                 None => match self.aliases.get(a) {
                     Some(v) => {
                         let line = format!("{}={}\n", a, quote(v));
-                        self.write_out(io, line.as_bytes());
+                        self.write_str(io, &line);
                     }
                     None => {
                         self.error(&format!("alias: {}: not found", a), io);
@@ -2212,7 +2214,7 @@ impl Shell {
             // `set -C`: `>` must not overwrite an existing regular file.
             if r.op == RedirectOp::Output
                 && self.opts.noclobber
-                && std::fs::metadata(&target).is_ok_and(|m| m.is_file())
+                && std::fs::metadata(&*os(&target)).is_ok_and(|m| m.is_file())
             {
                 self.error(&format!("{}: cannot overwrite existing file", target), io);
                 return Some(Flow::normal(1));
@@ -2223,10 +2225,10 @@ impl Shell {
                     .write(true)
                     .create(true)
                     .truncate(false)
-                    .open(&target)
+                    .open(&*os(&target))
                     .map(|f| set_fd(io, fd, f.into()))
                     .map_err(|e| format!("cannot open {}: {}", target, e)),
-                RedirectOp::Input => File::open(&target)
+                RedirectOp::Input => File::open(&*os(&target))
                     .map(|f| set_fd(io, fd, f.into()))
                     .map_err(|e| format!("cannot open {}: {}", target, e)),
                 RedirectOp::Output | RedirectOp::Clobber | RedirectOp::Append => OpenOptions::new()
@@ -2234,15 +2236,15 @@ impl Shell {
                     .create(true)
                     .append(r.op == RedirectOp::Append)
                     .truncate(r.op != RedirectOp::Append)
-                    .open(&target)
+                    .open(&*os(&target))
                     .map(|f| set_fd(io, fd, f.into()))
                     .map_err(|e| format!("cannot open {}: {}", target, e)),
                 RedirectOp::InputHereDoc if fd == 0 => {
-                    io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(target.into_bytes()))));
+                    io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(encode(&target).into_owned()))));
                     Ok(())
                 }
                 RedirectOp::InputHereDoc => {
-                    let data = RefCell::new(Cursor::new(target.into_bytes()));
+                    let data = RefCell::new(Cursor::new(encode(&target).into_owned()));
                     bytes_file(&data).map(|f| set_fd(io, fd, f.into()))
                 }
                 RedirectOp::DuplicateOut | RedirectOp::DuplicateIn => dup_fd(fd, &target, io),
@@ -2268,8 +2270,8 @@ impl Shell {
             // shell script by a new shell.
             Err(e) if e.raw_os_error() == Some(ENOEXEC) => {
                 let exe = std::env::current_exe().map_err(|e| (e.to_string(), 126))?;
-                let path = cmd.get_program().to_string_lossy().into_owned();
-                let mut script = vec![exe.to_string_lossy().into_owned(), path];
+                let path = from_os(cmd.get_program());
+                let mut script = vec![from_os(exe.as_os_str()), path];
                 script.extend_from_slice(&words[1..]);
                 self.external_command(&script, assignments, io, false).map_err(|e| (e, 126))?.spawn()
             }
@@ -2360,22 +2362,22 @@ impl Shell {
             };
             find_on_path(&words[0], &path).ok_or_else(|| "not found".to_string())?
         };
-        let mut cmd = Command::new(&program);
-        cmd.arg0(&words[0]);
+        let mut cmd = Command::new(&*os(&program));
+        cmd.arg0(&*os(&words[0]));
         // Children see exactly the exported variables.
         cmd.env_clear();
         if default_path {
             cmd.env("PATH", DEFAULT_COMMAND_PATH);
         }
-        cmd.args(&words[1..]);
+        cmd.args(words[1..].iter().map(|w| os(w)));
         for (k, v) in self.env_vars() {
             if default_path && k == "PATH" {
                 continue;
             }
-            cmd.env(k, v);
+            cmd.env(&*os(&k), &*os(&v));
         }
         for (k, v) in assignments {
-            cmd.env(k, v);
+            cmd.env(&*os(&k), &*os(&v));
         }
         match &io.stdin {
             InputStream::Inherit => cmd.stdin(Stdio::inherit()),
@@ -2797,19 +2799,19 @@ impl Shell {
         // Scalar contexts (assignments, redirect targets, here-docs, `${x:-w}`)
         // get neither field splitting nor pathname expansion.
         if scalar {
-            return Ok(vec![pieces_text(&pieces)]);
+            return Ok(vec![normalize(pieces_text(&pieces))]);
         }
         let ifs = if scalar { String::new() } else { self.var("IFS").unwrap_or_else(|| " \t\n".into()) };
         let fields = split_fields(&pieces, &ifs);
         if scalar || self.opts.noglob || quoted == QuoteKind::Single {
-            return Ok(fields.into_iter().map(|f| f.text).collect());
+            return Ok(fields.into_iter().map(|f| normalize(f.text)).collect());
         }
         let mut out = Vec::new();
         for f in fields {
             // No match leaves the word as it was.
-            let matches = if f.glob && contains_glob(&f.pattern) { glob_expand(&f.pattern) } else { Vec::new() };
+            let matches = if f.glob && contains_glob(&f.pattern) { glob_expand(&normalize(f.pattern)) } else { Vec::new() };
             if matches.is_empty() {
-                out.push(f.text);
+                out.push(normalize(f.text));
             } else {
                 out.extend(matches);
             }
@@ -3163,7 +3165,7 @@ impl Shell {
         if self.strict && flow.status != 0 && self.subst_failure.is_none() {
             self.subst_failure = Some((src.trim().to_string(), flow.status));
         }
-        let mut out = String::from_utf8_lossy(&buf.borrow()).into_owned();
+        let mut out = decode_vec(std::mem::take(&mut *buf.borrow_mut()));
         while out.ends_with('\n') {
             out.pop();
         }
@@ -3189,7 +3191,7 @@ impl Shell {
                         out.push(b' ');
                     }
                     if !a.contains('\\') {
-                        out.extend_from_slice(a.as_bytes());
+                        encode_into(a, &mut out);
                     } else if echo_escapes(a, &mut out) {
                         newline = false; // `\c`
                         break;
@@ -3228,12 +3230,12 @@ impl Shell {
             "unalias" => self.builtin_unalias(args, io),
             "pwd" => {
                 let dir = if args.iter().any(|a| a == "-P") {
-                    std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                    std::env::current_dir().map(|p| from_os(p.as_os_str())).unwrap_or_default()
                 } else {
                     self.logical_pwd()
                 };
                 let line = format!("{}\n", dir);
-                self.write_out(io, line.as_bytes());
+                self.write_str(io, &line);
                 Flow::normal(0)
             }
             "exit" | "return" => {
@@ -3310,7 +3312,7 @@ impl Shell {
                             None => out.push_str(&format!("{} {}\n", name, k)),
                         }
                     }
-                    self.write_out(io, out.as_bytes());
+                    self.write_str(io, &out);
                     return Flow::normal(0);
                 }
                 for a in names {
@@ -3432,11 +3434,11 @@ impl Shell {
                     Some(file.clone())
                 } else {
                     self.var("PATH").unwrap_or_default().split(':').find_map(|dir| {
-                        let p = std::path::Path::new(if dir.is_empty() { "." } else { dir }).join(file);
-                        p.is_file().then(|| p.to_string_lossy().into_owned())
+                        let p = std::path::Path::new(&*os(if dir.is_empty() { "." } else { dir })).join(&*os(file));
+                        p.is_file().then(|| from_os(p.as_os_str()))
                     })
                 };
-                let src = match path.map(std::fs::read_to_string) {
+                let src = match path.map(|p| std::fs::read(&*os(&p)).map(crate::bytes::decode_vec)) {
                     Some(Ok(src)) => src,
                     _ => {
                         // Special builtin error: a non-interactive shell exits.
@@ -3472,7 +3474,7 @@ impl Shell {
                         status = 1;
                         continue;
                     };
-                    self.write_out(io, format!("{} is {}\n", a, kind).as_bytes());
+                    self.write_str(io, &format!("{} is {}\n", a, kind));
                 }
                 Flow::normal(status)
             }
@@ -3533,7 +3535,7 @@ impl Shell {
                     } else {
                         format!("{}\n", text)
                     };
-                    self.write_out(io, line.as_bytes());
+                    self.write_str(io, &line);
                 }
                 None => status = 1,
             }
@@ -3557,7 +3559,7 @@ impl Shell {
             for name in names {
                 let action = self.traps.get(&name).and_then(|v| v.clone()).unwrap_or_default();
                 let escaped = action.replace('\'', "'\\''");
-                self.write_out(io, format!("trap -- '{}' {}\n", escaped, name).as_bytes());
+                self.write_str(io, &format!("trap -- '{}' {}\n", escaped, name));
             }
             return Flow::normal(0);
         }
@@ -3664,7 +3666,7 @@ impl Shell {
             if let Some(cdpath) = self.var("CDPATH") {
                 for entry in cdpath.split(':') {
                     let candidate = if entry.is_empty() { dir.clone() } else { format!("{}/{}", entry.trim_end_matches('/'), dir) };
-                    if std::path::Path::new(&candidate).is_dir() {
+                    if std::path::Path::new(&*os(&candidate)).is_dir() {
                         print |= !entry.is_empty();
                         dir = candidate;
                         break;
@@ -3675,20 +3677,20 @@ impl Shell {
         let old = self.logical_pwd();
         let logical = if dir.starts_with('/') { normalize_path(&dir) } else { normalize_path(&format!("{}/{}", old, dir)) };
         let ok = if physical {
-            std::env::set_current_dir(&dir)
+            std::env::set_current_dir(&*os(&dir))
         } else {
-            std::env::set_current_dir(&logical).or_else(|_| std::env::set_current_dir(&dir))
+            std::env::set_current_dir(&*os(&logical)).or_else(|_| std::env::set_current_dir(&*os(&dir)))
         };
         if let Err(e) = ok {
             self.error(&format!("cd: {}: {}", dir, e), io);
             return Flow::normal(1);
         }
-        let physical_now = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let physical_now = std::env::current_dir().map(|p| from_os(p.as_os_str())).unwrap_or_default();
         let new = if physical || !same_dir(&logical, ".") { physical_now } else { logical };
         self.set_var("OLDPWD", old);
         self.set_var("PWD", new.clone());
         if print {
-            self.write_out(io, format!("{}\n", new).as_bytes());
+            self.write_str(io, &format!("{}\n", new));
         }
         Flow::normal(0)
     }
@@ -3697,7 +3699,7 @@ impl Shell {
     fn logical_pwd(&self) -> String {
         match self.var("PWD") {
             Some(p) if p.starts_with('/') && same_dir(&p, ".") => p,
-            _ => std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => std::env::current_dir().map(|p| from_os(p.as_os_str())).unwrap_or_default(),
         }
     }
 
@@ -3802,7 +3804,7 @@ impl Shell {
             } else {
                 format!("{:04o}\n", old)
             };
-            self.write_out(io, out.as_bytes());
+            self.write_str(io, &out);
             return Flow::normal(0);
         };
         let new = if !spec.is_empty() && spec.chars().all(|c| c.is_digit(8)) {
@@ -3832,7 +3834,7 @@ impl Shell {
             "{:.2} {:.2}\n{:.2} {:.2}\n",
             secs(buf.utime), secs(buf.stime), secs(buf.cutime), secs(buf.cstime)
         );
-        self.write_out(io, line.as_bytes());
+        self.write_str(io, &line);
         Flow::normal(0)
     }
 
@@ -3968,7 +3970,7 @@ impl Shell {
             }
         }
         self.jobs.retain(|j| !matches!(j.state(), JobState::Done(_)));
-        let _ = io::stderr().write_all(out.as_bytes());
+        let _ = io::stderr().write_all(&encode(&out));
     }
 
     /// Resolve a job ID (POSIX XCU 3 "Job Control Job ID") to a table index.
@@ -4067,7 +4069,7 @@ impl Shell {
             }
             self.jobs[k].changed = false;
         }
-        self.write_out(io, out.as_bytes());
+        self.write_str(io, &out);
         let reported: Vec<usize> = selected.iter().filter(|&&k| matches!(self.jobs[k].state(), JobState::Done(_))).map(|&k| self.jobs[k].id).collect();
         self.jobs.retain(|j| !reported.contains(&j.id));
         Flow::normal(status)
@@ -4109,10 +4111,10 @@ impl Shell {
             let (id, pgid, cmd) = (self.jobs[k].id, self.jobs[k].pgid, self.jobs[k].cmd.clone());
             if name == "bg" {
                 self.continue_job(k);
-                self.write_out(io, format!("[{}] {}\n", id, cmd).as_bytes());
+                self.write_str(io, &format!("[{}] {}\n", id, cmd));
                 continue;
             }
-            self.write_out(io, format!("{}\n", cmd).as_bytes());
+            self.write_str(io, &format!("{}\n", cmd));
             // The shell ignores SIGTTOU (`sync_monitor`), so it can take the
             // terminal back after the job.
             let tty = self.tty_fd;
@@ -4137,7 +4139,7 @@ impl Shell {
         if args.first().is_some_and(|a| a == "-l") {
             if args.len() == 1 {
                 let names: String = SIGNALS.iter().map(|(n, _)| format!("{}\n", n)).collect();
-                self.write_out(io, names.as_bytes());
+                self.write_str(io, &names);
                 return Flow::normal(0);
             }
             let mut status = 0;
@@ -4153,7 +4155,7 @@ impl Shell {
                 };
                 match line {
                     Some(l) => {
-                        self.write_out(io, format!("{}\n", l).as_bytes());
+                        self.write_str(io, &format!("{}\n", l));
                     }
                     None => {
                         self.error(&format!("kill: {}: invalid signal specification", a), io);
@@ -4267,7 +4269,7 @@ impl Shell {
                     return Flow::normal(1);
                 }
                 let v = if hard { r.max } else { r.cur };
-                self.write_out(io, format!("{}: {}\n", desc, show(v, *scale)).as_bytes());
+                self.write_str(io, &format!("{}: {}\n", desc, show(v, *scale)));
             }
             return Flow::normal(0);
         }
@@ -4280,7 +4282,7 @@ impl Shell {
         }
         let Some(v) = value else {
             let current = if hard { r.max } else { r.cur };
-            self.write_out(io, format!("{}\n", show(current, scale)).as_bytes());
+            self.write_str(io, &format!("{}\n", show(current, scale)));
             return Flow::normal(0);
         };
         let new = match v.as_str() {
@@ -4318,7 +4320,7 @@ impl Shell {
             names.sort();
             names.dedup();
             let out: String = names.iter().filter_map(|k| Some(format!("{}={}\n", k, single_quote(&self.var(k)?)))).collect();
-            self.write_out(io, out.as_bytes());
+            self.write_str(io, &out);
             return Flow::normal(0);
         }
         let mut i = 0;
@@ -4410,7 +4412,7 @@ impl Shell {
                 out.push_str(&format!("set {}o {}\n", if on { '-' } else { '+' }, name));
             }
         }
-        self.write_out(io, out.as_bytes());
+        self.write_str(io, &out);
     }
 
     /// `$-`: the single-letter options that are on.
@@ -4457,7 +4459,7 @@ impl Shell {
         }
         let mut values: Vec<String> = buf
             .split(|&b| b == 0)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .map(decode)
             .collect();
         if buf.ends_with(&[0]) {
             values.pop();
@@ -4511,6 +4513,9 @@ impl Shell {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Flow::normal(2),
             }
+            if byte[0] == 0 {
+                continue; // shell strings hold no NUL (bash drops it too)
+            }
             if escape {
                 escape = false;
                 if byte[0] == b'\n' {
@@ -4527,11 +4532,11 @@ impl Shell {
         }
         // Decode UTF-8 while keeping the escaped flags.
         let text: Vec<u8> = bytes.iter().map(|(b, _)| *b).collect();
-        let decoded = String::from_utf8_lossy(&text);
+        let decoded = decode(&text);
         let mut flags = bytes.iter().map(|(_, e)| *e);
         for c in decoded.chars() {
             let escaped = flags.next().unwrap_or(false);
-            for _ in 1..c.len_utf8() {
+            for _ in 1..if char_byte(c).is_some() { 1 } else { c.len_utf8() } {
                 flags.next();
             }
             line.push((c, escaped));
@@ -4595,22 +4600,28 @@ impl Shell {
         res.is_ok()
     }
 
+    /// `write_out` for a shell string (escaped bytes written as bytes).
+    fn write_str(&self, io: &Io, s: &str) -> bool {
+        self.write_out(io, &encode(s))
+    }
+
     fn error(&self, msg: &str, io: &Io) {
         self.write_err(io, &format!("zrsh: {}\n", msg));
     }
 
     fn write_err(&self, io: &Io, line: &str) {
+        let line = encode(line);
         match &io.stderr {
             OutputStream::Inherit => {
-                let _ = io::stderr().write_all(line.as_bytes());
+                let _ = io::stderr().write_all(&line);
             }
             OutputStream::File(f) => {
-                let _ = (&*f).write_all(line.as_bytes());
+                let _ = (&*f).write_all(&line);
             }
             OutputStream::Pipe(s) => {
-                let _ = (&*s).write_all(line.as_bytes());
+                let _ = (&*s).write_all(&line);
             }
-            OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(line.as_bytes()),
+            OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(&line),
         }
     }
 }
@@ -4871,20 +4882,20 @@ fn assignment_parts(w: &Word) -> Result<(String, String), String> {
 fn find_on_path(name: &str, path: &str) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     if name.contains('/') {
-        let p = std::path::Path::new(name);
-        let executable = std::fs::metadata(p)
+        let p = os(name);
+        let executable = std::fs::metadata(&*p)
             .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false);
         return executable.then(|| name.to_string());
     }
     for dir in path.split(':') {
         let dir = if dir.is_empty() { "." } else { dir };
-        let candidate = std::path::Path::new(dir).join(name);
+        let candidate = std::path::Path::new(&*os(dir)).join(&*os(name));
         let executable = std::fs::metadata(&candidate)
             .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false);
         if executable {
-            return Some(candidate.to_string_lossy().into_owned());
+            return Some(from_os(candidate.as_os_str()));
         }
     }
     None
@@ -4965,7 +4976,7 @@ fn unquoted_is(raw: &str, name: &str) -> bool {
 /// are octal bytes (mod 256), unknown escapes stay as written. Returns
 /// true at `\c`, which ends all output.
 fn echo_escapes(s: &str, out: &mut Vec<u8>) -> bool {
-    let b = s.as_bytes();
+    let b = encode(s);
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -5082,7 +5093,7 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
                 continue;
             }
             if chars[i] != '%' {
-                out.extend_from_slice(chars[i].encode_utf8(&mut [0; 4]).as_bytes());
+                crate::bytes::push_char(&mut out, chars[i]);
                 i += 1;
                 continue;
             }
@@ -5127,14 +5138,14 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
             let arg = arg.map(String::as_str).unwrap_or("");
             let cut = |b: &[u8]| b[..b.len().min(precision.unwrap_or(usize::MAX))].to_vec();
             let body: Vec<u8> = match conv {
-                's' => cut(arg.as_bytes()),
+                's' => cut(&encode(arg)),
                 // %b takes the echo escapes (\0ddd and \ddd); `\c` ends all output.
                 'b' => {
                     let mut text = Vec::new();
                     stop = echo_escapes(arg, &mut text);
                     cut(&text)
                 }
-                'c' => arg.as_bytes().first().map(|&b| vec![b]).unwrap_or_default(),
+                'c' => encode(arg).first().map(|&b| vec![b]).unwrap_or_default(),
                 'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
                     let (v, ok) = printf_int(arg);
                     let signed = matches!(conv, 'd' | 'i');
@@ -5494,7 +5505,7 @@ fn eval_node(node: &Node, path: &str) -> bool {
         Node::And(a, b) => eval_node(a, path) && eval_node(b, path),
         Node::Or(a, b) => eval_node(a, path) || eval_node(b, path),
         Node::Atom(cond) => {
-            let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+            let Ok(meta) = std::fs::symlink_metadata(&*os(path)) else { return false };
             let ft = meta.file_type();
             match cond {
                 Cond::File => ft.is_file() && !ft.is_symlink(),
@@ -5505,7 +5516,7 @@ fn eval_node(node: &Node, path: &str) -> bool {
                 Cond::Socket => ft.is_socket(),
                 Cond::Empty => {
                     if ft.is_dir() {
-                        std::fs::read_dir(path).map(|mut d| d.next().is_none()).unwrap_or(false)
+                        std::fs::read_dir(&*os(path)).map(|mut d| d.next().is_none()).unwrap_or(false)
                     } else {
                         meta.len() == 0
                     }
@@ -5537,9 +5548,9 @@ fn glob_candidates(pattern: &str, dotfiles: bool) -> Vec<String> {
         None => ("", pattern),
     };
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
+    if let Ok(entries) = std::fs::read_dir(&*os(if dir.is_empty() { "." } else { dir })) {
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = from_os(&entry.file_name());
             if name == "." || name == ".." {
                 continue;
             }
@@ -5636,14 +5647,14 @@ fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, String> {
             let ord = match key {
                 'n' => a.cmp(b),
                 's' => {
-                    let sa = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
-                    let sb = std::fs::metadata(b).map(|m| m.len()).unwrap_or(0);
+                    let sa = std::fs::metadata(&*os(a)).map(|m| m.len()).unwrap_or(0);
+                    let sb = std::fs::metadata(&*os(b)).map(|m| m.len()).unwrap_or(0);
                     sa.cmp(&sb)
                 }
                 _ => {
                     // sort age: newest first; -age: oldest first.
-                    let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
-                    let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+                    let ma = std::fs::metadata(&*os(a)).and_then(|m| m.modified()).ok();
+                    let mb = std::fs::metadata(&*os(b)).and_then(|m| m.modified()).ok();
                     mb.cmp(&ma)
                 }
             };
@@ -5695,23 +5706,23 @@ fn glob_expand(pattern: &str) -> Vec<String> {
         for base in &paths {
             if !contains_glob(comp) {
                 let path = format!("{}{}", base, unescape_glob(comp));
-                if last || std::path::Path::new(&path).is_dir() {
+                if last || std::path::Path::new(&*os(&path)).is_dir() {
                     next.push(path);
                 }
                 continue;
             }
             let dir = if base.is_empty() { "." } else { base.as_str() };
-            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&*os(dir)) else { continue };
             let mut names: Vec<String> = entries
                 .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .map(|e| from_os(&e.file_name()))
                 .filter(|n| !n.starts_with('.') || comp.starts_with('.') || comp.starts_with("\\."))
                 .filter(|n| glob_match(comp, n))
                 .collect();
             names.sort();
             for n in names {
                 let path = format!("{}{}", base, n);
-                if last || std::path::Path::new(&path).is_dir() {
+                if last || std::path::Path::new(&*os(&path)).is_dir() {
                     next.push(path);
                 }
             }
@@ -5904,10 +5915,10 @@ fn is_test_binary(op: &str) -> bool {
 }
 
 fn test_unary(op: &str, x: &str) -> Result<bool, String> {
-    let meta = || std::fs::metadata(x).ok();
+    let meta = || std::fs::metadata(&*os(x)).ok();
     let mode = || meta().map_or(0, |m| m.mode());
     let can = |how: i32| {
-        let Ok(path) = std::ffi::CString::new(x) else { return false };
+        let Ok(path) = std::ffi::CString::new(encode(x)) else { return false };
         unsafe { access(path.as_ptr() as *const u8, how) == 0 }
     };
     Ok(match op {
@@ -5920,7 +5931,7 @@ fn test_unary(op: &str, x: &str) -> Result<bool, String> {
         "-c" => meta().is_some_and(|m| m.file_type().is_char_device()),
         "-p" => meta().is_some_and(|m| m.file_type().is_fifo()),
         "-S" => meta().is_some_and(|m| m.file_type().is_socket()),
-        "-h" | "-L" => std::fs::symlink_metadata(x).is_ok_and(|m| m.file_type().is_symlink()),
+        "-h" | "-L" => std::fs::symlink_metadata(&*os(x)).is_ok_and(|m| m.file_type().is_symlink()),
         "-s" => meta().is_some_and(|m| m.len() > 0),
         "-g" => mode() & 0o2000 != 0,
         "-u" => mode() & 0o4000 != 0,
@@ -5937,12 +5948,12 @@ fn test_unary(op: &str, x: &str) -> Result<bool, String> {
 
 fn test_binary(x: &str, op: &str, y: &str) -> Result<bool, String> {
     let int = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("{}: integer expression expected", s));
-    let mtime = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mtime = |p: &str| std::fs::metadata(&*os(p)).and_then(|m| m.modified()).ok();
     Ok(match op {
         "=" => x == y,
         "!=" => x != y,
-        "<" => x < y,
-        ">" => x > y,
+        "<" => encode(x) < encode(y),
+        ">" => encode(x) > encode(y),
         "-eq" => int(x)? == int(y)?,
         "-ne" => int(x)? != int(y)?,
         "-lt" => int(x)? < int(y)?,
@@ -5959,7 +5970,7 @@ fn test_binary(x: &str, op: &str, y: &str) -> Result<bool, String> {
             (None, Some(_)) => true,
             _ => false,
         },
-        "-ef" => match (std::fs::metadata(x), std::fs::metadata(y)) {
+        "-ef" => match (std::fs::metadata(&*os(x)), std::fs::metadata(&*os(y))) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
         },
@@ -6284,7 +6295,7 @@ fn normalize_path(path: &str) -> String {
 }
 
 fn same_dir(a: &str, b: &str) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
+    match (std::fs::metadata(&*os(a)), std::fs::metadata(&*os(b))) {
         (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
         _ => false,
     }
@@ -6325,6 +6336,13 @@ fn dollar_single_quote(chars: &[char], start: usize) -> (String, usize) {
     let radix_char = |digits: &[char], radix: u32| {
         u32::from_str_radix(&digits.iter().collect::<String>(), radix).ok().and_then(char::from_u32)
     };
+    // `\ooo` and `\xHH` are bytes; `\u` and `\U` are characters.
+    let radix_byte = |digits: &[char], radix: u32| {
+        u32::from_str_radix(&digits.iter().collect::<String>(), radix).ok().map(|v| match v as u8 {
+            b @ 0..0x80 => b as char,
+            b => byte_char(b),
+        })
+    };
     while i < chars.len() && chars[i] != '\'' {
         if chars[i] != '\\' || i + 1 >= chars.len() {
             out.push(chars[i]);
@@ -6351,12 +6369,12 @@ fn dollar_single_quote(chars: &[char], start: usize) -> (String, usize) {
             'v' => out.push('\x0b'),
             '0'..='7' => {
                 let end = take(i - 1, 3, |c| c.is_digit(8));
-                out.extend(radix_char(&chars[i - 1..end], 8));
+                out.extend(radix_byte(&chars[i - 1..end], 8));
                 i = end;
             }
             'x' => {
                 let end = take(i, 2, |c| c.is_ascii_hexdigit());
-                out.extend(radix_char(&chars[i..end], 16));
+                out.extend(radix_byte(&chars[i..end], 16));
                 i = end;
             }
             'u' | 'U' => {
@@ -6371,7 +6389,7 @@ fn dollar_single_quote(chars: &[char], start: usize) -> (String, usize) {
             other => out.push(other), // \\ \' \" and anything else
         }
     }
-    (out, (i + 1).min(chars.len()))
+    (normalize(out), (i + 1).min(chars.len()))
 }
 
 /// Text of expanded pieces with no splitting (positional elements joined

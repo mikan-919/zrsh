@@ -1,0 +1,14 @@
+ ff
+ ff 0a
+ 61 ff 62 7c fe 7c ff 0a
+ c3 a9
+joined-equal
+one-char
+ fe 62 61 ff
+ 61 ff 62
+2 u v
+ 66 ff
+file-found
+ ff
+ ff
+status=0
