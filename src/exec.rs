@@ -44,7 +44,7 @@ use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -65,6 +65,8 @@ pub struct Options {
     pub monitor: bool,
     /// Commands come from standard input (`zrsh -s`); only shows in `$-`.
     pub stdin: bool,
+    /// `zrsh -i`, or no operands with stdin and stderr on a terminal.
+    pub interactive: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -124,8 +126,23 @@ pub struct Shell {
     /// Asynchronous lists not yet waited for or reported, oldest first; a
     /// job that stops moves to the end (it becomes the current job).
     jobs: Vec<Job>,
-    /// SIGTTOU/SIGTTIN/SIGTSTP are ignored (monitor mode on a terminal).
+    /// SIGTTOU/SIGTTIN are ignored (monitor mode on a terminal).
     job_sigs: bool,
+    /// SIGTSTP is caught to refuse Ctrl-Z (monitor mode).
+    tstp_caught: bool,
+    /// Close-on-exec copy of the controlling terminal (fd 0), or -1.
+    tty_fd: i32,
+    /// A forked subshell: no job control of its own (POSIX 2.11).
+    subshell: bool,
+    /// Nesting of statement lists; 1 is the top level of the input, where
+    /// foreground commands become jobs under `set -m`.
+    depth: usize,
+    /// While a job's processes start: its process group (0 until the first
+    /// process leads one) and whether it gets the terminal.
+    job_pg: Option<(i32, bool)>,
+    /// The `Exit` flow in flight comes from an error, not `exit`: an
+    /// interactive shell returns to the prompt instead.
+    error_exit: bool,
     /// Number of enclosing loops being executed.
     loop_depth: usize,
     last_bg_pid: Option<i32>,
@@ -175,6 +192,12 @@ impl Default for Shell {
             aliases: std::collections::HashMap::new(),
             jobs: Vec::new(),
             job_sigs: false,
+            tstp_caught: false,
+            tty_fd: -1,
+            subshell: false,
+            depth: 0,
+            job_pg: None,
+            error_exit: false,
             loop_depth: 0,
             last_bg_pid: None,
             last_subst_status: None,
@@ -246,17 +269,49 @@ extern "C" {
     fn setpgid(pid: i32, pgid: i32) -> i32;
     fn getpgrp() -> i32;
     fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+    fn siginterrupt(sig: i32, flag: i32) -> i32;
+    fn geteuid() -> u32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    #[link_name = "write"]
+    fn sys_write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
 }
 
-/// One asynchronous list. A pipeline is one process (a forked subshell), so
-/// `pid` is the whole job; `pgid` is 0 unless it was started under `set -m`.
+/// One job: an asynchronous list, or a foreground one that stopped. Every
+/// process is tracked (pid 0 for a stage that ran inside the shell); `pgid`
+/// is 0 unless it was started under `set -m`.
 #[derive(Clone)]
 struct Job {
     id: usize,
-    pid: i32,
+    procs: Vec<(i32, JobState)>,
     pgid: i32,
     cmd: String,
-    state: JobState,
+    /// `set -o pipefail` when it started: which stage's status is the job's.
+    pipefail: bool,
+    /// State changed since it was last reported.
+    changed: bool,
+}
+
+impl Job {
+    /// Stopped when any process is, done when all are; then the status is the
+    /// last stage's, or with pipefail the rightmost failing one's.
+    fn state(&self) -> JobState {
+        if self.procs.iter().any(|p| p.1 == JobState::Stopped) {
+            return JobState::Stopped;
+        }
+        let mut raws = Vec::with_capacity(self.procs.len());
+        for p in &self.procs {
+            match p.1 {
+                JobState::Done(raw) => raws.push(raw),
+                _ => return JobState::Running,
+            }
+        }
+        let last = raws.last().copied().unwrap_or(0);
+        JobState::Done(if self.pipefail { raws.iter().rev().copied().find(|&r| r != 0).unwrap_or(0) } else { last })
+    }
+
+    fn pids(&self) -> impl Iterator<Item = i32> + '_ {
+        self.procs.iter().map(|p| p.0).filter(|&p| p > 0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -294,8 +349,14 @@ const RLIMIT_MEMLOCK: i32 = 8;
 const RLIMIT_AS: i32 = 9;
 const RLIM_INFINITY: u64 = u64::MAX;
 const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
+const SEEK_CUR: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
+const SIGTERM: i32 = 15;
+const EINTR: i32 = 4;
 const SIGPIPE: i32 = 13;
 const SIGCONT: i32 = 18;
+const SIGSTOP: i32 = 19;
 const SIGTSTP: i32 = 20;
 const SIGTTIN: i32 = 21;
 const SIGTTOU: i32 = 22;
@@ -309,11 +370,25 @@ const MFD_CLOEXEC: u32 = 1;
 const F_SETFD: i32 = 2;
 const F_DUPFD_CLOEXEC: i32 = 1030;
 
+/// A new process's place in job control (see `spawn_pg`).
+#[derive(Clone, Copy)]
+enum Pg {
+    /// No job control.
+    Off,
+    /// Part of something running in the shell: it stays in the shell's
+    /// process group and ignores Ctrl-Z, which the shell refuses (spec §2).
+    Refuse,
+    /// A job's process: (process group, 0 for a new one; gets the terminal).
+    Job(i32, bool),
+}
+
 /// A started pipeline stage, waited on once every stage is running.
+
+#[derive(Clone, Copy)]
 enum Stage {
+    /// Ran inside the shell, with this status.
     Done(i32),
-    Child(Child),
-    Forked(i32),
+    Pid(i32),
 }
 
 #[derive(Clone, Copy)]
@@ -326,22 +401,39 @@ enum StageKind {
     Fork,
 }
 
-fn wait_stages(stages: &mut [Stage]) -> Vec<i32> {
-    stages
-        .iter_mut()
-        .map(|s| match s {
-            Stage::Done(status) => *status,
-            Stage::Child(c) => c.wait().map(|s| exit_code(s.code(), s.signal())).unwrap_or(1),
-            Stage::Forked(pid) => {
-                let mut raw = 0;
-                if unsafe { waitpid(*pid, &mut raw, 0) } < 0 {
-                    return 1;
-                }
-                wait_status(raw)
-            }
-        })
-        .collect()
+/// `waitpid`, retried when a signal interrupts it. `None` when there is no
+/// such child (ECHILD).
+fn wait_pid(pid: i32, flags: i32) -> Option<i32> {
+    let mut raw = 0;
+    loop {
+        if unsafe { waitpid(pid, &mut raw, flags) } >= 0 {
+            return Some(raw);
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+            return None;
+        }
+    }
 }
+
+/// Ctrl-C in an interactive shell: the handler sets it; the input line or
+/// the running command line is then abandoned (status 130).
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The shell is reading input, so a Ctrl-Z has nothing to refuse.
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_sigint(_: i32) {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Spec §2: what runs inside the shell process cannot be suspended.
+extern "C" fn on_sigtstp(_: i32) {
+    if !READING.load(std::sync::atomic::Ordering::SeqCst) {
+        let msg = "\nzrsh: 中断できません（Ctrl-Cで中止）\n";
+        let msg = if unsafe { isatty(2) } == 1 { msg } else { &msg[1..] };
+        unsafe { sys_write(2, msg.as_ptr().cast(), msg.len()) };
+    }
+}
+
 
 
 /// Unbuffered read from the shell's fd 0. `io::stdin()` buffers, which would
@@ -584,7 +676,7 @@ impl Shell {
         let (tokens, lines) = crate::parser::token_lines(src, first_line);
         if let Some(crate::parser::Tok::Error(msg)) = tokens.iter().find(|t| matches!(t, crate::parser::Tok::Error(_))) {
             self.error(&format!("parse error: {}", msg), io);
-            return Flow { kind: FlowKind::Exit, status: 2 };
+            return self.fatal(2);
         }
         let mut parser = crate::parser::Parser::new(tokens, lines);
         let mut flow = Flow::normal(self.status);
@@ -600,7 +692,7 @@ impl Shell {
                 }
                 Err(e) => {
                     self.error(&format!("parse error: {}", e.message), io);
-                    return Flow { kind: FlowKind::Exit, status: 2 };
+                    return self.fatal(2);
                 }
             }
         }
@@ -619,6 +711,155 @@ impl Shell {
             _ => self.status,
         };
         self.run_exit_trap(status, &io)
+    }
+
+    /// Run commands from standard input: an interactive session or a script
+    /// (`zrsh -s`, `zrsh < file`). Input is read a line at a time, and only up
+    /// to the end of the next complete command, so the commands can read the
+    /// rest of stdin (POSIX "Input Files").
+    pub fn run_stdin(&mut self, script_args: &[String]) -> i32 {
+        self.positional = script_args.to_vec();
+        let io = Io::default();
+        let interactive = self.opts.interactive;
+        let saved_pgrp = unsafe { getpgrp() };
+        if interactive {
+            self.start_interactive(&io);
+        }
+        let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+        let mut buf = String::new();
+        let mut first_line = 1;
+        let mut warned = false;
+        let status = loop {
+            let prompt = match (interactive, buf.is_empty()) {
+                (false, _) => None,
+                (true, true) => {
+                    self.notify_jobs();
+                    Some(self.prompt("PS1"))
+                }
+                (true, false) => Some(self.prompt("PS2")),
+            };
+            let line = self.read_line(prompt.as_deref());
+            if interactive && INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let _ = io::stderr().write_all(b"\n"); // Ctrl-C drops the line being typed
+                buf.clear();
+                self.status = 130;
+                continue;
+            }
+            match line {
+                Some(line) => {
+                    buf.push_str(&line);
+                    if crate::parser::needs_more(&buf, &self.aliases) {
+                        continue;
+                    }
+                }
+                None if buf.is_empty() => {
+                    self.reap_jobs();
+                    if interactive && !warned && self.jobs.iter().any(|j| j.state() == JobState::Stopped) {
+                        eprintln!("zrsh: 停止中のジョブがあります");
+                        warned = true;
+                        continue;
+                    }
+                    break self.status;
+                }
+                None => {} // unfinished at end of input: run it for the syntax error
+            }
+            warned = false;
+            self.error_exit = false;
+            let flow = self.run_source(&buf, first_line, &io, &mut ctx);
+            first_line += buf.matches('\n').count() as u32;
+            buf.clear();
+            match flow.kind {
+                FlowKind::Normal => {}
+                // An error, an uncaught `{ }` failure or a stray `return`
+                // ends a script; an interactive shell prompts again.
+                FlowKind::Exit if !(interactive && self.error_exit) => break flow.status,
+                _ if interactive => self.status = flow.status,
+                _ => break self.status,
+            }
+        };
+        if self.tty_fd >= 0 && saved_pgrp != unsafe { getpgrp() } {
+            unsafe { tcsetpgrp(self.tty_fd, saved_pgrp) };
+        }
+        self.run_exit_trap(status, &io)
+    }
+
+    /// Interactive startup: Ctrl-C interrupts instead of killing, SIGQUIT and
+    /// SIGTERM are ignored, job control is on (the shell leads its own
+    /// process group and owns the terminal), PS1/PS2 get their defaults and
+    /// `$ENV` is sourced.
+    fn start_interactive(&mut self, io: &Io) {
+        unsafe {
+            signal(SIGINT, on_sigint as *const () as usize);
+            siginterrupt(SIGINT, 1);
+            signal(SIGQUIT, SIG_IGN);
+            signal(SIGTERM, SIG_IGN);
+        }
+        self.sync_monitor();
+        if self.job_sigs {
+            unsafe {
+                setpgid(0, 0);
+                tcsetpgrp(self.tty_fd, getpgrp());
+            }
+        }
+        if self.var("PS1").is_none() {
+            self.set_var("PS1", if unsafe { geteuid() } == 0 { "# " } else { "$ " });
+        }
+        if self.var("PS2").is_none() {
+            self.set_var("PS2", "> ");
+        }
+        if let Some(env) = self.var("ENV") {
+            let path = self.expand_here_doc(&env, io).unwrap_or(env);
+            if std::path::Path::new(&path).is_file() {
+                self.builtin(".", &[path], io);
+            }
+        }
+    }
+
+    /// A prompt variable after parameter expansion (POSIX `PS1`).
+    fn prompt(&mut self, name: &str) -> String {
+        let raw = self.var(name).unwrap_or_default();
+        self.expand_here_doc(&raw, &Io::default()).unwrap_or(raw)
+    }
+
+    /// Write `prompt` to stderr and read one line from fd 0 (with its
+    /// newline), never past it: a terminal returns a line per read, a
+    /// seekable file is read in blocks and the offset moved back to the end
+    /// of the line, anything else is read a byte at a time. `None` at end of
+    /// input, or when Ctrl-C interrupts (`INTERRUPTED` set).
+    // The line editor will replace this for terminals.
+    fn read_line(&mut self, prompt: Option<&str>) -> Option<String> {
+        if let Some(p) = prompt {
+            let _ = io::stderr().write_all(p.as_bytes());
+        }
+        READING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let seekable = unsafe { lseek(0, 0, SEEK_CUR) } >= 0;
+        let block = seekable || unsafe { isatty(0) } == 1;
+        let mut line = Vec::new();
+        let mut buf = [0u8; 4096];
+        let got = loop {
+            match read_fd0(&mut buf[..if block { 4096 } else { 1 }]) {
+                Ok(0) => break !line.is_empty(),
+                Ok(n) => {
+                    let Some(end) = buf[..n].iter().position(|&b| b == b'\n') else {
+                        line.extend_from_slice(&buf[..n]);
+                        continue;
+                    };
+                    line.extend_from_slice(&buf[..=end]);
+                    if seekable && end + 1 < n {
+                        unsafe { lseek(0, (end + 1) as i64 - n as i64, SEEK_CUR) };
+                    }
+                    break true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+                        break false;
+                    }
+                }
+                Err(_) => break !line.is_empty(),
+            }
+        };
+        READING.store(false, std::sync::atomic::Ordering::SeqCst);
+        got.then(|| String::from_utf8_lossy(&line).into_owned())
     }
 
     /// `alias [name[=value]...]`: define, or print as `name='value'`.
@@ -743,6 +984,20 @@ impl Shell {
     }
 
     fn exec_list(&mut self, stmts: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
+        self.depth += 1;
+        let flow = self.exec_list_inner(stmts, io, ctx);
+        self.depth -= 1;
+        flow
+    }
+
+    /// An error that ends a non-interactive shell (POSIX 2.8.1). An
+    /// interactive shell abandons the command line and prompts again.
+    fn fatal(&mut self, status: i32) -> Flow {
+        self.error_exit = true;
+        Flow { kind: FlowKind::Exit, status }
+    }
+
+    fn exec_list_inner(&mut self, stmts: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
         let mut flow = Flow::normal(self.status);
         for stmt in stmts {
             if self.opts.noexec {
@@ -756,6 +1011,10 @@ impl Shell {
             }
             if let Some(flow) = self.run_pending_traps(io) {
                 return flow;
+            }
+            if self.opts.interactive && INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.status = 130; // Ctrl-C: back to the prompt
+                return self.fatal(130);
             }
             if let Some(flow) = self.take_subst_failure() {
                 return flow; // substitutions outside simple commands (for lists, case words)
@@ -989,37 +1248,41 @@ impl Shell {
             }
             Stmt::Block(body) => self.exec_list(body, io, ctx),
             Stmt::Background(inner) => {
-                // POSIX: an asynchronous list in a non-interactive shell reads
+                // POSIX: without job control an asynchronous list reads
                 // /dev/null unless it redirects stdin itself.
                 let mut bg_io = io.clone();
-                if let Ok(null) = File::open("/dev/null") {
-                    bg_io.stdin = InputStream::File(null);
-                }
-                // Under `set -m` the job is always forked, so the child joins
-                // its own process group before running anything.
-                let monitor = self.opts.monitor;
-                let stage = match (inner.as_ref(), self.stage_kind(inner)) {
-                    (Stmt::Simple(cmd), StageKind::Spawn) if !monitor => {
-                        let prepared = self.prepare_simple(cmd, &bg_io, ctx);
-                        match prepared.child {
-                            Some(child) => Stage::Child(child),
-                            None => Stage::Done(prepared.flow.status),
-                        }
+                if !self.job_control() {
+                    if let Ok(null) = File::open("/dev/null") {
+                        bg_io.stdin = InputStream::File(null);
                     }
-                    _ => self.fork_stage(inner, bg_io, -1, ctx, monitor),
-                };
-                let pid = match stage {
-                    Stage::Child(child) => child.id() as i32, // reaped later by `wait`
-                    Stage::Forked(pid) => pid,
-                    Stage::Done(_) => return Flow::normal(self.status),
-                };
-                if monitor {
-                    // Both sides call setpgid so neither races the other.
-                    unsafe { setpgid(pid, pid) };
                 }
-                let id = self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
-                self.jobs.push(Job { id, pid, pgid: if monitor { pid } else { 0 }, cmd: job_text(inner), state: JobState::Running });
-                self.last_bg_pid = Some(pid);
+                // Every process of the job is started here; under `set -m`
+                // they share a new process group that never gets the terminal.
+                let saved = (self.depth, self.job_pg.replace((0, false)));
+                self.depth = 1;
+                let stages = match inner.as_ref() {
+                    Stmt::Pipeline(stages) => self.start_pipeline(stages, &bg_io, ctx, true).0,
+                    Stmt::Simple(_) => self.start_pipeline(std::slice::from_ref(inner.as_ref()), &bg_io, ctx, true).0,
+                    _ => vec![self.fork_stage(inner, bg_io, -1, ctx)],
+                };
+                let pgid = if self.job_control() { self.job_pg.map_or(0, |p| p.0) } else { 0 };
+                (self.depth, self.job_pg) = saved;
+                let Some(last) = stages.iter().rev().find_map(|s| if let Stage::Pid(p) = s { Some(*p) } else { None }) else {
+                    return Flow::normal(self.status);
+                };
+                let procs = stages
+                    .iter()
+                    .map(|s| match *s {
+                        Stage::Pid(p) => (p, JobState::Running),
+                        Stage::Done(status) => (0, JobState::Done(status << 8)),
+                    })
+                    .collect();
+                let id = self.next_job_id();
+                self.jobs.push(Job { id, procs, pgid, cmd: job_text(inner), pipefail: self.opts.pipefail, changed: false });
+                self.last_bg_pid = Some(last);
+                if self.opts.interactive && self.job_control() {
+                    eprintln!("[{}] {}", id, last); // POSIX 2.9.3.1
+                }
                 self.status = 0;
                 Flow::normal(0)
             }
@@ -1095,75 +1358,26 @@ impl Shell {
     fn exec_pipeline(&mut self, stages: &[Stmt], io: &Io, ctx: &mut ExecCtx) -> Flow {
         self.profile.flows += 1;
         let n = stages.len();
-        let mut running: Vec<Stage> = Vec::with_capacity(n);
-        let mut next_stdin = io.stdin.clone();
-        for (i, stage) in stages.iter().enumerate() {
-            let stdin = std::mem::replace(&mut next_stdin, InputStream::Inherit);
-            if i + 1 == n {
-                let stage_io = Io { stdin, stdout: io.stdout.clone(), stderr: io.stderr.clone(), extra: io.extra.clone() };
-                let flow = match stage {
-                    Stmt::Simple(cmd) => {
-                        let prepared = self.prepare_simple(cmd, &stage_io, ctx);
-                        if let Some(mut child) = prepared.child {
-                            // Inside $(...) the last stage writes to a pipe that must be
-                            // drained into the capture buffer.
-                            if let (OutputStream::Capture(buf), Some(mut out)) = (&io.stdout, child.stdout.take()) {
-                                let _ = out.read_to_end(&mut buf.borrow_mut());
-                            }
-                            running.push(Stage::Child(child));
-                        } else {
-                            running.push(Stage::Done(prepared.flow.status));
-                        }
-                        prepared.flow
-                    }
-                    _ => {
-                        let flow = self.exec_stmt(stage, &stage_io, ctx);
-                        running.push(Stage::Done(self.status));
-                        flow
-                    }
-                };
-                if flow.kind != FlowKind::Normal {
-                    wait_stages(&mut running);
-                    return flow;
-                }
-                break;
-            }
-            let kind = self.stage_kind(stage);
-            if let (StageKind::Buffered, Stmt::Simple(cmd)) = (kind, stage) {
-                let buf: Capture = Rc::new(RefCell::new(Vec::new()));
-                let stage_io =
-                    Io {
-                    stdin,
-                    stdout: OutputStream::Capture(buf.clone()),
-                    stderr: io.stderr.clone(),
-                    extra: io.extra.clone(),
-                };
-                let prepared = self.prepare_simple(cmd, &stage_io, ctx);
-                running.push(Stage::Done(prepared.flow.status));
-                next_stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(buf.take()))));
-                continue;
-            }
-            // A real pipe, not a socketpair: a writer whose reader has gone gets
-            // SIGPIPE, never ECONNRESET.
-            let (read, write) = io::pipe().expect("create pipe");
-            let read = File::from(OwnedFd::from(read));
-            let write = File::from(OwnedFd::from(write));
-            let stage_io = Io { stdin, stdout: OutputStream::File(write), stderr: io.stderr.clone(), extra: io.extra.clone() };
-            match (kind, stage) {
-                (StageKind::Spawn, Stmt::Simple(cmd)) => {
-                    let prepared = self.prepare_simple(cmd, &stage_io, ctx);
-                    running.push(match prepared.child {
-                        Some(child) => Stage::Child(child),
-                        None => Stage::Done(prepared.flow.status),
-                    });
-                }
-                _ => running.push(self.fork_stage(stage, stage_io, read.as_raw_fd(), ctx, false)),
-            }
-            // stage_io (the parent's write end) is gone by now, so the next
-            // stage sees EOF once this one finishes.
-            next_stdin = InputStream::File(read);
+        if self.opts.interactive
+            && matches!(&stages[n - 1], Stmt::Simple(c) if c.words.first().is_some_and(|w| unquoted_is(&w.raw, "exit")))
+            && !confirm_exit()
+        {
+            self.status = 1;
+            return Flow::normal(1);
         }
-        let stage_status = wait_stages(&mut running);
+        // Under `set -m` a top-level pipeline of processes is a job: its own
+        // process group, with the terminal. One whose last stage runs in the
+        // shell stays in the shell's group, where Ctrl-Z is refused.
+        let job = self.depth <= 1 && self.job_control() && matches!(self.stage_kind(&stages[n - 1]), StageKind::Spawn);
+        if job {
+            self.job_pg = Some((0, true));
+        }
+        let (running, flow) = self.start_pipeline(stages, io, ctx, false);
+        let pg = if job { self.job_pg.take() } else { None };
+        let stage_status = self.wait_fg(&running, pg, || stages.iter().map(job_text).collect::<Vec<_>>().join(" | "));
+        if flow.kind != FlowKind::Normal {
+            return flow;
+        }
         // POSIX: without pipefail only the last stage decides. With pipefail,
         // the rightmost non-zero stage decides (zsh-compatible with §2).
         // Spec §8: inside a `{ }` body, a stage before the last that died of
@@ -1179,6 +1393,197 @@ impl Shell {
         let flow = Flow::normal(status);
         self.check_errexit(flow, ctx)
     }
+
+    /// Start every stage of a pipeline. In the foreground the last stage runs
+    /// in the current shell (spec §2; an external one is spawned); in the
+    /// background it is a process like the others. Externals are spawned
+    /// directly, output-only builtins run in-process into a buffer, and
+    /// everything else (compound commands, functions, state-changing
+    /// builtins) is forked.
+    fn start_pipeline(&mut self, stages: &[Stmt], io: &Io, ctx: &mut ExecCtx, background: bool) -> (Vec<Stage>, Flow) {
+        let n = stages.len();
+        let mut running: Vec<Stage> = Vec::with_capacity(n);
+        let mut next_stdin = io.stdin.clone();
+        for (i, stage) in stages.iter().enumerate() {
+            let stdin = std::mem::replace(&mut next_stdin, InputStream::Inherit);
+            let last = i + 1 == n;
+            if last && !background {
+                let stage_io = Io { stdin, stdout: io.stdout.clone(), stderr: io.stderr.clone(), extra: io.extra.clone() };
+                let flow = match stage {
+                    Stmt::Simple(cmd) => {
+                        let prepared = self.prepare_simple(cmd, &stage_io, ctx);
+                        if let Some(mut child) = prepared.child {
+                            // Inside $(...) the last stage writes to a pipe that must be
+                            // drained into the capture buffer.
+                            if let (OutputStream::Capture(buf), Some(mut out)) = (&io.stdout, child.stdout.take()) {
+                                let _ = out.read_to_end(&mut buf.borrow_mut());
+                            }
+                            running.push(Stage::Pid(child.id() as i32));
+                        } else {
+                            running.push(Stage::Done(prepared.flow.status));
+                        }
+                        prepared.flow
+                    }
+                    _ => {
+                        let flow = self.exec_stmt(stage, &stage_io, ctx);
+                        running.push(Stage::Done(self.status));
+                        flow
+                    }
+                };
+                return (running, flow);
+            }
+            let kind = self.stage_kind(stage);
+            if let (StageKind::Buffered, Stmt::Simple(cmd), false) = (kind, stage, last) {
+                let buf: Capture = Rc::new(RefCell::new(Vec::new()));
+                let stage_io =
+                    Io {
+                    stdin,
+                    stdout: OutputStream::Capture(buf.clone()),
+                    stderr: io.stderr.clone(),
+                    extra: io.extra.clone(),
+                };
+                let prepared = self.prepare_simple(cmd, &stage_io, ctx);
+                running.push(Stage::Done(prepared.flow.status));
+                next_stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(buf.take()))));
+                continue;
+            }
+            // A real pipe, not a socketpair: a writer whose reader has gone gets
+            // SIGPIPE, never ECONNRESET. The last stage of a background
+            // pipeline writes where the pipeline does.
+            let (stdout, read) = if last {
+                (io.stdout.clone(), None)
+            } else {
+                let (read, write) = io::pipe().expect("create pipe");
+                (OutputStream::File(File::from(OwnedFd::from(write))), Some(File::from(OwnedFd::from(read))))
+            };
+            let stage_io = Io { stdin, stdout, stderr: io.stderr.clone(), extra: io.extra.clone() };
+            match (kind, stage) {
+                (StageKind::Spawn, Stmt::Simple(cmd)) => {
+                    let prepared = self.prepare_simple(cmd, &stage_io, ctx);
+                    running.push(match prepared.child {
+                        Some(child) => Stage::Pid(child.id() as i32),
+                        None => Stage::Done(prepared.flow.status),
+                    });
+                }
+                _ => running.push(self.fork_stage(stage, stage_io, read.as_ref().map_or(-1, |r| r.as_raw_fd()), ctx)),
+            }
+            // stage_io (the parent's write end) is gone by now, so the next
+            // stage sees EOF once this one finishes.
+            if let Some(read) = read {
+                next_stdin = InputStream::File(read);
+            }
+        }
+        (running, Flow::normal(self.status))
+    }
+
+    /// Wait for foreground processes. `pg` is the process group of a job
+    /// started under `set -m`: if it stops (Ctrl-Z), it joins the job table
+    /// as a stopped job and every stage reports 148. Any other process that
+    /// stops is continued: it belongs to something running in the shell
+    /// process, which cannot be suspended (spec §2).
+    fn wait_fg(&mut self, stages: &[Stage], pg: Option<(i32, bool)>, text: impl FnOnce() -> String) -> Vec<i32> {
+        let pg = pg.filter(|p| p.0 != 0);
+        let flags = if self.job_control() { WUNTRACED } else { 0 };
+        let mut procs: Vec<(i32, JobState)> = Vec::with_capacity(stages.len());
+        for stage in stages {
+            procs.push(match *stage {
+                Stage::Done(status) => (0, JobState::Done(status << 8)),
+                Stage::Pid(pid) => loop {
+                    let Some(raw) = wait_pid(pid, flags) else {
+                        break (pid, JobState::Done(1 << 8));
+                    };
+                    let state = job_state(raw);
+                    if state != JobState::Stopped || pg.is_some() {
+                        break (pid, state);
+                    }
+                    unsafe { kill(pid, SIGCONT) };
+                },
+            });
+        }
+        if let Some((_, true)) = pg {
+            if self.tty_fd >= 0 {
+                unsafe { tcsetpgrp(self.tty_fd, getpgrp()) };
+            }
+        }
+        // A command killed by Ctrl-C ends the whole command line, as if the
+        // shell had been interrupted itself.
+        if self.opts.interactive
+            && !self.traps.contains_key("INT")
+            && procs.iter().any(|p| matches!(p.1, JobState::Done(raw) if raw & 0x7f == SIGINT))
+        {
+            INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!(); // the terminal echoed ^C without a newline
+        }
+        if let (Some((pgid, _)), true) = (pg, procs.iter().any(|p| p.1 == JobState::Stopped)) {
+            let id = self.next_job_id();
+            let n = procs.len();
+            self.jobs.push(Job { id, procs, pgid, cmd: text(), pipefail: self.opts.pipefail, changed: false });
+            self.report_stopped();
+            return vec![128 + SIGTSTP; n];
+        }
+        procs.iter().map(|p| if let JobState::Done(raw) = p.1 { wait_status(raw) } else { 128 + SIGTSTP }).collect()
+    }
+
+    /// Job control is on in this process: `set -m`, and not a subshell.
+    /// `[1] + Stopped  cmd` for the job that just stopped (the newest).
+    fn report_stopped(&self) {
+        let nl = if unsafe { isatty(2) } == 1 { "\n" } else { "" }; // after the ^Z echo
+        eprint!("{}{}", nl, self.job_line(self.jobs.len() - 1, false));
+    }
+
+    fn job_control(&self) -> bool {
+
+        self.opts.monitor && !self.subshell
+    }
+
+    /// How a process started now relates to job control.
+    fn spawn_pg(&self) -> Pg {
+        if !self.job_control() {
+            return Pg::Off;
+        }
+        match self.job_pg {
+            Some((pgid, term)) if self.depth <= 1 => Pg::Job(pgid, term),
+            _ => Pg::Refuse,
+        }
+    }
+
+    /// Parent side of starting a job's process: it joins the job's process
+    /// group (leading it when it is the first) and gets the terminal. The
+    /// child does the same, so neither waits on the other.
+    fn join_job(&mut self, pid: i32) {
+        if let Pg::Job(pgid, term) = self.spawn_pg() {
+            let pgid = if pgid == 0 { pid } else { pgid };
+            unsafe { setpgid(pid, pgid) };
+            if term && self.tty_fd >= 0 {
+                unsafe { tcsetpgrp(self.tty_fd, pgid) };
+            }
+            self.job_pg = Some((pgid, term));
+        }
+    }
+
+    /// Signal dispositions a new child must change: what the shell catches
+    /// or ignores for itself goes back to the default, except signals a
+    /// `trap '' SIG` ignores. Under `Pg::Refuse` Ctrl-Z stays ignored.
+    fn child_signals(&self, pg: Pg) -> Vec<(i32, usize)> {
+        let mut sigs = Vec::new();
+        if self.job_sigs {
+            sigs.extend([(SIGTTIN, SIG_DFL), (SIGTTOU, SIG_DFL)]);
+        }
+        if self.opts.interactive {
+            for (name, sig) in [("INT", SIGINT), ("QUIT", SIGQUIT), ("TERM", SIGTERM)] {
+                if self.traps.get(name).is_none_or(|a| a.as_deref() != Some("")) {
+                    sigs.push((sig, SIG_DFL));
+                }
+            }
+        }
+        match pg {
+            Pg::Refuse => sigs.push((SIGTSTP, SIG_IGN)),
+            _ if self.tstp_caught => sigs.push((SIGTSTP, SIG_DFL)),
+            _ => {}
+        }
+        sigs
+    }
+
 
     fn stage_kind(&self, stage: &Stmt) -> StageKind {
         let Stmt::Simple(cmd) = stage else {
@@ -1201,24 +1606,33 @@ impl Shell {
     /// read end of this stage's output pipe, closed in the child so a reader
     /// that exits delivers SIGPIPE instead of blocking the child forever.
     /// `pgrp`: the child leads a new process group (a job under `set -m`).
-    fn fork_stage(&mut self, stage: &Stmt, stage_io: Io, own_read: RawFd, ctx: &ExecCtx, pgrp: bool) -> Stage {
+    fn fork_stage(&mut self, stage: &Stmt, stage_io: Io, own_read: RawFd, ctx: &ExecCtx) -> Stage {
         let _ = io::stdout().flush();
+        let pg = self.spawn_pg();
         let pid = unsafe { fork() };
         if pid < 0 {
             self.error("fork failed", &stage_io);
             return Stage::Done(1);
         }
         if pid > 0 {
-            return Stage::Forked(pid);
+            self.join_job(pid);
+            return Stage::Pid(pid);
         }
         unsafe {
             close(own_read);
             signal(SIGPIPE, SIG_DFL);
-            if pgrp {
-                setpgid(0, 0);
+            if let Pg::Job(pgid, term) = pg {
+                setpgid(0, pgid);
+                if term && self.tty_fd >= 0 {
+                    tcsetpgrp(self.tty_fd, getpgrp());
+                }
+            }
+            for (sig, handler) in self.child_signals(pg) {
+                signal(sig, handler);
             }
         }
-        self.set_job_signals(false);
+        // A subshell has no job control of its own.
+        (self.subshell, self.job_sigs, self.tstp_caught) = (true, false, false);
         // A subshell starts with caught signals back at their defaults;
         // ignored ones stay ignored.
         let caught: Vec<String> = self.traps.iter().filter(|(_, a)| a.as_deref() != Some("")).map(|(k, _)| k.clone()).collect();
@@ -1239,18 +1653,20 @@ impl Shell {
     }
 
     fn exec_simple(&mut self, cmd: &SimpleCommand, io: &Io, ctx: &mut ExecCtx) -> Flow {
+        // A top-level external command under `set -m` is a job (see exec_pipeline).
+        let job = self.depth <= 1 && self.job_control();
+        if job {
+            self.job_pg = Some((0, true));
+        }
         let prepared = self.prepare_simple(cmd, io, ctx);
+        let pg = if job { self.job_pg.take() } else { None };
         let mut flow = prepared.flow;
-        if let Some(child) = prepared.child {
-            match child.wait_with_output() {
-                Ok(out) => {
-                    if let OutputStream::Capture(buf) = &io.stdout {
-                        buf.borrow_mut().extend_from_slice(&out.stdout);
-                    }
-                    flow = Flow::normal(out.status.code().unwrap_or(1));
-                }
-                Err(_) => flow = Flow::normal(1),
+        if let Some(mut child) = prepared.child {
+            if let (OutputStream::Capture(buf), Some(mut out)) = (&io.stdout, child.stdout.take()) {
+                let _ = out.read_to_end(&mut buf.borrow_mut());
             }
+            let status = self.wait_fg(&[Stage::Pid(child.id() as i32)], pg, || job_text(&Stmt::Simple(cmd.clone())));
+            flow = Flow::normal(status[0]);
         }
         self.status = flow.status;
         self.check_errexit(flow, ctx)
@@ -1275,7 +1691,7 @@ impl Shell {
             self.error_status = 1;
             return Flow { kind: FlowKind::Catch, status: 1 };
         }
-        Flow { kind: FlowKind::Exit, status: 1 }
+        self.fatal(1)
     }
 
     fn check_errexit(&mut self, flow: Flow, ctx: &ExecCtx) -> Flow {
@@ -1821,6 +2237,7 @@ impl Shell {
             io::ErrorKind::PermissionDenied => (format!("{}: permission denied", words[0]), 126),
             _ => (format!("{}: {}", words[0], e), 126),
         })?;
+        self.join_job(child.id() as i32);
         self.profile.forks += 1;
         Ok(child)
     }
@@ -1843,7 +2260,7 @@ impl Shell {
             };
             self.error(&format!("exec: {}: {}", args[0], err), cmd_io);
             let status = if err.kind() == io::ErrorKind::NotFound { 127 } else { 126 };
-            return Flow { kind: FlowKind::Exit, status };
+            return self.fatal(status);
         }
         for (k, v) in assignments {
             self.set_var(k, v.clone());
@@ -1926,12 +2343,22 @@ impl Shell {
             .iter()
             .map(|(n, f)| (*n as i32, f.as_ref().map_or(-1, |f| f.as_raw_fd())))
             .collect();
-        if self.job_sigs {
-            // Ignored dispositions survive exec; give the command the defaults.
+        // Job control: join the job's process group (and take the terminal)
+        // before exec, and reset ignored signals, which survive exec.
+        let pg = self.spawn_pg();
+        let sigs = self.child_signals(pg);
+        if !sigs.is_empty() || matches!(pg, Pg::Job(..)) {
+            let tty = self.tty_fd;
             unsafe {
-                cmd.pre_exec(|| {
-                    for s in [SIGTSTP, SIGTTIN, SIGTTOU] {
-                        signal(s, SIG_DFL);
+                cmd.pre_exec(move || {
+                    if let Pg::Job(pgid, term) = pg {
+                        setpgid(0, pgid);
+                        if term && tty >= 0 {
+                            tcsetpgrp(tty, getpgrp());
+                        }
+                    }
+                    for &(sig, handler) in &sigs {
+                        signal(sig, handler);
                     }
                     Ok(())
                 });
@@ -2754,10 +3181,11 @@ impl Shell {
                     Some(Ok(n)) => (n & 0xff) as i32,
                     Some(Err(_)) => {
                         self.error(&format!("{}: {}: numeric argument required", name, args[0]), io);
-                        return Flow { kind: FlowKind::Exit, status: 2 };
+                        return self.fatal(2);
                     }
                 };
                 let kind = if name == "exit" { FlowKind::Exit } else { FlowKind::Return };
+                self.error_exit = false;
                 Flow { kind, status: code }
             }
             "break" | "continue" => {
@@ -2769,7 +3197,7 @@ impl Shell {
                     Some(Ok(n)) if n >= 1 => n,
                     _ => {
                         self.error(&format!("{}: bad loop count", name), io);
-                        return Flow { kind: FlowKind::Exit, status: 2 };
+                        return self.fatal(2);
                     }
                 };
                 let kind = if name == "break" { FlowKind::Break } else { FlowKind::Continue };
@@ -2785,7 +3213,7 @@ impl Shell {
                 if n > self.positional.len() {
                     // Special builtin error: a script exits.
                     self.error("shift: shift count out of range", io);
-                    Flow { kind: FlowKind::Exit, status: 2 }
+                    self.fatal(2)
                 } else {
                     self.positional.drain(0..n);
                     Flow::normal(0)
@@ -2804,7 +3232,7 @@ impl Shell {
                         "-a" | "-A" if name == "readonly" => {} // arrays are typed by their literal
                         _ => {
                             self.error(&format!("{}: {}: invalid option", name, a), io);
-                            return Flow { kind: FlowKind::Exit, status: 2 };
+                            return self.fatal(2);
                         }
                     }
                 }
@@ -2827,7 +3255,7 @@ impl Shell {
                     let (key, value) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
                     if !valid_name(key) {
                         self.error(&format!("{}: {}: bad variable name", name, key), io);
-                        return Flow { kind: FlowKind::Exit, status: 1 };
+                        return self.fatal(1);
                     }
                     if unexport {
                         if value.is_some() {
@@ -2951,7 +3379,7 @@ impl Shell {
                     _ => {
                         // Special builtin error: a non-interactive shell exits.
                         self.error(&format!(".: cannot open {}", file), io);
-                        return Flow { kind: FlowKind::Exit, status: 2 };
+                        return self.fatal(2);
                     }
                 };
                 let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
@@ -3095,11 +3523,16 @@ impl Shell {
                     continue; // cannot be caught; accepted without effect like dash
                 }
                 let handler = match action.as_deref() {
-                    None => SIG_DFL,
+                    None => self.default_handler(num),
                     Some("") => SIG_IGN,
                     Some(_) => on_trapped_signal as *const () as usize,
                 };
-                unsafe { signal(num, handler) };
+                unsafe {
+                    signal(num, handler);
+                    if handler == on_sigint as *const () as usize {
+                        siginterrupt(num, 1); // Ctrl-C must interrupt a read at the prompt
+                    }
+                }
             }
             match &action {
                 None => {
@@ -3111,6 +3544,17 @@ impl Shell {
             }
         }
         Flow::normal(status)
+    }
+
+    /// The disposition `trap - SIG` restores: the shell's own handling of
+    /// SIGINT / SIGQUIT / SIGTERM (interactive) and SIGTSTP (job control).
+    fn default_handler(&self, num: i32) -> usize {
+        match num {
+            SIGINT if self.opts.interactive => on_sigint as *const () as usize,
+            SIGQUIT | SIGTERM if self.opts.interactive => SIG_IGN,
+            SIGTSTP if self.tstp_caught => on_sigtstp as *const () as usize,
+            _ => SIG_DFL,
+        }
     }
 
     /// `cd [-L|-P] [dir|-]`: logical by default (PWD keeps symlinks and `..`
@@ -3335,7 +3779,9 @@ impl Shell {
     fn builtin_wait(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
             while !self.jobs.is_empty() {
-                self.wait_job(0, false);
+                if self.wait_job(0, false) == 130 && INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Flow::normal(130);
+                }
             }
             return Flow::normal(0);
         }
@@ -3344,7 +3790,7 @@ impl Shell {
             let found = if a.starts_with('%') {
                 self.find_job(a)
             } else if let Ok(pid) = a.parse::<i32>() {
-                self.jobs.iter().position(|j| j.pid == pid).ok_or_else(|| format!("{}: not a child of this shell", a))
+                self.jobs.iter().position(|j| j.pids().any(|p| p == pid)).ok_or_else(|| format!("{}: not a child of this shell", a))
             } else {
                 self.error(&format!("wait: Illegal number: {}", a), io);
                 status = 2;
@@ -3361,22 +3807,29 @@ impl Shell {
         Flow::normal(status)
     }
 
-    /// Ignore (or restore) the stop signals a job-control shell must survive.
-    fn set_job_signals(&mut self, on: bool) {
-        if self.job_sigs != on {
-            let handler = if on { SIG_IGN } else { SIG_DFL };
-            for s in [SIGTSTP, SIGTTIN, SIGTTOU] {
-                unsafe { signal(s, handler) };
+    /// Follow `set -m`: Ctrl-Z is caught, to refuse it while the shell itself
+    /// runs (spec §2). On a terminal SIGTTIN / SIGTTOU are ignored as well, so
+    /// the shell can hand the terminal to a job and take it back.
+    pub fn sync_monitor(&mut self) {
+        let on = self.job_control();
+        if self.tstp_caught != on {
+            unsafe { signal(SIGTSTP, if on { on_sigtstp as *const () as usize } else { SIG_DFL }) };
+            self.tstp_caught = on;
+        }
+        let tty = on && unsafe { isatty(0) } == 1;
+        if self.job_sigs != tty {
+            for s in [SIGTTIN, SIGTTOU] {
+                unsafe { signal(s, if tty { SIG_IGN } else { SIG_DFL }) };
             }
-            self.job_sigs = on;
+            self.job_sigs = tty;
+            if tty && self.tty_fd < 0 {
+                self.tty_fd = unsafe { fcntl(0, F_DUPFD_CLOEXEC, 10) };
+            }
         }
     }
 
-    /// Follow `set -m`: stop signals are ignored only with job control on a
-    /// terminal.
-    pub fn sync_monitor(&mut self) {
-        let on = self.opts.monitor && unsafe { isatty(0) } == 1;
-        self.set_job_signals(on);
+    fn next_job_id(&self) -> usize {
+        self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1
     }
 
     /// Record job status changes without blocking. A job that stops becomes
@@ -3384,13 +3837,20 @@ impl Shell {
     fn reap_jobs(&mut self) {
         let mut stopped = Vec::new();
         for (k, j) in self.jobs.iter_mut().enumerate() {
-            let mut raw = 0;
-            if !matches!(j.state, JobState::Done(_)) && unsafe { waitpid(j.pid, &mut raw, WNOHANG | WUNTRACED | WCONTINUED) } > 0 {
-                let state = job_state(raw);
-                if state == JobState::Stopped && j.state != JobState::Stopped {
+            let before = j.state();
+            for p in j.procs.iter_mut().filter(|p| p.0 > 0 && !matches!(p.1, JobState::Done(_))) {
+                let mut raw = 0;
+                if unsafe { waitpid(p.0, &mut raw, WNOHANG | WUNTRACED | WCONTINUED) } > 0 {
+                    p.1 = job_state(raw);
+                }
+            }
+            let after = j.state();
+            if after != before && after != JobState::Running {
+                j.changed = true;
+
+                if after == JobState::Stopped {
                     stopped.push(k);
                 }
-                j.state = state;
             }
         }
         for (n, k) in stopped.into_iter().enumerate() {
@@ -3400,15 +3860,28 @@ impl Shell {
     }
 
     /// Block until job `k` ends (or, with `untraced`, stops). A finished job
-    /// leaves the table. Returns its status (128 + signal when stopped).
+    /// leaves the table. Returns its status (148 when stopped; 130 when
+    /// Ctrl-C interrupts an interactive shell's wait).
     fn wait_job(&mut self, k: usize, untraced: bool) -> i32 {
-        let j = &mut self.jobs[k];
-        if !matches!(j.state, JobState::Done(_)) {
+        let interactive = self.opts.interactive;
+        for p in self.jobs[k].procs.iter_mut() {
+            if p.0 <= 0 || matches!(p.1, JobState::Done(_)) {
+                continue;
+            }
             let mut raw = 0;
-            // Fails with ECHILD in a subshell, where the job is a sibling.
-            j.state = if unsafe { waitpid(j.pid, &mut raw, if untraced { WUNTRACED } else { 0 }) } < 0 { JobState::Done(1 << 8) } else { job_state(raw) };
+            p.1 = loop {
+                if unsafe { waitpid(p.0, &mut raw, if untraced { WUNTRACED } else { 0 }) } >= 0 {
+                    break job_state(raw);
+                }
+                if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                    break JobState::Done(1 << 8); // ECHILD: in a subshell the job is a sibling
+                }
+                if interactive && INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    return 130;
+                }
+            };
         }
-        match j.state {
+        match self.jobs[k].state() {
             JobState::Done(raw) => {
                 self.jobs.remove(k);
                 wait_status(raw)
@@ -3419,6 +3892,21 @@ impl Shell {
                 128 + SIGTSTP
             }
         }
+    }
+
+    /// Before a prompt (POSIX 2.11): report jobs that finished or changed
+    /// state, then forget the finished ones.
+    fn notify_jobs(&mut self) {
+        self.reap_jobs();
+        let mut out = String::new();
+        for k in 0..self.jobs.len() {
+            if self.jobs[k].changed {
+                out.push_str(&self.job_line(k, false));
+                self.jobs[k].changed = false;
+            }
+        }
+        self.jobs.retain(|j| !matches!(j.state(), JobState::Done(_)));
+        let _ = io::stderr().write_all(out.as_bytes());
     }
 
     /// Resolve a job ID (POSIX XCU 3 "Job Control Job ID") to a table index.
@@ -3445,8 +3933,33 @@ impl Shell {
     /// The current (`nth` 0) or previous (1) job: stopped jobs first, then the
     /// rest, most recent first.
     fn current_job(&self, nth: usize) -> Option<usize> {
-        let by_state = |stopped: bool| (0..self.jobs.len()).rev().filter(move |&k| (self.jobs[k].state == JobState::Stopped) == stopped);
+        let by_state = |stopped: bool| (0..self.jobs.len()).rev().filter(move |&k| (self.jobs[k].state() == JobState::Stopped) == stopped);
         by_state(true).chain(by_state(false)).nth(nth)
+    }
+
+    /// One `jobs` line for job `k` (`long`: with the process group leader).
+    fn job_line(&self, k: usize, long: bool) -> String {
+        let j = &self.jobs[k];
+        let mark = if Some(k) == self.current_job(0) {
+            '+'
+        } else if Some(k) == self.current_job(1) {
+            '-'
+        } else {
+            ' '
+        };
+        let mut line = format!("[{}] {} ", j.id, mark);
+        if long {
+            line.push_str(&format!("{} ", j.pids().next().unwrap_or(0)));
+        }
+        line.push_str(&match j.state() {
+            JobState::Running => "Running".to_string(),
+            JobState::Stopped => "Stopped".to_string(),
+            JobState::Done(raw) if raw & 0x7f != 0 => format!("SIG{}", SIGNALS.iter().find(|s| s.1 == raw & 0x7f).map_or("?", |s| s.0)),
+            JobState::Done(0) => "Done".to_string(),
+            JobState::Done(raw) => format!("Done({})", wait_status(raw)),
+        });
+        // dash's layout: the command starts in column 33.
+        format!("{:<32} {}\n", line, j.cmd)
     }
 
     /// `jobs [-l|-p] [job...]`: report jobs; finished ones are then forgotten.
@@ -3483,38 +3996,34 @@ impl Shell {
                 }
             }
         }
-        let (cur, prev) = (self.current_job(0), self.current_job(1));
         let mut out = String::new();
         for &k in &selected {
-            let j = &self.jobs[k];
             if pids {
-                out.push_str(&format!("{}\n", j.pid));
-                continue;
+                out.push_str(&format!("{}\n", self.jobs[k].pids().next().unwrap_or(0)));
+            } else {
+                out.push_str(&self.job_line(k, long));
             }
-            let mark = if Some(k) == cur { '+' } else if Some(k) == prev { '-' } else { ' ' };
-            let mut line = format!("[{}] {} ", j.id, mark);
-            if long {
-                line.push_str(&format!("{} ", j.pid));
-            }
-            line.push_str(&match j.state {
-                JobState::Running => "Running".to_string(),
-                JobState::Stopped => "Stopped".to_string(),
-                JobState::Done(raw) if raw & 0x7f != 0 => format!("SIG{}", SIGNALS.iter().find(|s| s.1 == raw & 0x7f).map_or("?", |s| s.0)),
-                JobState::Done(0) => "Done".to_string(),
-                JobState::Done(raw) => format!("Done({})", wait_status(raw)),
-            });
-            // dash's layout: the command starts in column 33.
-            out.push_str(&format!("{:<32} {}\n", line, j.cmd));
+            self.jobs[k].changed = false;
         }
         self.write_out(io, out.as_bytes());
-        let reported: Vec<usize> = selected.iter().filter(|&&k| matches!(self.jobs[k].state, JobState::Done(_))).map(|&k| self.jobs[k].id).collect();
+        let reported: Vec<usize> = selected.iter().filter(|&&k| matches!(self.jobs[k].state(), JobState::Done(_))).map(|&k| self.jobs[k].id).collect();
         self.jobs.retain(|j| !reported.contains(&j.id));
         Flow::normal(status)
     }
 
+    /// Send SIGCONT to job `k`'s process group and mark it running.
+    fn continue_job(&mut self, k: usize) {
+        unsafe { kill(-self.jobs[k].pgid, SIGCONT) };
+        for p in &mut self.jobs[k].procs {
+            if p.1 == JobState::Stopped {
+                p.1 = JobState::Running;
+            }
+        }
+    }
+
     /// `fg [job]` / `bg [job...]`, only under `set -m`.
     fn builtin_fg_bg(&mut self, name: &str, args: &[String], io: &Io) -> Flow {
-        if !self.opts.monitor {
+        if !self.job_control() {
             self.error(&format!("{}: no job control", name), io);
             return Flow::normal(2);
         }
@@ -3537,27 +4046,24 @@ impl Shell {
             };
             let (id, pgid, cmd) = (self.jobs[k].id, self.jobs[k].pgid, self.jobs[k].cmd.clone());
             if name == "bg" {
-                unsafe { kill(-pgid, SIGCONT) };
-                if self.jobs[k].state == JobState::Stopped {
-                    self.jobs[k].state = JobState::Running;
-                }
+                self.continue_job(k);
                 self.write_out(io, format!("[{}] {}\n", id, cmd).as_bytes());
                 continue;
             }
             self.write_out(io, format!("{}\n", cmd).as_bytes());
             // The shell ignores SIGTTOU (`sync_monitor`), so it can take the
             // terminal back after the job.
-            let tty = self.job_sigs;
-            if tty {
-                unsafe { tcsetpgrp(0, pgid) };
+            let tty = self.tty_fd;
+            if tty >= 0 {
+                unsafe { tcsetpgrp(tty, pgid) };
             }
-            unsafe { kill(-pgid, SIGCONT) };
-            if self.jobs[k].state == JobState::Stopped {
-                self.jobs[k].state = JobState::Running;
-            }
+            self.continue_job(k);
             status = self.wait_job(k, true);
-            if tty {
-                unsafe { tcsetpgrp(0, getpgrp()) };
+            if tty >= 0 {
+                unsafe { tcsetpgrp(tty, getpgrp()) };
+            }
+            if status == 128 + SIGTSTP {
+                self.report_stopped();
             }
             return Flow::normal(status);
         }
@@ -3618,13 +4124,21 @@ impl Shell {
         let mut status = 0;
         for p in pids {
             // A job under `set -m` is signalled as a whole process group.
-            let target = if p.starts_with('%') {
-                self.find_job(p).map(|k| if self.jobs[k].pgid != 0 { -self.jobs[k].pgid } else { self.jobs[k].pid })
+            // Without a process group, every process of the job.
+            let targets = if p.starts_with('%') {
+                self.find_job(p).map(|k| match self.jobs[k].pgid {
+                    0 => self.jobs[k].pids().collect(),
+                    pgid => vec![-pgid],
+                })
             } else {
-                p.parse::<i32>().map_err(|_| format!("{}: arguments must be process IDs", p))
+                p.parse::<i32>().map(|pid| vec![pid]).map_err(|_| format!("{}: arguments must be process IDs", p))
             };
-            let err = match target {
-                Ok(pid) if unsafe { kill(pid, sig) } == 0 => continue,
+            // A stopped job is continued too, so that it receives the signal now.
+            let wake = p.starts_with('%')
+                && !matches!(sig, 0 | SIGCONT | SIGTSTP | SIGTTIN | SIGTTOU | SIGSTOP)
+                && self.find_job(p).is_ok_and(|k| self.jobs[k].state() == JobState::Stopped);
+            let err = match targets {
+                Ok(t) if t.iter().map(|&pid| unsafe { kill(pid, sig) == 0 && (!wake || kill(pid, SIGCONT) == 0) }).fold(true, |a, b| a & b) => continue,
                 Ok(_) => format!("kill: {}: {}", p, std::io::Error::last_os_error()),
                 Err(e) => format!("kill: {}", e),
             };
@@ -3770,14 +4284,14 @@ impl Shell {
                     };
                     let Some(flag) = self.option_by_name(name) else {
                         self.error(&format!("set: {}: invalid option name", name), io);
-                        return Flow { kind: FlowKind::Exit, status: 2 };
+                        return self.fatal(2);
                     };
                     *flag = enable;
                     continue;
                 }
                 let Some(flag) = self.option_by_letter(c) else {
                     self.error(&format!("set: -{}: invalid option", c), io);
-                    return Flow { kind: FlowKind::Exit, status: 2 };
+                    return self.fatal(2);
                 };
                 *flag = enable;
             }
@@ -3838,7 +4352,8 @@ impl Shell {
     /// `$-`: the single-letter options that are on.
     fn option_letters(&self) -> String {
         let o = &self.opts;
-        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.monitor, 'm'), (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
+        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.interactive, 'i'), (o.monitor, 'm'),
+ (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, c)| *c)
@@ -5847,7 +6362,19 @@ fn symbolic_umask(mask: u32, spec: &str) -> Option<u32> {
     Some(!allowed & 0o777)
 }
 
+/// Spec §2: in an interactive shell, `exit` ending a pipeline asks first,
+/// on the terminal. Without one the answer is no.
+fn confirm_exit() -> bool {
+    let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+        return false;
+    };
+    let _ = tty.write_all("zrsh: パイプラインの最後の exit でシェルを終了しますか？ [y/N] ".as_bytes());
+    let mut answer = [0u8; 64];
+    matches!(tty.read(&mut answer), Ok(n) if n > 0 && matches!(answer[0], b'y' | b'Y'))
+}
+
 /// Job state from a raw `waitpid` status (with WUNTRACED | WCONTINUED).
+
 fn job_state(raw: i32) -> JobState {
     if raw == 0xffff {
         JobState::Running // WIFCONTINUED

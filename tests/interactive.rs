@@ -1,0 +1,207 @@
+//! Interactive mode and stdin scripts, driven through pipes. Each shell runs
+//! in a new session (`setsid`), so it has no controlling terminal even when
+//! the tests run in one.
+
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+extern "C" {
+    fn setsid() -> i32;
+}
+
+fn zrsh(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zrsh"));
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            setsid();
+            Ok(())
+        });
+    }
+    cmd
+}
+
+/// Run with `input` on stdin: (status, stdout, stderr).
+fn run(args: &[&str], input: &str) -> (i32, String, String) {
+    let mut child = zrsh(args).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    finish(child)
+}
+
+fn finish(child: Child) -> (i32, String, String) {
+    let out = child.wait_with_output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+}
+
+fn signal(child: &Child, sig: &str) {
+    Command::new("kill").args([sig, &child.id().to_string()]).status().unwrap();
+}
+
+fn pause(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+#[test]
+fn continuation_prompts_and_syntax_errors() {
+    let input = "if true\nthen echo yes\nfi\nfi\necho ok $?\necho 'a\nb'\ncat <<E\nhd\nE\necho x |\ncat\necho a \\\nb\necho \"$-\"\n";
+    let (status, out, err) = run(&["-i"], input);
+    assert_eq!(status, 0);
+    assert_eq!(out, "yes\nok 2\na\nb\nhd\nx\na b\nims\n");
+    assert!(err.starts_with("$ > > "), "{err}");
+    assert!(err.contains("parse error"), "{err}");
+}
+
+#[test]
+fn errors_return_to_the_prompt() {
+    // Special builtin and expansion errors abandon the command line only;
+    // `exit` still exits, and the PS1 default is expanded.
+    let input = "shift 5; echo not-reached\nset -o bogus\necho st=$?\necho ${x?boom}\nPS1='[$x]'; x=1\necho alive\nexit 3\necho no\n";
+    let (status, out, err) = run(&["-i"], input);
+    assert_eq!((status, out.as_str()), (3, "st=2\nalive\n"));
+    assert!(err.contains("boom") && err.contains("[1]"), "{err}");
+}
+
+#[test]
+fn env_file_is_sourced() {
+    let env = format!("/tmp/zrsh-test-{}-env", std::process::id());
+    std::fs::write(&env, "alias hi='echo from-env'\n").unwrap();
+    let mut child
+ = zrsh(&["-i"]).env("ENV", "${ENVFILE}").env("ENVFILE", &env).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"hi\n").unwrap();
+    assert_eq!(finish(child).1, "from-env\n");
+}
+
+#[test]
+fn ctrl_c_returns_to_the_prompt() {
+    let mut child = zrsh(&["-i"]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    pause(100);
+    signal(&child, "-INT"); // while reading: the line is dropped
+    stdin.write_all(b"echo one $?\nwhile :; do :; done\n").unwrap();
+    pause(200);
+    signal(&child, "-INT"); // in a loop running in the shell
+    stdin.write_all(b"echo two $?\n").unwrap();
+    signal(&child, "-TERM"); // ignored
+    pause(100);
+    drop(stdin);
+    let (status, out, _) = finish(child);
+    assert_eq!((status, out.as_str()), (0, "one 130\ntwo 130\n"));
+}
+
+#[test]
+fn finished_jobs_are_reported_before_the_prompt() {
+    let mut child = zrsh(&["-i"]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"sleep 0.1 | sleep 0.1 &\n").unwrap();
+    pause(400);
+    stdin.write_all(b"\njobs; echo listed\n").unwrap(); // a new prompt reports it
+    drop(stdin);
+    let (_, out, err) = finish(child);
+    assert_eq!(out, "listed\n", "the Done job was already reported and removed");
+    assert!(err.contains("[1] ") && err.contains("Done                       sleep 0.1 | sleep 0.1\n"), "{err}");
+}
+
+#[test]
+fn stdin_script_leaves_the_rest_of_stdin_to_commands() {
+    let script = "read x\nhello\necho got $x\nhead -n 1\nrest\necho end\n";
+    assert_eq!(run(&[], "read x\nhello\necho got $x\n").1, "got hello\n");
+    // A seekable file is read in blocks; the offset is moved back, so even
+    // `head`, which reads blocks, sees only the line after it.
+    let file = format!("/tmp/zrsh-test-{}-stdin", std::process::id());
+
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zrsh")).arg("-s").stdin(std::fs::File::open(&file).unwrap()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "got hello\nrest\nend\n");
+    // A syntax error still ends a script, after the lines before it ran.
+    let (status, out, _) = run(&[], "echo a\nif\necho b\n");
+    assert_eq!((status, out.as_str()), (2, "a\n"));
+}
+
+#[test]
+fn jobs_track_every_process() {
+    // `kill %1` without job control reaches every stage, not one subshell.
+    let marker = format!("7.{}", std::process::id());
+    let script = format!(
+        "sleep {marker}1 | sleep {marker}2 & sleep 0.1; kill %1; wait %1; echo st=$?\n\
+         set -o pipefail; (exit 3) | true & wait $!; echo pipefail=$?\n\
+         set +o pipefail; (exit 3) | true & wait %%; echo last=$?\n"
+    );
+    let (_, out, _) = run(&["-c", &script], "");
+    assert_eq!(out, "st=143\npipefail=3\nlast=0\n");
+    pause(100);
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&cmdline).contains(&marker), "a stage survived kill %1");
+    }
+}
+
+#[test]
+fn stopped_jobs_and_refused_ctrl_z() {
+    // Under `set -m` a top-level command that stops becomes a job (148);
+    // one started by a function running in the shell is continued.
+    let script = "f() { sh -c 'kill -STOP $$'; echo cont=$?; }; f\n\
+                  sh -c 'kill -STOP $$'; echo st=$?\n\
+                  jobs; kill -CONT %1; wait %1; echo w=$?\n";
+    let (_, out, err) = run(&["-m", "-c", script], "");
+    assert_eq!(out, "cont=0\nst=148\n[1] + Stopped                    sh -c 'kill -STOP $$'\nw=0\n");
+    assert_eq!(err, "[1] + Stopped                    sh -c 'kill -STOP $$'\n");
+    // SIGTSTP while the shell runs a function: refused, and it goes on.
+    let child = zrsh(&["-m", "-c", "f() { sleep 0.4; echo done; }; f"]).spawn().unwrap();
+    pause(150);
+    signal(&child, "-TSTP");
+    let (status, out, err) = finish(child);
+    assert_eq!((status, out.as_str()), (0, "done\n"));
+    assert!(err.contains("中断できません"), "{err}");
+}
+
+#[test]
+fn eof_with_stopped_jobs_warns_once() {
+    let mut child = zrsh(&["-i"]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"sh -c 'kill -STOP $$'\n").unwrap();
+    drop(stdin);
+    let (_, _, err) = finish(child);
+    assert_eq!(err.matches("停止中のジョブがあります").count(), 1, "{err}");
+}
+
+/// A real terminal, through util-linux `script`; skipped without it.
+#[test]
+fn terminal_session() {
+    if Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipped: no `script`");
+        return;
+    }
+    let cmd = format!("{} 2>&1", env!("CARGO_BIN_EXE_zrsh"));
+    let mut child = Command::new("script")
+        .args(["-qec", &cmd, "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut send = |text: &str, ms: u64| {
+        stdin.write_all(text.as_bytes()).unwrap();
+        pause(ms);
+    };
+    send("", 300);
+    send("echo flags=$-\n", 200);
+    send("sleep 3 | cat\n", 400);
+    send("\x1a", 300); // Ctrl-Z: the job stops
+    send("echo st=$?\n", 200);
+    send("f() { sleep 1; echo fdone; }; f\n", 300);
+    send("\x1a", 1200); // refused: f runs in the shell
+    send("sleep 3\n", 300);
+    send("\x03", 300); // Ctrl-C kills the foreground job only
+    send("echo int=$?; kill %1\n", 300);
+    send("exit\n", 300);
+    drop(stdin);
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    child.wait().unwrap();
+    for want in ["flags=ims", "[1] + Stopped                    sleep 3 | cat", "st=148", "中断できません", "fdone", "int=130"] {
+        assert!(out.contains(want), "missing {want:?} in {out:?}");
+    }
+}

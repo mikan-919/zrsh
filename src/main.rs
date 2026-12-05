@@ -3,7 +3,7 @@ use std::process::exit;
 use std::time::Instant;
 use zrsh::{parse, Shell};
 
-const USAGE: &str = "usage: zrsh [--profile] [--parse-only] [-aCefnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
+const USAGE: &str = "usage: zrsh [--profile] [--parse-only] [-aCefimnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -11,6 +11,7 @@ fn main() {
     let mut profile = false;
     let mut parse_only = false;
     let mut command = false;
+    let mut monitor_given = false; // `-m` / `+m` / `-o monitor` on the command line
     let mut i = 1;
     // POSIX `sh` options: `-e`, `+e`, `-eu`, `-o name`, `-c`, `-s`; `--` or
     // `-` ends them. `-oo a b` takes one name per `o`, in order.
@@ -28,9 +29,11 @@ fn main() {
             _ if arg.len() > 1 && (arg.starts_with('-') || arg.starts_with('+')) && !arg.starts_with("--") => {
                 let enable = arg.starts_with('-');
                 for c in arg[1..].chars() {
+                    monitor_given |= c == 'm';
                     let flag = match c {
                         'c' => Some(&mut command),
                         's' => Some(&mut shell.opts.stdin),
+                        'i' => Some(&mut shell.opts.interactive),
                         'l' => None, // login shell: no profile files to read
                         'o' => {
                             let Some(name) = args.get(i) else {
@@ -38,6 +41,7 @@ fn main() {
                                 exit(2);
                             };
                             i += 1;
+                            monitor_given |= name == "monitor";
                             let Some(flag) = shell.option_by_name(name) else {
                                 eprintln!("zrsh: {}: invalid option name", name);
                                 exit(2);
@@ -69,6 +73,17 @@ fn main() {
         }
     }
     let mut operands = args[i..].iter().cloned();
+    let profiling = profile || std::env::var_os("ZRSH_PROFILE").is_some();
+    // POSIX: interactive with -i, or with no operands and both stdin and
+    // stderr on a terminal. Job control is then on by default.
+    let stdin_script = !command && (shell.opts.stdin || operands.len() == 0);
+    if stdin_script && operands.len() == 0 && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        shell.opts.interactive = true;
+    }
+    if shell.opts.interactive && !monitor_given {
+        shell.opts.monitor = true;
+    }
+
 
     // $0 is the command name after -c's string, else the script, else argv[0].
     let (src, script) = if command {
@@ -77,14 +92,13 @@ fn main() {
             exit(2);
         };
         (src, operands.next().unwrap_or_else(|| args[0].clone()))
-    } else if shell.opts.stdin || operands.len() == 0 {
-        if std::io::stdin().is_terminal() {
-            eprintln!("{}", USAGE); // no interactive mode yet
-            exit(2);
-        }
+    } else if stdin_script {
         shell.opts.stdin = true;
-        // ponytail: reads all of stdin before running, so the script cannot
-        // share stdin with commands it runs; read line by line if needed.
+        if !parse_only && !profiling {
+            shell.script = args[0].clone();
+            let script_args: Vec<String> = operands.collect();
+            exit(shell.run_stdin(&script_args));
+        }
         let mut src = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut src) {
             eprintln!("zrsh: cannot read stdin: {}", e);
@@ -105,7 +119,7 @@ fn main() {
 
     shell.script = script;
     shell.sync_monitor(); // `zrsh -m`
-    let profiling = profile || std::env::var_os("ZRSH_PROFILE").is_some();
+
     if !parse_only && !profiling {
         // Line by line, so aliases defined in the script apply to later lines.
         exit(shell.run_script(&src, &script_args));
