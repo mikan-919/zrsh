@@ -1283,7 +1283,7 @@ impl Shell {
         let mut words: Vec<String> = Vec::new();
         let mut declaration = false;
         let mut saw_command = false;
-        // Words so far are all `command`: `command export x=$y` is still a
+        // Words so far are all `command`/`builtin`: `command export x=$y` is still a
         // declaration (POSIX.1-2024).
         let mut only_command = false;
         for w in &cmd.words {
@@ -1300,8 +1300,8 @@ impl Shell {
                 }
             }
             if !saw_command || only_command {
-                declaration = matches!(w.raw.as_str(), "export" | "readonly" | "local");
-                only_command = w.raw == "command";
+                declaration = ["export", "readonly", "local"].iter().any(|n| unquoted_is(&w.raw, n));
+                only_command = unquoted_is(&w.raw, "command") || unquoted_is(&w.raw, "builtin");
             } else if declaration && is_assignment_word(w) {
                 // Declaration utilities expand `name=value` like an assignment:
                 // no field splitting or globbing (`local x=$1`).
@@ -1409,6 +1409,14 @@ impl Shell {
             };
             return Prepared { flow, child: None };
         }
+        // `builtin command ...` / `builtin exec ...` need the handling below;
+        // other `builtin name` calls go through the `builtin` builtin.
+        let mut words = &words[..];
+        while words[0] == "builtin" && words.get(1).is_some_and(|t| matches!(t.as_str(), "builtin" | "command" | "exec")) {
+            words = &words[1..];
+        }
+        let name = words[0].as_str();
+        let args = &words[1..];
         // `command` suppresses function lookup; `-p` uses a fixed safe PATH.
         // `-v`/`-V` are queries handled wholly by the builtin.
         if name == "command" {
@@ -2914,6 +2922,15 @@ impl Shell {
             "times" => self.builtin_times(io),
             "wait" => self.builtin_wait(args, io),
             "kill" => self.builtin_kill(args, io),
+            "builtin" => match args.first() {
+                None => Flow::normal(0),
+                Some(n) if n == "--" => self.builtin("builtin", &args[1..], io),
+                Some(n) if is_builtin(n) => self.builtin(n, &args[1..], io),
+                Some(n) => {
+                    self.error(&format!("builtin: {}: not a shell builtin", n), io);
+                    Flow::normal(1)
+                }
+            },
             "ulimit" => self.builtin_ulimit(args, io),
             _ => Flow::normal(0),
         }
@@ -4041,8 +4058,28 @@ fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin"
     )
+}
+
+/// `raw` is `name` once quoting is removed (`\command`, `'export'`).
+fn unquoted_is(raw: &str, name: &str) -> bool {
+    let mut want = name.chars();
+    let mut it = raw.chars();
+    while let Some(c) = it.next() {
+        let c = match c {
+            '\'' | '"' => continue,
+            '\\' => match it.next() {
+                Some(c) => c,
+                None => return false,
+            },
+            c => c,
+        };
+        if want.next() != Some(c) {
+            return false;
+        }
+    }
+    want.next().is_none()
 }
 
 /// dash `echo` escapes (the same set as `printf %b`): `\0ddd` and `\ddd`
