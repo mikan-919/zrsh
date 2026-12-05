@@ -104,6 +104,7 @@ fn main() {
     let script_args: Vec<String> = operands.collect();
 
     shell.script = script;
+    shell.sync_monitor(); // `zrsh -m`
     let profiling = profile || std::env::var_os("ZRSH_PROFILE").is_some();
     if !parse_only && !profiling {
         // Line by line, so aliases defined in the script apply to later lines.

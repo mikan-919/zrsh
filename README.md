@@ -79,10 +79,10 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`（`-p` / `-n`）, `readonly`（`-p`）,
   `local`, `unset`（`-f`）, `read`, `collect`, `test`（`-a` / `-o` / 括弧）, `[`, `eval`, `type`, `getopts`,
-  `command`（`-p` / `-v` / `-V`）, `trap`, `umask`, `times`, `wait`, `kill`（`-s` / `-l`、ジョブ指定 `%n` は未対応）, `ulimit`, `builtin`,
+  `command`（`-p` / `-v` / `-V`）, `trap`, `umask`, `times`, `wait`, `kill`（`-s` / `-l`）, `jobs`（`-l` / `-p`）, `fg`, `bg`, `ulimit`, `builtin`,
   `.`（PATH のみ探索）, `exec`（コマンド置換と、リダイレクトのみの永続化）, `alias` / `unalias`
 - スクリプト・`eval`・`.`・コマンド置換は1行ずつ解析して実行する（前の行で定義した alias が次の行に効く。構文エラーより前の行は実行される）
-- `set -e`, `set -u`, `set -f`, `set -x`, `set -a`, `set -C`（`>|` で上書き）, `set -n`, `set -o pipefail`
+- `set -e`, `set -u`, `set -f`, `set -x`, `set -a`, `set -C`（`>|` で上書き）, `set -n`, `set -m`, `set -o pipefail`
 - 起動: POSIX `sh` の引数（`-c` / `-s` / `-aCefnuvx` / `-o name` / `+...` / `--` / `-`）、`$-`（`-s` 時の `s` を含む。dash と同じく `-c` の `c` は出さない）、起動時に `IFS` を既定値に、`PATH` 未設定なら既定値に、`PWD` と読み取り専用の `PPID` を設定する。`HOME` は設定しない。対話シェル（`-i`）は未対応で、端末からの起動は使い方を表示して終わる
 
 ## 既知の制限（仕様との差分）
@@ -90,7 +90,7 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 仕様書の全範囲はまだ実装していません。以下は明示的に未対応／簡略化です。
 
 - `trap` のシグナル処理はコマンドとコマンドの間で実行する（実行中の組み込みループの途中では割り込まない）
-- ジョブ制御（`jobs` / `fg` / `bg` / `%n`）は未対応。`&` と `wait [pid]` / `$!` のみ
+- ジョブ制御は対話モードなしで動く範囲に限る。非同期リスト（`cmd &`、パイプライン全体で1ジョブ）をジョブ表に載せ、ジョブ ID（`%n` / `%%` / `%+` / `%-` / `%string` / `%?string`）を `wait` / `kill` / `jobs` / `fg` / `bg` で受け付ける。`jobs` は dash と同じ書式（`[1] + Running`、`Done`、`Done(n)`、`Stopped`）で表示し、終了済みのジョブは表示後に表から消す。`set -m`（monitor）では各ジョブを専用のプロセスグループ（`setpgid`）で起動し、`fg` / `bg` が使える。標準入力が端末なら `fg` は端末の制御を渡して（`tcsetpgrp`）停止も待ち、シェルは `SIGTSTP` / `SIGTTIN` / `SIGTTOU` を無視する（子では既定に戻す）。`set -m` なしの `fg` / `bg` は dash と同じく失敗する。パイプラインのジョブは fork したサブシェル1つで表すため、`set -m` なしの `kill %n` はサブシェルにだけ届く。端末での動作（`tcsetpgrp` と停止）は自動テストしていない。仕様の「最終要素の `Ctrl-Z`」の拒否とジョブ終了の通知は、対話層の実装時に扱う
 - パイプラインの最後以外の要素は、外部コマンドは直接起動、`echo` / `printf` 等の出力専用組み込みはメモリにバッファして渡し、それ以外（複合コマンド・関数・状態を変える組み込み）は fork したサブシェルで実行する。ここ専用の `fork` / `memfd_create` 宣言は Linux の ABI 前提
 - `echo` は dash と同じく第1引数の `-n` だけをオプションとして扱い、`-e` / `-E` / `--` はそのまま出力する。エスケープは常に解釈する（`printf %b` と同じ集合: `\0ddd` と `\ddd` の8進バイト、`\c` で出力打ち切り）。bash の `\x` / `\u` / `\e` は未対応
 - 標準入力から読むスクリプト（`zrsh -s` やパイプ）は全体を読んでから実行する。スクリプト内のコマンドは残りの行を標準入力として読めない

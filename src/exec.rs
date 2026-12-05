@@ -61,6 +61,8 @@ pub struct Options {
     pub noclobber: bool,
     pub noexec: bool,
     pub verbose: bool,
+    /// `set -m`: each asynchronous list gets its own process group.
+    pub monitor: bool,
     /// Commands come from standard input (`zrsh -s`); only shows in `$-`.
     pub stdin: bool,
 }
@@ -119,8 +121,11 @@ pub struct Shell {
     pending_error: Option<String>,
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
     pub aliases: std::collections::HashMap<String, String>,
-    /// Background job pids not yet waited for, and `$!`.
-    jobs: Vec<i32>,
+    /// Asynchronous lists not yet waited for or reported, oldest first; a
+    /// job that stops moves to the end (it becomes the current job).
+    jobs: Vec<Job>,
+    /// SIGTTOU/SIGTTIN/SIGTSTP are ignored (monitor mode on a terminal).
+    job_sigs: bool,
     /// Number of enclosing loops being executed.
     loop_depth: usize,
     last_bg_pid: Option<i32>,
@@ -169,6 +174,7 @@ impl Default for Shell {
             functions: HashMap::default(),
             aliases: std::collections::HashMap::new(),
             jobs: Vec::new(),
+            job_sigs: false,
             loop_depth: 0,
             last_bg_pid: None,
             last_subst_status: None,
@@ -237,6 +243,28 @@ extern "C" {
     fn isatty(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn memfd_create(name: *const u8, flags: u32) -> i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn getpgrp() -> i32;
+    fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+}
+
+/// One asynchronous list. A pipeline is one process (a forked subshell), so
+/// `pid` is the whole job; `pgid` is 0 unless it was started under `set -m`.
+#[derive(Clone)]
+struct Job {
+    id: usize,
+    pid: i32,
+    pgid: i32,
+    cmd: String,
+    state: JobState,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JobState {
+    Running,
+    Stopped,
+    /// Raw wait status.
+    Done(i32),
 }
 
 #[repr(C)]
@@ -267,6 +295,13 @@ const RLIMIT_AS: i32 = 9;
 const RLIM_INFINITY: u64 = u64::MAX;
 const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
 const SIGPIPE: i32 = 13;
+const SIGCONT: i32 = 18;
+const SIGTSTP: i32 = 20;
+const SIGTTIN: i32 = 21;
+const SIGTTOU: i32 = 22;
+const WNOHANG: i32 = 1;
+const WUNTRACED: i32 = 2;
+const WCONTINUED: i32 = 8;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 const ENOEXEC: i32 = 8;
@@ -302,8 +337,7 @@ fn wait_stages(stages: &mut [Stage]) -> Vec<i32> {
                 if unsafe { waitpid(*pid, &mut raw, 0) } < 0 {
                     return 1;
                 }
-                // WIFEXITED / WEXITSTATUS / WTERMSIG
-                if raw & 0x7f == 0 { exit_code(Some((raw >> 8) & 0xff), None) } else { exit_code(None, Some(raw & 0x7f)) }
+                wait_status(raw)
             }
         })
         .collect()
@@ -412,6 +446,11 @@ fn bytes_file(data: &RefCell<Cursor<Vec<u8>>>) -> Result<File, String> {
     file.write_all(&rest).map_err(|e| e.to_string())?;
     file.rewind().map_err(|e| e.to_string())?;
     Ok(file)
+}
+
+/// Shell status for a raw wait status (WIFEXITED / WEXITSTATUS / WTERMSIG).
+fn wait_status(raw: i32) -> i32 {
+    if raw & 0x7f == 0 { exit_code(Some((raw >> 8) & 0xff), None) } else { exit_code(None, Some(raw & 0x7f)) }
 }
 
 /// Shell status for a finished process: its exit code, or 128 + signal.
@@ -953,22 +992,30 @@ impl Shell {
                 if let Ok(null) = File::open("/dev/null") {
                     bg_io.stdin = InputStream::File(null);
                 }
+                // Under `set -m` the job is always forked, so the child joins
+                // its own process group before running anything.
+                let monitor = self.opts.monitor;
                 let stage = match (inner.as_ref(), self.stage_kind(inner)) {
-                    (Stmt::Simple(cmd), StageKind::Spawn) => {
+                    (Stmt::Simple(cmd), StageKind::Spawn) if !monitor => {
                         let prepared = self.prepare_simple(cmd, &bg_io, ctx);
                         match prepared.child {
                             Some(child) => Stage::Child(child),
                             None => Stage::Done(prepared.flow.status),
                         }
                     }
-                    _ => self.fork_stage(inner, bg_io, -1, ctx),
+                    _ => self.fork_stage(inner, bg_io, -1, ctx, monitor),
                 };
                 let pid = match stage {
                     Stage::Child(child) => child.id() as i32, // reaped later by `wait`
                     Stage::Forked(pid) => pid,
                     Stage::Done(_) => return Flow::normal(self.status),
                 };
-                self.jobs.push(pid);
+                if monitor {
+                    // Both sides call setpgid so neither races the other.
+                    unsafe { setpgid(pid, pid) };
+                }
+                let id = self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+                self.jobs.push(Job { id, pid, pgid: if monitor { pid } else { 0 }, cmd: job_text(inner), state: JobState::Running });
                 self.last_bg_pid = Some(pid);
                 self.status = 0;
                 Flow::normal(0)
@@ -1107,7 +1154,7 @@ impl Shell {
                         None => Stage::Done(prepared.flow.status),
                     });
                 }
-                _ => running.push(self.fork_stage(stage, stage_io, read.as_raw_fd(), ctx)),
+                _ => running.push(self.fork_stage(stage, stage_io, read.as_raw_fd(), ctx, false)),
             }
             // stage_io (the parent's write end) is gone by now, so the next
             // stage sees EOF once this one finishes.
@@ -1150,7 +1197,8 @@ impl Shell {
     /// Run one pipeline stage in a forked copy of the shell. `own_read` is the
     /// read end of this stage's output pipe, closed in the child so a reader
     /// that exits delivers SIGPIPE instead of blocking the child forever.
-    fn fork_stage(&mut self, stage: &Stmt, stage_io: Io, own_read: RawFd, ctx: &ExecCtx) -> Stage {
+    /// `pgrp`: the child leads a new process group (a job under `set -m`).
+    fn fork_stage(&mut self, stage: &Stmt, stage_io: Io, own_read: RawFd, ctx: &ExecCtx, pgrp: bool) -> Stage {
         let _ = io::stdout().flush();
         let pid = unsafe { fork() };
         if pid < 0 {
@@ -1163,7 +1211,11 @@ impl Shell {
         unsafe {
             close(own_read);
             signal(SIGPIPE, SIG_DFL);
+            if pgrp {
+                setpgid(0, 0);
+            }
         }
+        self.set_job_signals(false);
         // A subshell starts with caught signals back at their defaults;
         // ignored ones stay ignored.
         let caught: Vec<String> = self.traps.iter().filter(|(_, a)| a.as_deref() != Some("")).map(|(k, _)| k.clone()).collect();
@@ -1871,6 +1923,17 @@ impl Shell {
             .iter()
             .map(|(n, f)| (*n as i32, f.as_ref().map_or(-1, |f| f.as_raw_fd())))
             .collect();
+        if self.job_sigs {
+            // Ignored dispositions survive exec; give the command the defaults.
+            unsafe {
+                cmd.pre_exec(|| {
+                    for s in [SIGTSTP, SIGTTIN, SIGTTOU] {
+                        signal(s, SIG_DFL);
+                    }
+                    Ok(())
+                });
+            }
+        }
         if !extra.is_empty() {
             // Only async-signal-safe calls run between fork and exec.
             unsafe {
@@ -2709,7 +2772,11 @@ impl Shell {
                 let kind = if name == "break" { FlowKind::Break } else { FlowKind::Continue };
                 Flow { kind, status: levels }
             }
-            "set" => self.builtin_set(args, io),
+            "set" => {
+                let flow = self.builtin_set(args, io);
+                self.sync_monitor();
+                flow
+            }
             "shift" => {
                 let n: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(1);
                 if n > self.positional.len() {
@@ -2922,6 +2989,8 @@ impl Shell {
             "times" => self.builtin_times(io),
             "wait" => self.builtin_wait(args, io),
             "kill" => self.builtin_kill(args, io),
+            "jobs" => self.builtin_jobs(args, io),
+            "fg" | "bg" => self.builtin_fg_bg(name, args, io),
             "builtin" => match args.first() {
                 None => Flow::normal(0),
                 Some(n) if n == "--" => self.builtin("builtin", &args[1..], io),
@@ -3258,30 +3327,241 @@ impl Shell {
         Flow::normal(0)
     }
 
-    /// `wait [pid...]`: without operands wait for every background job and
-    /// return 0; otherwise return the last operand's status (127 if unknown).
+    /// `wait [pid|%job...]`: without operands wait for every job and return 0;
+    /// otherwise return the last operand's status (127 if unknown).
     fn builtin_wait(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
-            for pid in std::mem::take(&mut self.jobs) {
-                wait_stages(&mut [Stage::Forked(pid)]);
+            while !self.jobs.is_empty() {
+                self.wait_job(0, false);
             }
             return Flow::normal(0);
         }
         let mut status = 0;
         for a in args {
-            let Some(idx) = a.parse::<i32>().ok().and_then(|p| self.jobs.iter().position(|&j| j == p)) else {
-                self.error(&format!("wait: {}: not a child of this shell", a), io);
-                status = 127;
+            let found = if a.starts_with('%') {
+                self.find_job(a)
+            } else if let Ok(pid) = a.parse::<i32>() {
+                self.jobs.iter().position(|j| j.pid == pid).ok_or_else(|| format!("{}: not a child of this shell", a))
+            } else {
+                self.error(&format!("wait: Illegal number: {}", a), io);
+                status = 2;
                 continue;
             };
-            let pid = self.jobs.remove(idx);
-            status = wait_stages(&mut [Stage::Forked(pid)])[0];
+            status = match found {
+                Ok(k) => self.wait_job(k, false),
+                Err(e) => {
+                    self.error(&format!("wait: {}", e), io);
+                    127
+                }
+            };
         }
         Flow::normal(status)
     }
 
-    /// `kill [-s sig | -n num | -SIG | -NUM] pid...` and `kill -l [status...]`.
-    /// Job specs (`%n`) need job control and are rejected.
+    /// Ignore (or restore) the stop signals a job-control shell must survive.
+    fn set_job_signals(&mut self, on: bool) {
+        if self.job_sigs != on {
+            let handler = if on { SIG_IGN } else { SIG_DFL };
+            for s in [SIGTSTP, SIGTTIN, SIGTTOU] {
+                unsafe { signal(s, handler) };
+            }
+            self.job_sigs = on;
+        }
+    }
+
+    /// Follow `set -m`: stop signals are ignored only with job control on a
+    /// terminal.
+    pub fn sync_monitor(&mut self) {
+        let on = self.opts.monitor && unsafe { isatty(0) } == 1;
+        self.set_job_signals(on);
+    }
+
+    /// Record job status changes without blocking. A job that stops becomes
+    /// the current job.
+    fn reap_jobs(&mut self) {
+        let mut stopped = Vec::new();
+        for (k, j) in self.jobs.iter_mut().enumerate() {
+            let mut raw = 0;
+            if !matches!(j.state, JobState::Done(_)) && unsafe { waitpid(j.pid, &mut raw, WNOHANG | WUNTRACED | WCONTINUED) } > 0 {
+                let state = job_state(raw);
+                if state == JobState::Stopped && j.state != JobState::Stopped {
+                    stopped.push(k);
+                }
+                j.state = state;
+            }
+        }
+        for (n, k) in stopped.into_iter().enumerate() {
+            let j = self.jobs.remove(k - n);
+            self.jobs.push(j);
+        }
+    }
+
+    /// Block until job `k` ends (or, with `untraced`, stops). A finished job
+    /// leaves the table. Returns its status (128 + signal when stopped).
+    fn wait_job(&mut self, k: usize, untraced: bool) -> i32 {
+        let j = &mut self.jobs[k];
+        if !matches!(j.state, JobState::Done(_)) {
+            let mut raw = 0;
+            // Fails with ECHILD in a subshell, where the job is a sibling.
+            j.state = if unsafe { waitpid(j.pid, &mut raw, if untraced { WUNTRACED } else { 0 }) } < 0 { JobState::Done(1 << 8) } else { job_state(raw) };
+        }
+        match j.state {
+            JobState::Done(raw) => {
+                self.jobs.remove(k);
+                wait_status(raw)
+            }
+            _ => {
+                let j = self.jobs.remove(k);
+                self.jobs.push(j);
+                128 + SIGTSTP
+            }
+        }
+    }
+
+    /// Resolve a job ID (POSIX XCU 3 "Job Control Job ID") to a table index.
+    fn find_job(&self, spec: &str) -> Result<usize, String> {
+        let rest = spec.strip_prefix('%').unwrap_or(spec);
+        let found = match rest {
+            "" | "%" | "+" => return self.current_job(0).ok_or_else(|| "no current job".to_string()),
+            "-" => return self.current_job(1).ok_or_else(|| "no previous job".to_string()),
+            _ if rest.bytes().all(|b| b.is_ascii_digit()) => self.jobs.iter().position(|j| j.id.to_string() == rest),
+            _ => {
+                let matches: Vec<usize> = match rest.strip_prefix('?') {
+                    Some(s) => (0..self.jobs.len()).filter(|&k| self.jobs[k].cmd.contains(s)).collect(),
+                    None => (0..self.jobs.len()).filter(|&k| self.jobs[k].cmd.starts_with(rest)).collect(),
+                };
+                if matches.len() > 1 {
+                    return Err(format!("{}: ambiguous", spec));
+                }
+                matches.first().copied()
+            }
+        };
+        found.ok_or_else(|| format!("{}: no such job", spec))
+    }
+
+    /// The current (`nth` 0) or previous (1) job: stopped jobs first, then the
+    /// rest, most recent first.
+    fn current_job(&self, nth: usize) -> Option<usize> {
+        let by_state = |stopped: bool| (0..self.jobs.len()).rev().filter(move |&k| (self.jobs[k].state == JobState::Stopped) == stopped);
+        by_state(true).chain(by_state(false)).nth(nth)
+    }
+
+    /// `jobs [-l|-p] [job...]`: report jobs; finished ones are then forgotten.
+    fn builtin_jobs(&mut self, args: &[String], io: &Io) -> Flow {
+        self.reap_jobs();
+        let (mut long, mut pids, mut i) = (false, false, 0);
+        while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+            i += 1;
+            if a == "--" {
+                break;
+            }
+            for c in a[1..].chars() {
+                match c {
+                    'l' => long = true,
+                    'p' => pids = true,
+                    _ => {
+                        self.error(&format!("jobs: -{}: invalid option", c), io);
+                        return Flow::normal(2);
+                    }
+                }
+            }
+        }
+        let mut status = 0;
+        let mut selected = Vec::new();
+        if args[i..].is_empty() {
+            selected.extend(0..self.jobs.len());
+        }
+        for a in &args[i..] {
+            match self.find_job(a) {
+                Ok(k) => selected.push(k),
+                Err(e) => {
+                    self.error(&format!("jobs: {}", e), io);
+                    status = 1;
+                }
+            }
+        }
+        let (cur, prev) = (self.current_job(0), self.current_job(1));
+        let mut out = String::new();
+        for &k in &selected {
+            let j = &self.jobs[k];
+            if pids {
+                out.push_str(&format!("{}\n", j.pid));
+                continue;
+            }
+            let mark = if Some(k) == cur { '+' } else if Some(k) == prev { '-' } else { ' ' };
+            let mut line = format!("[{}] {} ", j.id, mark);
+            if long {
+                line.push_str(&format!("{} ", j.pid));
+            }
+            line.push_str(&match j.state {
+                JobState::Running => "Running".to_string(),
+                JobState::Stopped => "Stopped".to_string(),
+                JobState::Done(raw) if raw & 0x7f != 0 => format!("SIG{}", SIGNALS.iter().find(|s| s.1 == raw & 0x7f).map_or("?", |s| s.0)),
+                JobState::Done(0) => "Done".to_string(),
+                JobState::Done(raw) => format!("Done({})", wait_status(raw)),
+            });
+            // dash's layout: the command starts in column 33.
+            out.push_str(&format!("{:<32} {}\n", line, j.cmd));
+        }
+        self.write_out(io, out.as_bytes());
+        let reported: Vec<usize> = selected.iter().filter(|&&k| matches!(self.jobs[k].state, JobState::Done(_))).map(|&k| self.jobs[k].id).collect();
+        self.jobs.retain(|j| !reported.contains(&j.id));
+        Flow::normal(status)
+    }
+
+    /// `fg [job]` / `bg [job...]`, only under `set -m`.
+    fn builtin_fg_bg(&mut self, name: &str, args: &[String], io: &Io) -> Flow {
+        if !self.opts.monitor {
+            self.error(&format!("{}: no job control", name), io);
+            return Flow::normal(2);
+        }
+        self.reap_jobs();
+        let current = ["%%".to_string()];
+        let specs = if args.is_empty() { &current[..] } else { args };
+        let mut status = 0;
+        for spec in specs {
+            let found = self.find_job(spec).and_then(|k| match self.jobs[k].pgid {
+                0 => Err(format!("{}: job not created under job control", spec)),
+                _ => Ok(k),
+            });
+            let k = match found {
+                Ok(k) => k,
+                Err(e) => {
+                    self.error(&format!("{}: {}", name, e), io);
+                    status = 2;
+                    continue;
+                }
+            };
+            let (id, pgid, cmd) = (self.jobs[k].id, self.jobs[k].pgid, self.jobs[k].cmd.clone());
+            if name == "bg" {
+                unsafe { kill(-pgid, SIGCONT) };
+                if self.jobs[k].state == JobState::Stopped {
+                    self.jobs[k].state = JobState::Running;
+                }
+                self.write_out(io, format!("[{}] {}\n", id, cmd).as_bytes());
+                continue;
+            }
+            self.write_out(io, format!("{}\n", cmd).as_bytes());
+            // The shell ignores SIGTTOU (`sync_monitor`), so it can take the
+            // terminal back after the job.
+            let tty = self.job_sigs;
+            if tty {
+                unsafe { tcsetpgrp(0, pgid) };
+            }
+            unsafe { kill(-pgid, SIGCONT) };
+            if self.jobs[k].state == JobState::Stopped {
+                self.jobs[k].state = JobState::Running;
+            }
+            status = self.wait_job(k, true);
+            if tty {
+                unsafe { tcsetpgrp(0, getpgrp()) };
+            }
+            return Flow::normal(status);
+        }
+        Flow::normal(status)
+    }
+
+    /// `kill [-s sig | -n num | -SIG | -NUM] pid|%job...` and `kill -l [status...]`.
     fn builtin_kill(&mut self, args: &[String], io: &Io) -> Flow {
         if args.first().is_some_and(|a| a == "-l") {
             if args.len() == 1 {
@@ -3334,11 +3614,16 @@ impl Shell {
         };
         let mut status = 0;
         for p in pids {
-            let err = match p.parse::<i32>() {
-                _ if p.starts_with('%') => format!("kill: {}: no job control", p),
+            // A job under `set -m` is signalled as a whole process group.
+            let target = if p.starts_with('%') {
+                self.find_job(p).map(|k| if self.jobs[k].pgid != 0 { -self.jobs[k].pgid } else { self.jobs[k].pid })
+            } else {
+                p.parse::<i32>().map_err(|_| format!("{}: arguments must be process IDs", p))
+            };
+            let err = match target {
                 Ok(pid) if unsafe { kill(pid, sig) } == 0 => continue,
                 Ok(_) => format!("kill: {}: {}", p, std::io::Error::last_os_error()),
-                Err(_) => format!("kill: {}: arguments must be process IDs", p),
+                Err(e) => format!("kill: {}", e),
             };
             self.error(&err, io);
             status = 1;
@@ -3509,6 +3794,7 @@ impl Shell {
             'C' => "noclobber",
             'n' => "noexec",
             'v' => "verbose",
+            'm' => "monitor",
             _ => return None,
         };
         self.option_by_name(name)
@@ -3526,13 +3812,14 @@ impl Shell {
             "noclobber" => &mut o.noclobber,
             "noexec" => &mut o.noexec,
             "verbose" => &mut o.verbose,
+            "monitor" => &mut o.monitor,
             _ => return None,
         })
     }
 
     /// `set -o` (human-readable) or `set +o` (commands that restore them).
     fn print_options(&mut self, human: bool, io: &Io) {
-        let names = ["allexport", "errexit", "noclobber", "noexec", "noglob", "nounset", "pipefail", "verbose", "xtrace"];
+        let names = ["allexport", "errexit", "monitor", "noclobber", "noexec", "noglob", "nounset", "pipefail", "verbose", "xtrace"];
         let mut out = String::new();
         for name in names {
             let on = *self.option_by_name(name).unwrap();
@@ -3548,7 +3835,7 @@ impl Shell {
     /// `$-`: the single-letter options that are on.
     fn option_letters(&self) -> String {
         let o = &self.opts;
-        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
+        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.monitor, 'm'), (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, c)| *c)
@@ -4058,7 +4345,7 @@ fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg" | "bg"
     )
 }
 
@@ -5555,4 +5842,34 @@ fn symbolic_umask(mask: u32, spec: &str) -> Option<u32> {
         }
     }
     Some(!allowed & 0o777)
+}
+
+/// Job state from a raw `waitpid` status (with WUNTRACED | WCONTINUED).
+fn job_state(raw: i32) -> JobState {
+    if raw == 0xffff {
+        JobState::Running // WIFCONTINUED
+    } else if raw & 0xff == 0x7f {
+        JobState::Stopped // WIFSTOPPED
+    } else {
+        JobState::Done(raw)
+    }
+}
+
+/// Command text shown by `jobs`, rebuilt from the AST.
+// ponytail: compound commands other than `( )` / `{ }` show their kind only;
+// keep the source span in the AST if `jobs` must echo them verbatim.
+fn job_text(stmt: &Stmt) -> String {
+    let list = |body: &[Stmt]| body.iter().map(job_text).collect::<Vec<_>>().join("; ");
+    match stmt {
+        Stmt::Simple(cmd) => cmd.words.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(" "),
+        Stmt::Pipeline(stages) => stages.iter().map(job_text).collect::<Vec<_>>().join(" | "),
+        Stmt::AndOr { left, op, right } => {
+            format!("{} {} {}", job_text(left), if *op == AndOrOp::And { "&&" } else { "||" }, job_text(right))
+        }
+        Stmt::Not(inner) => format!("! {}", job_text(inner)),
+        Stmt::Group(body) => format!("({})", list(body)),
+        Stmt::Braced { body, .. } => format!("{{ {}; }}", list(body)),
+        Stmt::Redirected { body, .. } => job_text(body),
+        other => other.name().to_string(),
+    }
 }

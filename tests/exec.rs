@@ -767,3 +767,43 @@ fn local_attributes_end_with_the_function() {
     run(&src);
     assert_eq!(fs::read_to_string(&out).unwrap(), "unset\n0\nnew\nexport x='a'\"'\"'b'\n0\n");
 }
+
+#[test]
+fn job_table_ids_and_jobs_output() {
+    // A child zrsh with stdin not a terminal: the non-tty job-control paths.
+    let script = "fg; echo fg=$?\n\
+                  sleep 0.2 & sleep 0.2 | cat & (exit 3) &\n\
+                  sleep 0.1; jobs\n\
+                  jobs; jobs -p %sleep 2>&1 | grep -c ambiguous\n\
+                  kill %?cat; wait %2; echo cat=$?\n\
+                  wait %1; echo one=$?; wait %%; echo none=$?\n\
+                  set -m; echo \"flags=$-\"\n\
+                  sleep 5 & kill -STOP %+; sleep 0.1; jobs\n\
+                  bg; jobs -l | grep -c Running; kill %1; wait %1; echo term=$?\n\
+                  sh -c 'exit 4' & fg; echo fg=$?\n";
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", script])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fg=2\n\
+         [1]   Running                    sleep 0.2\n\
+         [2] - Running                    sleep 0.2 | cat\n\
+         [3] + Done(3)                    (exit 3)\n\
+         [1] - Running                    sleep 0.2\n\
+         [2] + Running                    sleep 0.2 | cat\n\
+         1\n\
+         cat=143\n\
+         one=0\n\
+         none=127\n\
+         flags=m\n\
+         [1] + Stopped                    sleep 5\n\
+         [1] sleep 5\n\
+         1\n\
+         term=143\n\
+         sh -c 'exit 4'\n\
+         fg=4\n"
+    );
+}
