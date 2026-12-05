@@ -174,7 +174,7 @@ impl Default for Shell {
         // The environment is imported once; afterwards the shell's variables
         // are the only source, so `unset HOME` really unsets it.
         let mut env: HashMap<String, String> =
-            std::env::vars_os().map(|(k, v)| (crate::bytes::from_os(&k), crate::bytes::from_os(&v))).collect();
+            std::env::vars_os().map(|(k, v)| (crate::bytes::from_os_string(k), crate::bytes::from_os_string(v))).collect();
         let exported: HashSet<String> = env.keys().cloned().collect();
         // POSIX startup variables, as dash sets them: IFS from the
         // environment is ignored, PATH gets a default, PPID is our parent.

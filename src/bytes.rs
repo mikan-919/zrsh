@@ -76,6 +76,7 @@ fn decode_slow(bytes: &[u8]) -> String {
 }
 
 /// A shell string as the bytes it stands for.
+#[inline]
 pub fn encode(s: &str) -> Cow<'_, [u8]> {
     if !s.as_bytes().contains(&0xF4) {
         return Cow::Borrowed(s.as_bytes());
@@ -86,6 +87,7 @@ pub fn encode(s: &str) -> Cow<'_, [u8]> {
 }
 
 /// Append the bytes `s` stands for to `out`.
+#[inline]
 pub fn encode_into(s: &str, out: &mut Vec<u8>) {
     if !s.as_bytes().contains(&0xF4) {
         out.extend_from_slice(s.as_bytes());
@@ -105,8 +107,9 @@ pub fn push_char(out: &mut Vec<u8>, c: char) {
 
 /// Merge escaped bytes that together form valid UTF-8 (after joining
 /// strings, e.g. `$(printf '\303')$(printf '\251')` is `é`).
+#[inline]
 pub fn normalize(s: String) -> String {
-    if s.as_bytes().contains(&0xF4) { decode(&encode(&s)) } else { s }
+    if s.as_bytes().contains(&0xF4) { decode_slow(&encode(&s)) } else { s }
 }
 
 /// A shell string as an OS string (paths, exec arguments, environment).
@@ -122,6 +125,20 @@ pub fn os(s: &str) -> Cow<'_, std::ffi::OsStr> {
 pub fn from_os(s: &std::ffi::OsStr) -> String {
     use std::os::unix::ffi::OsStrExt;
     decode(s.as_bytes())
+}
+
+/// `from_os` for an owned OS string, reusing its buffer.
+pub fn from_os_string(s: std::ffi::OsString) -> String {
+    use std::os::unix::ffi::OsStringExt;
+    // OS strings hold no NUL, so ASCII needs no further check (startup
+    // imports the whole environment through here).
+    let v = s.into_vec();
+    if v.is_ascii() {
+        // SAFETY: ASCII is valid UTF-8.
+        unsafe { String::from_utf8_unchecked(v) }
+    } else {
+        decode_vec(v)
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use zrsh::{parse, Shell};
 const USAGE: &str = "usage: zrsh [--profile] [--parse-only] [-aCefimnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
 
 fn main() {
-    let args: Vec<String> = std::env::args_os().map(|a| zrsh::bytes::from_os(&a)).collect();
+    let args: Vec<String> = std::env::args_os().map(zrsh::bytes::from_os_string).collect();
     let mut shell = Shell::default();
     let mut profile = false;
     let mut parse_only = false;
