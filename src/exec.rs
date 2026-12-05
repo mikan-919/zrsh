@@ -5951,6 +5951,8 @@ struct Arith<'a> {
     chars: Vec<char>,
     pos: usize,
     shell: &'a mut Shell,
+    /// Nesting of variable values evaluated as expressions.
+    depth: u8,
 }
 
 type ArithResult = Result<i64, String>;
@@ -6074,24 +6076,52 @@ impl Arith<'_> {
         })
     }
 
-    fn var(&self, name: &str) -> ArithResult {
-        match self.shell.var(name) {
-            None => Ok(0),
-            Some(v) if v.trim().is_empty() => Ok(0),
-            Some(v) => parse_arith_number(v.trim()).ok_or_else(|| format!("{}: invalid number '{}'", name, v)),
+    fn var(&mut self, name: &str) -> ArithResult {
+        let Some(v) = self.shell.var(name) else { return Ok(0) };
+        let t = v.trim();
+        if t.is_empty() {
+            return Ok(0);
         }
+        if let Some(n) = parse_arith_number(t) {
+            return Ok(n);
+        }
+        // Like bash and ksh, a value that is not a number is evaluated as an
+        // expression (`x=y y=3`: `$((x))` is 3). A value naming an unset
+        // variable stays an error, as in dash.
+        let bad = || format!("{}: invalid number '{}'", name, v);
+        if self.depth >= 32 || (valid_name(t) && self.shell.var(t).is_none()) {
+            return Err(bad());
+        }
+        eval_arith_nested(t, self.shell, self.depth + 1).map_err(|_| bad())
     }
 }
 
+/// An ISO C integer constant: decimal, octal (`0`) or hex (`0x`), with an
+/// optional sign for variable values. Out-of-range values saturate, as with
+/// dash's `strtoimax`.
 fn parse_arith_number(text: &str) -> Option<i64> {
-    let (digits, radix) = if let Some(h) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        (h, 16)
-    } else if text.len() > 1 && text.starts_with('0') {
-        (&text[1..], 8)
-    } else {
-        (text, 10)
+    let (neg, t) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
     };
-    i64::from_str_radix(digits, radix).ok()
+    let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (h, 16)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (&t[1..], 8)
+    } else {
+        (t, 10)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let mag = u64::from_str_radix(digits, radix).unwrap_or(u64::MAX);
+    Some(match (neg, i64::try_from(mag)) {
+        (false, Ok(n)) => n,
+        (false, Err(_)) => i64::MAX,
+        (true, Ok(n)) => -n,
+        (true, Err(_)) => i64::MIN,
+    })
 }
 
 fn apply_binary(op: &str, a: i64, b: i64) -> ArithResult {
@@ -6113,6 +6143,7 @@ fn apply_binary(op: &str, a: i64, b: i64) -> ArithResult {
         "-" => a.wrapping_sub(b),
         "*" => a.wrapping_mul(b),
         "/" | "%" if b == 0 => return Err("division by zero".into()),
+        "/" | "%" if a == i64::MIN && b == -1 => return Err("division overflow".into()),
         "/" => a.wrapping_div(b),
         "%" => a.wrapping_rem(b),
         _ => unreachable!("unknown arithmetic operator {}", op),
@@ -6120,7 +6151,11 @@ fn apply_binary(op: &str, a: i64, b: i64) -> ArithResult {
 }
 
 fn eval_arith(expr: &str, shell: &mut Shell) -> ArithResult {
-    let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell };
+    eval_arith_nested(expr, shell, 0)
+}
+
+fn eval_arith_nested(expr: &str, shell: &mut Shell, depth: u8) -> ArithResult {
+    let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell, depth };
     let v = a.assign()?;
     a.skip_ws();
     if a.pos < a.chars.len() {
@@ -6167,6 +6202,17 @@ mod tests {
         assert_eq!(eval_arith("x <= 6", &mut shell), Ok(1));
         assert!(eval_arith("1 / 0", &mut shell).is_err());
         assert!(eval_arith("1 +", &mut shell).is_err());
+        assert!(eval_arith("09", &mut shell).is_err());
+        assert_eq!(eval_arith("0x1F + 010", &mut shell), Ok(39));
+        assert_eq!(eval_arith("9223372036854775808", &mut shell), Ok(i64::MAX));
+        assert!(eval_arith("(-9223372036854775807 - 1) / -1", &mut shell).is_err());
+        shell.set_var("y", "x + 1");
+        shell.set_var("z", "y");
+        assert_eq!(eval_arith("z * 2", &mut shell), Ok(14));
+        shell.set_var("z", "unset_name");
+        assert!(eval_arith("z", &mut shell).is_err());
+        shell.set_var("z", "z");
+        assert!(eval_arith("z", &mut shell).is_err());
     }
 
     #[test]
