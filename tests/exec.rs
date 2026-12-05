@@ -807,3 +807,9 @@ fn job_table_ids_and_jobs_output() {
          fg=4\n"
     );
 }
+
+#[test]
+fn if_without_taken_branch_exits_zero() {
+    let (status, _) = run("if false; then :; fi");
+    assert_eq!(status, 0);
+}

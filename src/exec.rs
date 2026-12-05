@@ -847,7 +847,10 @@ impl Shell {
                 }
                 match else_body {
                     Some(b) => self.exec_list(b, io, ctx),
-                    None => Flow::normal(0),
+                    None => {
+                        self.status = 0;
+                        Flow::normal(0)
+                    }
                 }
             }
             Stmt::While { cond, body, until } => {
