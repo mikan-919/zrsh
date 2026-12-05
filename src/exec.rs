@@ -1725,15 +1725,17 @@ impl Shell {
     }
 
     /// Expansion errors (`${x:?}`, `set -u`, array misuse) end a script; inside
-    /// a `{ } catch` body they go to the handler instead.
+    /// a `{ } catch` body they go to the handler instead. A malformed `${...}`
+    /// is a syntax error, status 2 as in dash.
     fn expansion_failed(&mut self, msg: &str, io: &Io) -> Flow {
         self.error(msg, io);
-        self.status = 1;
+        let status = if msg.starts_with("bad substitution") { 2 } else { 1 };
+        self.status = status;
         if self.strict {
-            self.error_status = 1;
-            return Flow { kind: FlowKind::Catch, status: 1 };
+            self.error_status = status;
+            return Flow { kind: FlowKind::Catch, status };
         }
-        self.fatal(1)
+        self.fatal(status)
     }
 
     fn check_errexit(&mut self, flow: Flow, ctx: &ExecCtx) -> Flow {

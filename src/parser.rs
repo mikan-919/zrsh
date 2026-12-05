@@ -385,6 +385,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
             i += 1;
         }
         let mut mixed = false;
+        let mut unclosed = false;
         while i < n {
             let ch = chars[i];
             if quote == Some(QuoteKind::Single) {
@@ -401,7 +402,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
             if quote == Some(QuoteKind::Double) {
                 if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
                     let end = subst_end(&chars, i).unwrap_or_else(|| {
-                        open = true;
+                        unclosed = true;
                         n
                     });
                     raw.extend(&chars[i..end]);
@@ -448,7 +449,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
             // spaces and operators inside `$(...)` stay part of the word.
             if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
                 let end = subst_end(&chars, i).unwrap_or_else(|| {
-                    open = true;
+                    unclosed = true;
                     n
                 });
                 raw.extend(&chars[i..end]);
@@ -493,6 +494,10 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
             }
             raw.push(ch);
             i += 1;
+        }
+        if unclosed {
+            tokens.push(Tok::Error("unterminated substitution".into()));
+            break;
         }
         if quote.is_some() {
             tokens.push(Tok::Error("unterminated quote".into()));
@@ -739,6 +744,13 @@ impl Parser {
             return Ok(stmt);
         }
         let redirects = self.parse_trailing_redirects()?;
+        // Only redirections may follow a compound command: `(a) b` is an
+        // error, but `(a) fi` closes an enclosing `if`.
+        if let Some(Tok::Word(w)) = self.peek() {
+            if !is_reserved(&w.raw) {
+                return Err(ParseError::new(format!("syntax error near unexpected word '{}'", w.raw)));
+            }
+        }
         if redirects.is_empty() {
             return Ok(stmt);
         }
@@ -964,7 +976,8 @@ impl Parser {
         // 'for' already consumed
         let line = self.line();
         let var = match self.next() {
-            Some(Tok::Word(w)) => w.raw,
+            Some(Tok::Word(w)) if valid_name(&w.raw) => w.raw,
+            Some(Tok::Word(w)) => return Err(ParseError::new(format!("bad for loop variable '{}'", w.raw))),
             _ => return Err(ParseError::new("expected variable after 'for'")),
         };
         let list = if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "in") {
