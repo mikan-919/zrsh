@@ -3201,7 +3201,7 @@ impl Shell {
                     return Flow::normal(2);
                 };
                 let (out, error) = printf_format(fmt, &args[1..]);
-                self.write_out(io, out.as_bytes());
+                self.write_out(io, &out);
                 match error {
                     Some(e) => {
                         self.error(&format!("printf: {}", e), io);
@@ -5034,14 +5034,15 @@ fn expand_escapes(s: &str) -> String {
 
 /// POSIX printf: `%[flags][width][.precision]conv` with flags `-+ #0`,
 /// `*` widths, conversions d i o u x X c s b e E f F g G, and format reuse
-/// while arguments remain.
-fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
+/// while arguments remain. Output is bytes: `\ooo` is one byte, and widths,
+/// precisions and `%c` count bytes, as in C.
+fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
     // First error (invalid number or conversion); printing goes on except
     // after an invalid conversion or `\c` in %b.
     let mut error: Option<String> = None;
     let mut stop = false;
     let chars: Vec<char> = fmt.chars().collect();
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut args = args.iter();
     loop {
         let mut used = false;
@@ -5056,22 +5057,22 @@ fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
                         val = val * 8 + chars[j].to_digit(8).unwrap();
                         j += 1;
                     }
-                    out.extend(char::from_u32(val));
+                    out.push(val as u8);
                     i = j;
                 } else {
-                    out.push_str(&expand_escapes(&chars[i..i + 2].iter().collect::<String>()));
+                    out.extend_from_slice(expand_escapes(&chars[i..i + 2].iter().collect::<String>()).as_bytes());
                     i += 2;
                 }
                 continue;
             }
             if chars[i] != '%' {
-                out.push(chars[i]);
+                out.extend_from_slice(chars[i].encode_utf8(&mut [0; 4]).as_bytes());
                 i += 1;
                 continue;
             }
             i += 1;
             if chars.get(i) == Some(&'%') {
-                out.push('%');
+                out.push(b'%');
                 i += 1;
                 continue;
             }
@@ -5084,7 +5085,7 @@ fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
                 if chars.get(*i) == Some(&'*') {
                     *i += 1;
                     *used = true;
-                    return Some(args.next().map_or(0, |a| printf_int(a).0));
+                    return Some(args.next().map_or(0, |a| printf_int(a).0.clamp(i64::MIN as i128, i64::MAX as i128) as i64));
                 }
                 let start = *i;
                 while *i < chars.len() && chars[*i].is_ascii_digit() {
@@ -5108,28 +5109,30 @@ fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
             let arg = args.next();
             used |= arg.is_some();
             let arg = arg.map(String::as_str).unwrap_or("");
-            let body = match conv {
-                's' => arg.chars().take(precision.unwrap_or(usize::MAX)).collect(),
-                // %b also accepts \ddd (as dash and bash do), not only \0ddd;
-                // `\c` ends all output.
+            let cut = |b: &[u8]| b[..b.len().min(precision.unwrap_or(usize::MAX))].to_vec();
+            let body: Vec<u8> = match conv {
+                's' => cut(arg.as_bytes()),
+                // %b takes the echo escapes (\0ddd and \ddd); `\c` ends all output.
                 'b' => {
-                    let mut text = b_octal(arg);
-                    if let Some(cut) = text.find("\\c") {
-                        text.truncate(cut);
-                        stop = true;
-                    }
-                    expand_escapes(&text).chars().take(precision.unwrap_or(usize::MAX)).collect()
+                    let mut text = Vec::new();
+                    stop = echo_escapes(arg, &mut text);
+                    cut(&text)
                 }
-                'c' => arg.chars().next().map(String::from).unwrap_or_default(),
+                'c' => arg.as_bytes().first().map(|&b| vec![b]).unwrap_or_default(),
                 'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
-                    let (n, ok) = printf_int(arg);
+                    let (v, ok) = printf_int(arg);
+                    let signed = matches!(conv, 'd' | 'i');
+                    // Out of range: clamp and fail, as dash (strtoimax/strtoumax) does.
+                    let (lo, hi) = if signed { (i64::MIN as i128, i64::MAX as i128) } else { (-(u64::MAX as i128), u64::MAX as i128) };
                     if !ok {
                         error.get_or_insert(format!("{}: invalid number", arg));
+                    } else if v < lo || v > hi {
+                        error.get_or_insert(format!("{}: Numerical result out of range", arg));
                     }
-                    if matches!(conv, 'd' | 'i') {
-                        printf_signed(n, &flags, precision)
+                    if signed {
+                        printf_signed(v.clamp(lo, hi) as i64, &flags, precision)
                     } else {
-                    let n = n as u64;
+                    let n = if v < lo || v > hi { u64::MAX } else { v as u64 };
                     let digits = match conv {
                         'u' => n.to_string(),
                         'o' => format!("{:o}", n),
@@ -5144,19 +5147,20 @@ fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
                         _ => digits,
                     }
                     }
+                    .into_bytes()
                 }
                 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
                     let v: f64 = arg.trim().parse().unwrap_or(0.0);
                     let s = printf_float(v.abs(), conv, precision.unwrap_or(6), flags.contains('#'));
                     let sign = if v.is_sign_negative() && v != 0.0 { "-" } else if flags.contains('+') { "+" } else if flags.contains(' ') { " " } else { "" };
-                    format!("{}{}", sign, s)
+                    format!("{}{}", sign, s).into_bytes()
                 }
                 other => {
                     error = Some(format!("%{}: invalid conversion", other));
                     return (out, error);
                 }
             };
-            out.push_str(&printf_pad(body, width.unwrap_or(0) as usize, &flags, conv, precision));
+            out.extend_from_slice(&printf_pad(body, width.unwrap_or(0) as usize, &flags, conv, precision));
             if stop {
                 return (out, error);
             }
@@ -5171,14 +5175,15 @@ fn printf_format(fmt: &str, args: &[String]) -> (String, Option<String>) {
 
 /// Numeric printf operand: (value of the longest numeric prefix, whether
 /// the whole operand was a number). Leading blanks are allowed; `'c` gives
-/// the character code.
-fn printf_int(arg: &str) -> (i64, bool) {
+/// the character code (0 with no character). The magnitude saturates just
+/// above u64::MAX so callers can detect overflow.
+fn printf_int(arg: &str) -> (i128, bool) {
     let a = arg.trim_start();
     if a.is_empty() {
         return (0, true);
     }
-    if let Some(c) = a.strip_prefix(['\'', '"']).and_then(|r| r.chars().next()) {
-        return (c as i64, true);
+    if let Some(r) = a.strip_prefix(['\'', '"']) {
+        return (r.chars().next().map_or(0, |c| c as i128), true);
     }
     let (neg, rest) = match a.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -5192,7 +5197,7 @@ fn printf_int(arg: &str) -> (i64, bool) {
         (10, rest)
     };
     let n = body.chars().take_while(|c| c.is_digit(radix)).count();
-    let v = if n == 0 { 0 } else { i64::from_str_radix(&body[..n], radix).unwrap_or(i64::MAX) };
+    let v = if n == 0 { 0 } else { u64::from_str_radix(&body[..n], radix).map_or(u64::MAX as i128 + 1, i128::from) };
     let ok = n == body.len() && (n > 0 || radix == 8);
     (if neg { -v } else { v }, ok)
 }
@@ -5243,24 +5248,26 @@ fn printf_float(v: f64, conv: char, precision: usize, alt: bool) -> String {
     if conv.is_ascii_uppercase() { s.to_uppercase() } else { s }
 }
 
-fn printf_pad(body: String, width: usize, flags: &str, conv: char, precision: Option<usize>) -> String {
-    let len = body.chars().count();
-    if len >= width {
+fn printf_pad(mut body: Vec<u8>, width: usize, flags: &str, conv: char, precision: Option<usize>) -> Vec<u8> {
+    if body.len() >= width {
         return body;
     }
-    let fill = width - len;
+    let fill = width - body.len();
     if flags.contains('-') {
-        return format!("{}{}", body, " ".repeat(fill));
+        body.resize(width, b' ');
+        return body;
     }
     let numeric = "diouxXeEfFgG".contains(conv);
     // `0` pads after the sign; ignored for integers with a precision.
-    if flags.contains('0') && numeric && !(precision.is_some() && "diouxX".contains(conv)) {
-        let sign_len = body.chars().take_while(|c| "+- ".contains(*c)).count()
-            + if body.starts_with("0x") || body.starts_with("0X") { 2 } else { 0 };
-        let (sign, rest) = body.split_at(sign_len);
-        return format!("{}{}{}", sign, "0".repeat(fill), rest);
-    }
-    format!("{}{}", " ".repeat(fill), body)
+    let zero = flags.contains('0') && numeric && !(precision.is_some() && "diouxX".contains(conv));
+    let at = if zero {
+        body.iter().take_while(|c| b"+- ".contains(c)).count()
+            + if body.starts_with(b"0x") || body.starts_with(b"0X") { 2 } else { 0 }
+    } else {
+        0
+    };
+    body.splice(at..at, std::iter::repeat_n(if zero { b'0' } else { b' ' }, fill));
+    body
 }
 
 // ---------- glob modifiers (spec §4) ----------
@@ -6176,7 +6183,7 @@ mod tests {
         assert_eq!(out, b"\xff7\x00\x018\\8\\");
         assert!(echo_escapes("ab\\cde", &mut out));
         assert!(out.ends_with(b"ab"));
-        assert_eq!(printf_format("%s-%d\n", &["x".into(), "3".into()]).0, "x-3\n");
+        assert_eq!(printf_format("%s-%d\n", &["x".into(), "3".into()]).0, b"x-3\n");
     }
 
     #[test]
@@ -6243,23 +6250,6 @@ fn home_of(user: &str) -> Option<String> {
         let f: Vec<&str> = line.split(':').collect();
         (f.len() > 5 && f[0] == user).then(|| f[5].to_string())
     })
-}
-
-/// Rewrite `\ddd` (first digit 1-7) as `\0ddd` so `expand_escapes` reads it.
-fn b_octal(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len());
-    let mut chars = arg.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c == '\\' {
-            match chars.peek() {
-                Some('1'..='7') => out.push('0'),
-                Some(_) => out.push(chars.next().unwrap()),
-                None => {}
-            }
-        }
-    }
-    out
 }
 
 /// Resolve `.` and `..` textually, as `cd -L` does.
