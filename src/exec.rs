@@ -2277,7 +2277,7 @@ impl Shell {
         };
         // POSIX: 127 when the command is not found, 126 when it cannot run.
         let child = spawned.map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => (format!("{}: not found", words[0]), 127),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename => (format!("{}: not found", words[0]), 127),
             io::ErrorKind::PermissionDenied => (format!("{}: permission denied", words[0]), 126),
             _ => (format!("{}: {}", words[0], e), 126),
         })?;
@@ -2352,7 +2352,12 @@ impl Shell {
         let program = if words[0].contains('/') {
             words[0].clone()
         } else {
-            let path = if default_path { DEFAULT_COMMAND_PATH.to_string() } else { self.var("PATH").unwrap_or_default() };
+            // `PATH=dir cmd` searches dir, as in dash and bash.
+            let path = match assignments.iter().rfind(|(k, _)| k == "PATH") {
+                _ if default_path => DEFAULT_COMMAND_PATH.to_string(),
+                Some((_, p)) => p.clone(),
+                None => self.var("PATH").unwrap_or_default(),
+            };
             find_on_path(&words[0], &path).ok_or_else(|| "not found".to_string())?
         };
         let mut cmd = Command::new(&program);
@@ -3193,7 +3198,10 @@ impl Shell {
                 if newline {
                     out.push(b'\n');
                 }
-                self.write_out(io, &out);
+                if !self.write_out(io, &out) {
+                    self.error("echo: write error", io);
+                    return Flow::normal(1);
+                }
                 Flow::normal(0)
             }
             "printf" => {
@@ -3202,8 +3210,10 @@ impl Shell {
                     self.error("printf: usage: printf format [argument...]", io);
                     return Flow::normal(2);
                 };
-                let (out, error) = printf_format(fmt, &args[1..]);
-                self.write_out(io, &out);
+                let (out, mut error) = printf_format(fmt, &args[1..]);
+                if !self.write_out(io, &out) {
+                    error.get_or_insert("write error".into());
+                }
                 match error {
                     Some(e) => {
                         self.error(&format!("printf: {}", e), io);
@@ -4142,7 +4152,9 @@ impl Shell {
                     Err(_) => normalize_signal(a).map(|name| signal_number(&name).unwrap_or(0).to_string()),
                 };
                 match line {
-                    Some(l) => self.write_out(io, format!("{}\n", l).as_bytes()),
+                    Some(l) => {
+                        self.write_out(io, format!("{}\n", l).as_bytes());
+                    }
                     None => {
                         self.error(&format!("kill: {}: invalid signal specification", a), io);
                         status = 1;
@@ -4560,7 +4572,8 @@ impl Shell {
         Flow::normal(if eof { 1 } else { 0 })
     }
 
-    fn write_out(&self, io: &Io, bytes: &[u8]) {
+    /// Whether the write succeeded (`echo hi >/dev/full` fails).
+    fn write_out(&self, io: &Io, bytes: &[u8]) -> bool {
         let res = match &io.stdout {
             OutputStream::Inherit => io::stdout().write_all(bytes),
             OutputStream::File(f) => (&*f).write_all(bytes),
@@ -4573,12 +4586,13 @@ impl Shell {
         // Rust ignores SIGPIPE and sockets write with MSG_NOSIGNAL, so a
         // closed reader shows up as EPIPE. Die the way a POSIX shell would
         // (status 141) instead of looping on writes nobody reads.
-        if res.is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
+        if res.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
             unsafe {
                 signal(SIGPIPE, SIG_DFL);
                 raise(SIGPIPE);
             }
         }
+        res.is_ok()
     }
 
     fn error(&self, msg: &str, io: &Io) {
@@ -6373,7 +6387,8 @@ fn pieces_text(pieces: &[Piece]) -> String {
 }
 
 /// Make single quotes literal (`\'`), leaving nested substitutions alone;
-/// used for `${x:-word}` inside double quotes.
+/// used for `${x:-word}` inside double quotes. A backslash there quotes only
+/// `$ ` " \ }`, so `\z` stays `\z`.
 fn escape_single_quotes(word: &str) -> String {
     let chars: Vec<char> = word.chars().collect();
     let mut out = String::new();
@@ -6381,6 +6396,9 @@ fn escape_single_quotes(word: &str) -> String {
     while i < chars.len() {
         match chars[i] {
             '\\' => {
+                if chars.get(i + 1).is_some_and(|c| !"$`\"\\}\n".contains(*c)) {
+                    out.push('\\');
+                }
                 out.extend(&chars[i..(i + 2).min(chars.len())]);
                 i += 2;
             }
