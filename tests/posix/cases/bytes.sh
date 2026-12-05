@@ -20,3 +20,7 @@ for f in "$dir"/f*; do printf %s "${f##*/}" | hex; done
 rm -r "$dir"
 sh -c 'printf %s "$1"' sh "$x" | hex
 X=$x sh -c 'printf %s "$X"' | hex
+# NUL bytes are dropped: shell strings cannot hold them.
+n=$(printf 'a\000b\000'); echo "${#n}"; printf %s "$n" | hex
+printf '.\000.\n' | { read -r r; echo "${#r}"; }
+printf '\000x\n' | { read -r r; printf %s "${r#?}" | hex; echo; }

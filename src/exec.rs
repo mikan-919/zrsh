@@ -6389,6 +6389,10 @@ fn dollar_single_quote(chars: &[char], start: usize) -> (String, usize) {
             other => out.push(other), // \\ \' \" and anything else
         }
     }
+    // A NUL byte ends the string, as in bash: shell strings hold no NUL.
+    if let Some(k) = out.find('\0') {
+        out.truncate(k);
+    }
     (normalize(out), (i + 1).min(chars.len()))
 }
 
