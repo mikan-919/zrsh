@@ -813,3 +813,9 @@ fn if_without_taken_branch_exits_zero() {
     let (status, _) = run("if false; then :; fi");
     assert_eq!(status, 0);
 }
+
+#[test]
+fn plain_brace_group_is_posix() {
+    let (status, _) = run("{ false; x=after; }; [ \"$x\" = after ]");
+    assert_eq!(status, 0);
+}

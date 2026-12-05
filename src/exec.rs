@@ -1338,6 +1338,11 @@ impl Shell {
                 }
                 self.exec_stmt(body, &body_io, ctx)
             }
+            Stmt::Braced { body, catch: None, always: None } => {
+                // Plain POSIX `{ ...; }`: no structured error handling.
+                self.profile.flows += 1;
+                self.exec_list(body, io, ctx)
+            }
             Stmt::Braced { body, catch, always } => {
                 self.profile.flows += 1;
                 let saved_opts = self.opts.clone();
