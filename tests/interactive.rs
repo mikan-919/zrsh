@@ -205,3 +205,46 @@ fn terminal_session() {
         assert!(out.contains(want), "missing {want:?} in {out:?}");
     }
 }
+
+/// The line editor on a real terminal, through `script` (util-linux); skipped
+/// when it is not available. Types a line edited with an arrow key, Tab
+/// completion and an up-arrow history recall.
+#[test]
+fn line_editor_on_a_pty() {
+    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !probe.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no util-linux script");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zrsh-pty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("uniquefile_abc"), "").unwrap();
+    let hist = dir.join("hist");
+    let mut child = Command::new("script")
+        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
+        .current_dir(&dir)
+        .env_remove("SHELL")
+        .env("TERM", "xterm")
+        .env("HISTFILE", &hist)
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // Left inserts before `z`, End goes back to the end, Tab completes the file.
+    for keys in ["echo xz\x1b[Dy\x1b[F uniq\t\r", "\x1b[A\r", "echo $PWD >/dev/null\r", "exit\r"] {
+        pause(400);
+        stdin.write_all(keys.as_bytes()).unwrap();
+    }
+    pause(400);
+    drop(stdin);
+    let (_, out, _) = finish(child);
+    assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 2, "{out:?}");
+    assert!(out.contains("警告: echo"), "{out:?}");
+    let saved = std::fs::read_to_string(&hist).unwrap();
+    assert_eq!(saved, "echo xyz uniquefile_abc \necho $PWD >/dev/null\nexit\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

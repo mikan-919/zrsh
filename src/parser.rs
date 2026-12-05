@@ -161,15 +161,23 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
 
 /// Tokens and the source line each starts on, numbering from `first_line`.
 pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
-    let (tokens, lines, _) = scan(src, first_line);
+    let (tokens, lines, _, _) = scan(src, first_line);
     (tokens, lines)
+}
+
+/// Tokens with the char range of the source each came from, for the line
+/// editor. Comments and blanks fall between ranges; a here-document body is
+/// inside the range of the newline token that reads it.
+pub fn token_spans(src: &str) -> Vec<(Tok, usize, usize)> {
+    let (tokens, _, _, spans) = scan(src, 1);
+    tokens.into_iter().zip(spans).map(|(t, (s, e))| (t, s, e)).collect()
 }
 
 /// Whether `src` is an unfinished command that more lines could complete:
 /// an open quote, substitution or here-document, a trailing `\`-newline, or
 /// a parse that ran out of input (`if` without `fi`, a trailing `|` / `&&`).
 pub fn needs_more(src: &str, aliases: &HashMap<String, String>) -> bool {
-    let (tokens, lines, open) = scan(src, 1);
+    let (tokens, lines, open, _) = scan(src, 1);
     if open || tokens.iter().any(|t| matches!(t, Tok::Error(_))) {
         return true;
     }
@@ -185,20 +193,23 @@ pub fn needs_more(src: &str, aliases: &HashMap<String, String>) -> bool {
 }
 
 /// `token_lines`, plus whether the input ended inside a construct
-/// (here-document, substitution, `$'...'`, `\`-newline).
-fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool) {
+/// (here-document, substitution, `$'...'`, `\`-newline) and the char
+/// range each token came from.
+fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, usize)>) {
     let mut open = false;
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut tokens: Vec<Tok> = Vec::new();
     // Char index each token starts at; every token comes from one loop pass.
     let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     // Here-docs whose body has not been read yet: (token index, delimiter, <<-).
     let mut pending_here_docs: Vec<(usize, String, bool)> = Vec::new();
     let mut i = 0usize;
     let mut tok_start = 0usize;
     while i < n {
         starts.resize(tokens.len(), tok_start);
+        ends.resize(tokens.len(), i);
         tok_start = i;
         let c = chars[i];
         if c == '\\' && chars.get(i + 1) == Some(&'\n') {
@@ -511,6 +522,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool) {
         tokens.push(Tok::Word(Word { raw, quoted: kind }));
     }
     starts.resize(tokens.len(), tok_start);
+    ends.resize(tokens.len(), i.min(n));
     open |= !pending_here_docs.is_empty();
     let (mut line, mut at) = (first_line, 0);
     let lines = starts
@@ -521,7 +533,8 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool) {
             line
         })
         .collect();
-    (tokens, lines, open)
+    let spans = starts.into_iter().zip(ends).collect();
+    (tokens, lines, open, spans)
 }
 
 #[derive(Debug, Clone)]

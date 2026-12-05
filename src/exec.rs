@@ -164,6 +164,8 @@ pub struct Shell {
     pub traps: HashMap<String, Option<String>>,
     pub opts: Options,
     pub profile: Profile,
+    /// Line editor, when an interactive shell reads from a terminal.
+    editor: Option<Rc<RefCell<crate::editor::Editor>>>,
 }
 
 impl Default for Shell {
@@ -213,6 +215,7 @@ impl Default for Shell {
             traps: HashMap::default(),
             opts: Options::default(),
             profile: Profile::default(),
+            editor: None,
         };
         let pwd = shell.logical_pwd();
         shell.globals.insert("PWD".into(), pwd);
@@ -269,6 +272,7 @@ extern "C" {
     fn setpgid(pid: i32, pgid: i32) -> i32;
     fn getpgrp() -> i32;
     fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+    fn tcgetpgrp(fd: i32) -> i32;
     fn siginterrupt(sig: i32, flag: i32) -> i32;
     fn geteuid() -> u32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
@@ -417,7 +421,7 @@ fn wait_pid(pid: i32, flags: i32) -> Option<i32> {
 
 /// Ctrl-C in an interactive shell: the handler sets it; the input line or
 /// the running command line is then abandoned (status 130).
-static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The shell is reading input, so a Ctrl-Z has nothing to refuse.
 static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -765,6 +769,13 @@ impl Shell {
             }
             warned = false;
             self.error_exit = false;
+            if let Some(ed) = self.editor.clone() {
+                ed.borrow_mut().add_history(self, buf.trim_end_matches('\n'));
+                // Spec §1 principle 4: warnings only; the command runs as typed.
+                for w in crate::editor::warnings(self, &buf) {
+                    eprintln!("zrsh: 警告: {}", w);
+                }
+            }
             let flow = self.run_source(&buf, first_line, &io, &mut ctx);
             first_line += buf.matches('\n').count() as u32;
             buf.clear();
@@ -794,6 +805,28 @@ impl Shell {
             signal(SIGQUIT, SIG_IGN);
             signal(SIGTERM, SIG_IGN);
         }
+        // Started in the background: stop until the terminal is ours, as
+        // POSIX shells do. An orphaned process group is never stopped by
+        // SIGTTIN, so give up after a while instead of taking the terminal.
+        if self.job_control() && unsafe { isatty(0) } == 1 {
+            let mut tries = 0;
+            loop {
+                let fg = unsafe { tcgetpgrp(0) };
+                if fg < 0 || fg == unsafe { getpgrp() } {
+                    break;
+                }
+                tries += 1;
+                if tries > 64 {
+                    eprintln!("zrsh: 端末が前景にならないため、ジョブ制御を無効にします");
+                    self.opts.monitor = false;
+                    break;
+                }
+                unsafe {
+                    signal(SIGTTIN, SIG_DFL);
+                    kill(0, SIGTTIN);
+                }
+            }
+        }
         self.sync_monitor();
         if self.job_sigs {
             unsafe {
@@ -806,6 +839,10 @@ impl Shell {
         }
         if self.var("PS2").is_none() {
             self.set_var("PS2", "> ");
+        }
+        let term = self.var("TERM").unwrap_or_default();
+        if unsafe { isatty(0) == 1 && isatty(2) == 1 } && !term.is_empty() && term != "dumb" {
+            self.editor = Some(Rc::new(RefCell::new(crate::editor::Editor::new())));
         }
         if let Some(env) = self.var("ENV") {
             let path = self.expand_here_doc(&env, io).unwrap_or(env);
@@ -826,8 +863,13 @@ impl Shell {
     /// seekable file is read in blocks and the offset moved back to the end
     /// of the line, anything else is read a byte at a time. `None` at end of
     /// input, or when Ctrl-C interrupts (`INTERRUPTED` set).
-    // The line editor will replace this for terminals.
+    /// On a terminal (TERM set and not `dumb`) the line editor reads instead.
     fn read_line(&mut self, prompt: Option<&str>) -> Option<String> {
+        if let Some(ed) = self.editor.clone() {
+            if unsafe { isatty(0) == 1 && isatty(2) == 1 } {
+                return ed.borrow_mut().read_line(self, prompt.unwrap_or(""));
+            }
+        }
         if let Some(p) = prompt {
             let _ = io::stderr().write_all(p.as_bytes());
         }
@@ -2456,6 +2498,14 @@ impl Shell {
         } else if let Some(frame) = self.local_arrays.last_mut() {
             frame.entry(name.to_string()).or_default();
         }
+    }
+
+    /// `name` is a zrsh array or associative array.
+    pub(crate) fn is_array(&self, name: &str) -> bool {
+        self.local_arrays.iter().any(|f| f.contains_key(name))
+            || self.arrays.contains_key(name)
+            || self.local_assocs.iter().any(|f| f.contains_key(name))
+            || self.assocs.contains_key(name)
     }
 
     fn array_values(&self, name: &str) -> Option<Vec<String>> {
@@ -4857,7 +4907,15 @@ extern "C" fn on_trapped_signal(sig: i32) {
     }
 }
 
-fn is_builtin(name: &str) -> bool {
+/// Every builtin, for completion; `is_builtin` stays a `match` because it
+/// runs on every command. Keep the two in sync (a test checks this side).
+pub(crate) const BUILTIN_NAMES: &[&str] = &[
+    ":", ".", "break", "cd", "continue", "eval", "exec", "exit", "export", "false", "local", "printf", "pwd", "read",
+    "readonly", "return", "set", "shift", "test", "[", "times", "trap", "true", "type", "ulimit", "umask", "unset",
+    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg",
+];
+
+pub(crate) fn is_builtin(name: &str) -> bool {
     matches!(
         name,
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
