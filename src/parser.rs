@@ -161,6 +161,33 @@ pub fn token_stream(src: &str) -> Vec<Tok> {
 
 /// Tokens and the source line each starts on, numbering from `first_line`.
 pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
+    let (tokens, lines, _) = scan(src, first_line);
+    (tokens, lines)
+}
+
+/// Whether `src` is an unfinished command that more lines could complete:
+/// an open quote, substitution or here-document, a trailing `\`-newline, or
+/// a parse that ran out of input (`if` without `fi`, a trailing `|` / `&&`).
+pub fn needs_more(src: &str, aliases: &HashMap<String, String>) -> bool {
+    let (tokens, lines, open) = scan(src, 1);
+    if open || tokens.iter().any(|t| matches!(t, Tok::Error(_))) {
+        return true;
+    }
+    let mut parser = Parser::new(tokens, lines);
+    loop {
+        parser.set_aliases(aliases);
+        match parser.parse_next_line() {
+            Ok(None) => return false,
+            Ok(Some(_)) => {}
+            Err(_) => return parser.eof_seen.get(),
+        }
+    }
+}
+
+/// `token_lines`, plus whether the input ended inside a construct
+/// (here-document, substitution, `$'...'`, `\`-newline).
+fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool) {
+    let mut open = false;
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut tokens: Vec<Tok> = Vec::new();
@@ -176,6 +203,7 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
         let c = chars[i];
         if c == '\\' && chars.get(i + 1) == Some(&'\n') {
             i += 2; // line continuation between words
+            open |= i == n;
             continue;
         }
         if c == ' ' || c == '\t' {
@@ -186,6 +214,7 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
             i += 1;
             for (idx, delim, strip_tabs) in pending_here_docs.drain(..) {
                 let mut body = String::new();
+                open = true; // until the delimiter line is found
                 while i < n {
                     let end = chars[i..].iter().position(|&c| c == '\n').map_or(n, |p| i + p);
                     let mut line: String = chars[i..end].iter().collect();
@@ -194,6 +223,7 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
                         line = line.trim_start_matches('\t').to_string();
                     }
                     if line == delim {
+                        open = false;
                         break;
                     }
                     body.push_str(&line);
@@ -359,7 +389,10 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
             }
             if quote == Some(QuoteKind::Double) {
                 if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
-                    let end = subst_end(&chars, i).unwrap_or(n);
+                    let end = subst_end(&chars, i).unwrap_or_else(|| {
+                        open = true;
+                        n
+                    });
                     raw.extend(&chars[i..end]);
                     i = end;
                     continue;
@@ -393,6 +426,7 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
                 while j < n && chars[j] != '\'' {
                     j += if chars[j] == '\\' { 2 } else { 1 };
                 }
+                open |= j >= n;
                 let end = (j + 1).min(n);
                 raw.extend(&chars[i..end]);
                 i = end;
@@ -402,7 +436,10 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
             // unquoted mode: substitutions are scanned before delimiters so
             // spaces and operators inside `$(...)` stay part of the word.
             if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
-                let end = subst_end(&chars, i).unwrap_or(n);
+                let end = subst_end(&chars, i).unwrap_or_else(|| {
+                    open = true;
+                    n
+                });
                 raw.extend(&chars[i..end]);
                 i = end;
                 mixed = true;
@@ -415,6 +452,8 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
                 if chars[i + 1] != '\n' {
                     raw.push(ch);
                     raw.push(chars[i + 1]);
+                } else {
+                    open |= i + 2 == n;
                 }
                 i += 2; // `\<newline>` is a line continuation
                 continue;
@@ -472,6 +511,7 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
         tokens.push(Tok::Word(Word { raw, quoted: kind }));
     }
     starts.resize(tokens.len(), tok_start);
+    open |= !pending_here_docs.is_empty();
     let (mut line, mut at) = (first_line, 0);
     let lines = starts
         .iter()
@@ -481,7 +521,7 @@ pub fn token_lines(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>) {
             line
         })
         .collect();
-    (tokens, lines)
+    (tokens, lines, open)
 }
 
 #[derive(Debug, Clone)]
@@ -497,11 +537,13 @@ pub struct Parser {
     /// Token index of the word after an alias whose value ends in a blank;
     /// that word is checked for an alias too.
     alias_next_at: Option<usize>,
+    /// The parser looked past the last token (see `needs_more`).
+    eof_seen: std::cell::Cell<bool>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Tok>, lines: Vec<u32>) -> Self {
-        Parser { tokens, lines, pos: 0, aliases: HashMap::new(), alias_regions: Vec::new(), alias_next_at: None }
+        Parser { tokens, lines, pos: 0, aliases: HashMap::new(), alias_regions: Vec::new(), alias_next_at: None, eof_seen: Default::default() }
     }
 
     /// Aliases to substitute from here on (callers update them between lines).
@@ -512,6 +554,7 @@ impl Parser {
     /// Parse the commands on the next line (a compound command may span
     /// several lines). `None` at end of input.
     pub fn parse_next_line(&mut self) -> Result<Option<Vec<Stmt>>, ParseError> {
+        self.eof_seen.set(false);
         self.skip_nl();
         self.reject_bare_separator()?;
         if self.peek().is_none() {
@@ -571,15 +614,20 @@ impl Parser {
     }
 
     fn peek(&self) -> Option<&Tok> {
-        self.tokens.get(self.pos)
+        self.peek_at(0)
     }
 
     fn peek_at(&self, i: usize) -> Option<&Tok> {
-        self.tokens.get(self.pos + i)
+        let tok = self.tokens.get(self.pos + i);
+        if tok.is_none() {
+            self.eof_seen.set(true);
+        }
+        tok
     }
 
     fn next(&mut self) -> Option<Tok> {
         if self.pos >= self.tokens.len() {
+            self.eof_seen.set(true);
             return None;
         }
         let tok = self.tokens[self.pos].clone();
