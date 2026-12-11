@@ -104,6 +104,17 @@ fn finished_jobs_are_reported_before_the_prompt() {
     assert!(err.contains("[1] ") && err.contains("Done                       sleep 0.1 | sleep 0.1\n"), "{err}");
 }
 
+/// `set -b`: a job that ends while a foreground command runs is reported at
+/// once, not before the next prompt.
+#[test]
+fn notify_reports_jobs_at_once() {
+    let input = "exec 2>&1\nset -b\nsleep 0.2 & sleep 1; echo after\nset +b\nsleep 0.2 & sleep 1; echo later\n";
+    let (_, out, _) = run(&["-i"], input);
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("no {s:?} in {out:?}"));
+    assert!(at("Done") < at("after"), "{out:?}");
+    assert!(at("later") < out.rfind("Done").unwrap(), "{out:?}");
+}
+
 #[test]
 fn stdin_script_leaves_the_rest_of_stdin_to_commands() {
     let script = "read x\nhello\necho got $x\nhead -n 1\nrest\necho end\n";
@@ -247,6 +258,38 @@ fn line_editor_on_a_pty() {
     let saved = std::fs::read_to_string(&hist).unwrap();
     assert_eq!(saved, "echo xyz uniquefile_abc \necho $PWD >/dev/null\nexit\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `set -b` at the prompt: the report goes above the line being typed,
+/// which is drawn again and still runs as typed.
+#[test]
+fn notify_at_the_prompt_on_a_pty() {
+    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !probe.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no util-linux script");
+        return;
+    }
+    let mut child = Command::new("script")
+        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
+        .env("TERM", "xterm")
+        .env("HISTFILE", "")
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // The job ends about 0.6 s after `echo hel` is typed and 0.6 s before `lo`.
+    for (keys, ms) in [("set -b\r", 400), ("sleep 1 &\r", 400), ("echo hel", 400), ("lo\r", 1200), ("exit\r", 400)] {
+        pause(ms);
+        stdin.write_all(keys.as_bytes()).unwrap();
+    }
+    pause(400);
+    drop(stdin);
+    let (_, out, _) = finish(child);
+    let done = out.find("Done").unwrap_or_else(|| panic!("{out:?}"));
+    assert!(out[..done].contains("hel") && out[done..].contains("hel") && out[done..].contains("hello\r\n"), "{out:?}");
 }
 
 /// `set -o ignoreeof` keeps the shell on Ctrl-D; `set -o nolog` keeps

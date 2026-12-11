@@ -885,7 +885,8 @@ impl Editor {
 
     /// Read one line with `prompt`, ending in a newline. `None` at end of
     /// input (Ctrl-D on an empty line) or on Ctrl-C (`INTERRUPTED` set).
-    pub fn read_line(&mut self, shell: &Shell, prompt: &str) -> Option<String> {
+    /// `shell` is mutable only for `set -b` job reports while reading.
+    pub fn read_line(&mut self, shell: &mut Shell, prompt: &str) -> Option<String> {
         self.open_history(shell, true);
         self.paths.refresh(&shell.var("PATH").unwrap_or_default());
         self.color = shell.var("NO_COLOR").is_none_or(|v| v.is_empty());
@@ -1108,7 +1109,29 @@ impl Editor {
         out(&s);
     }
 
-    fn edit(&mut self, shell: &Shell, ps: &str) -> Option<String> {
+    /// What arrived while waiting for a key: a resize, a continue after a
+    /// stop, or (`set -b`) jobs to report above the line being edited.
+    fn signals(&mut self, shell: &mut Shell, prompt: &str, buf: &[char], pos: usize) {
+        if WINCH.swap(false, SeqCst) {
+            // Terminals that reflow on resize (most do) have rewrapped
+            // what was drawn: find the cursor row at the new width.
+            self.cols = term_cols();
+            let p_end = advance((0, 0), visible(prompt).chars(), self.cols);
+            self.cursor_row = shown(advance(p_end, buf[..pos].iter().copied(), self.cols), self.cols).0;
+            self.refresh(shell, prompt, buf, pos);
+        }
+        if CONT.swap(false, SeqCst) {
+            self.raw_on();
+            self.refresh(shell, prompt, buf, pos);
+        }
+        if let Some(reports) = shell.async_reports() {
+            self.below(prompt, buf);
+            let _ = std::io::stderr().write_all(&reports);
+            self.refresh(shell, prompt, buf, pos);
+        }
+    }
+
+    fn edit(&mut self, shell: &mut Shell, ps: &str) -> Option<String> {
         let mut buf: Vec<char> = Vec::new();
         let mut pos = 0;
         let mut hidx = self.history.len();
@@ -1122,18 +1145,7 @@ impl Editor {
             if INTERRUPTED.load(SeqCst) {
                 return None;
             }
-            if WINCH.swap(false, SeqCst) {
-                // Terminals that reflow on resize (most do) have rewrapped
-                // what was drawn: find the cursor row at the new width.
-                self.cols = term_cols();
-                let p_end = advance((0, 0), visible(&prompt).chars(), self.cols);
-                self.cursor_row = shown(advance(p_end, buf[..pos].iter().copied(), self.cols), self.cols).0;
-                self.refresh(shell, &prompt, &buf, pos);
-            }
-            if CONT.swap(false, SeqCst) {
-                self.raw_on();
-                self.refresh(shell, &prompt, &buf, pos);
-            }
+            self.signals(shell, &prompt, &buf, pos);
             let key = self.read_key();
             if key == Key::Signal {
                 continue; // flags are handled at the top

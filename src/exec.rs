@@ -68,7 +68,8 @@ pub struct Options {
     pub stdin: bool,
     /// `zrsh -i`, or no operands with stdin and stderr on a terminal.
     pub interactive: bool,
-    /// `set -b`: accepted; job changes are reported before the next prompt.
+    /// `set -b`: with job control, jobs are reported as soon as they finish
+    /// or stop, not only before the next prompt.
     pub notify: bool,
     /// `set -h`: accepted; commands are looked up on PATH when they run.
     pub hashall: bool,
@@ -139,6 +140,8 @@ pub struct Shell {
     job_sigs: bool,
     /// SIGTSTP is caught to refuse Ctrl-Z (monitor mode).
     tstp_caught: bool,
+    /// SIGCHLD is caught to report jobs as soon as they change (`set -b`).
+    chld_caught: bool,
     /// Close-on-exec copy of the controlling terminal (fd 0), or -1.
     tty_fd: i32,
     /// A forked subshell: no job control of its own (POSIX 2.11).
@@ -228,6 +231,7 @@ impl Default for Shell {
             jobs: Vec::new(),
             job_sigs: false,
             tstp_caught: false,
+            chld_caught: false,
             tty_fd: -1,
             subshell: false,
             depth: 0,
@@ -317,6 +321,9 @@ extern "C" {
     fn tcgetpgrp(fd: i32) -> i32;
     fn siginterrupt(sig: i32, flag: i32) -> i32;
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+    fn sigsuspend(mask: *const [u64; 16]) -> i32;
+    fn __errno_location() -> *mut i32;
     fn geteuid() -> u32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     #[link_name = "write"]
@@ -411,6 +418,7 @@ const SIGQUIT: i32 = 3;
 const SIGTERM: i32 = 15;
 const EINTR: i32 = 4;
 const SIGPIPE: i32 = 13;
+const SIGCHLD: i32 = 17;
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
 const SIGTSTP: i32 = 20;
@@ -421,6 +429,8 @@ const WUNTRACED: i32 = 2;
 const WCONTINUED: i32 = 8;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
+const SIG_BLOCK: i32 = 0;
+const SIG_SETMASK: i32 = 2;
 const ENOEXEC: i32 = 8;
 const MFD_CLOEXEC: u32 = 1;
 const F_SETFD: i32 = 2;
@@ -457,18 +467,8 @@ enum StageKind {
     Fork,
 }
 
-/// `waitpid`, retried when a signal interrupts it. `None` when there is no
-/// such child (ECHILD).
-fn wait_pid(pid: i32, flags: i32) -> Option<i32> {
-    let mut raw = 0;
-    loop {
-        if unsafe { waitpid(pid, &mut raw, flags) } >= 0 {
-            return Some(raw);
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
-            return None;
-        }
-    }
+fn set_errno(e: i32) {
+    unsafe { *__errno_location() = e };
 }
 
 /// Ctrl-C in an interactive shell: the handler sets it; the input line or
@@ -479,6 +479,13 @@ static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 extern "C" fn on_sigint(_: i32) {
     INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A child changed state since the jobs were last reported (`set -b`).
+pub(crate) static CHILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_sigchld(_: i32) {
+    CHILD.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Spec §2: what runs inside the shell process cannot be suspended.
@@ -780,6 +787,8 @@ impl Shell {
         let saved_pgrp = unsafe { getpgrp() };
         if interactive {
             self.start_interactive(&io);
+        } else {
+            self.sync_monitor(); // `zrsh -m -s`
         }
         let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
         let mut buf = String::new();
@@ -815,7 +824,7 @@ impl Shell {
                         eprintln!("zrsh: 終了するには exit を使ってください");
                         continue;
                     }
-                    self.reap_jobs();
+                    self.reap_jobs(None);
                     if interactive && !warned && self.jobs.iter().any(|j| j.state() == JobState::Stopped) {
                         eprintln!("zrsh: 停止中のジョブがあります");
                         warned = true;
@@ -1043,6 +1052,8 @@ impl Shell {
         sub.profile = Profile::default();
         sub.traps.retain(|_, action| action.as_deref() == Some(""));
         sub.trap_status = None;
+        // Its copy of the job table must not reap the parent's jobs.
+        sub.chld_caught = false;
         let cwd = std::env::current_dir().ok();
         let mask = unsafe { umask(0o022) };
         unsafe { umask(mask) };
@@ -1127,6 +1138,9 @@ impl Shell {
             }
             if let Some(flow) = self.run_pending_traps(io) {
                 return flow;
+            }
+            if let Some(out) = self.async_reports() {
+                let _ = io::stderr().write_all(&out);
             }
             if self.opts.interactive && INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 self.status = 130; // Ctrl-C: back to the prompt
@@ -1612,7 +1626,7 @@ impl Shell {
             procs.push(match *stage {
                 Stage::Done(status) => (0, JobState::Done(status << 8)),
                 Stage::Pid(pid) => loop {
-                    let Some(raw) = wait_pid(pid, flags) else {
+                    let Some(raw) = self.wait_pid(pid, flags) else {
                         break (pid, JobState::Done(1 << 8));
                     };
                     let state = job_state(raw);
@@ -1704,6 +1718,9 @@ impl Shell {
             _ if self.tstp_caught => sigs.push((SIGTSTP, SIG_DFL)),
             _ => {}
         }
+        if self.chld_caught && !self.traps.contains_key("CHLD") {
+            sigs.push((SIGCHLD, SIG_DFL));
+        }
         if self.async_list && !self.job_control() {
             sigs.extend([(SIGINT, SIG_IGN), (SIGQUIT, SIG_IGN)]);
         }
@@ -1768,7 +1785,7 @@ impl Shell {
             unsafe { signal(sig, handler) };
         }
         // A subshell has no job control of its own.
-        (self.subshell, self.job_sigs, self.tstp_caught, self.async_list) = (true, false, false, false);
+        (self.subshell, self.job_sigs, self.tstp_caught, self.chld_caught, self.async_list) = (true, false, false, false, false);
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
         let flow = self.exec_stmt(stage, &stage_io, &mut sub_ctx);
         let status = match flow.kind {
@@ -4024,10 +4041,10 @@ impl Shell {
                 unsafe {
                     signal(num, handler);
                     // Ctrl-C must interrupt a read at the prompt, and a
-                    // trapped signal the `wait` builtin (POSIX).
-                    if handler == on_sigint as *const () as usize || handler == on_trapped_signal as *const () as usize {
-                        siginterrupt(num, 1);
-                    }
+                    // trapped signal the `wait` builtin (POSIX); other
+                    // handlers (`set -b`'s SIGCHLD) restart system calls.
+                    let interrupts = handler == on_sigint as *const () as usize || handler == on_trapped_signal as *const () as usize;
+                    siginterrupt(num, interrupts as i32);
                 }
             }
             match &action {
@@ -4049,6 +4066,7 @@ impl Shell {
             SIGINT if self.opts.interactive => on_sigint as *const () as usize,
             SIGQUIT | SIGTERM if self.opts.interactive => SIG_IGN,
             SIGTSTP if self.tstp_caught => on_sigtstp as *const () as usize,
+            SIGCHLD if self.chld_caught => on_sigchld as *const () as usize,
             _ => SIG_DFL,
         }
     }
@@ -4360,6 +4378,18 @@ impl Shell {
                 self.tty_fd = unsafe { fcntl(0, F_DUPFD_CLOEXEC, 10) };
             }
         }
+        // `set -b`: SIGCHLD wakes the line editor and foreground waits so
+        // they can report other jobs at once (a CHLD trap's handler does too).
+        let notify = on && self.opts.notify;
+        if self.chld_caught != notify {
+            if !self.traps.contains_key("CHLD") {
+                unsafe {
+                    signal(SIGCHLD, if notify { on_sigchld as *const () as usize } else { SIG_DFL });
+                    siginterrupt(SIGCHLD, 0);
+                }
+            }
+            self.chld_caught = notify;
+        }
     }
 
     fn next_job_id(&self) -> usize {
@@ -4367,10 +4397,13 @@ impl Shell {
     }
 
     /// Record job status changes without blocking. A job that stops becomes
-    /// the current job.
-    fn reap_jobs(&mut self) {
+    /// the current job. `skip`: the ID of a job being waited for.
+    fn reap_jobs(&mut self, skip: Option<usize>) {
         let mut stopped = Vec::new();
         for (k, j) in self.jobs.iter_mut().enumerate() {
+            if Some(j.id) == skip {
+                continue;
+            }
             let before = j.state();
             for p in j.procs.iter_mut().filter(|p| p.0 > 0 && !matches!(p.1, JobState::Done(_))) {
                 let mut raw = 0;
@@ -4398,13 +4431,13 @@ impl Shell {
     /// Ctrl-C interrupts an interactive shell's wait).
     fn wait_job(&mut self, k: usize, untraced: bool) -> i32 {
         let interactive = self.opts.interactive;
-        for p in self.jobs[k].procs.iter_mut() {
-            if p.0 <= 0 || matches!(p.1, JobState::Done(_)) {
-                continue;
-            }
+        // By ID: `set -b` reports may reorder or drop other jobs meanwhile.
+        let id = self.jobs[k].id;
+        let pids: Vec<i32> = self.jobs[k].procs.iter().filter(|p| p.0 > 0 && !matches!(p.1, JobState::Done(_))).map(|p| p.0).collect();
+        for pid in pids {
             let mut raw = 0;
-            p.1 = loop {
-                if unsafe { waitpid(p.0, &mut raw, if untraced { WUNTRACED } else { 0 }) } >= 0 {
+            let state = loop {
+                if self.wait_reporting(pid, &mut raw, if untraced { WUNTRACED } else { 0 }, Some(id)) >= 0 {
                     break job_state(raw);
                 }
                 if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
@@ -4421,7 +4454,12 @@ impl Shell {
                     }
                 }
             };
+            let j = self.jobs.iter_mut().find(|j| j.id == id).unwrap();
+            if let Some(p) = j.procs.iter_mut().find(|p| p.0 == pid) {
+                p.1 = state;
+            }
         }
+        let k = self.jobs.iter().position(|j| j.id == id).unwrap();
         match self.jobs[k].state() {
             JobState::Done(raw) => {
                 self.jobs.remove(k);
@@ -4438,7 +4476,15 @@ impl Shell {
     /// Before a prompt (POSIX 2.11): report jobs that finished or changed
     /// state, then forget the finished ones.
     fn notify_jobs(&mut self) {
-        self.reap_jobs();
+        let out = self.job_reports(None);
+        let _ = io::stderr().write_all(&out);
+    }
+
+    /// `jobs` lines for the jobs that finished or changed state since they
+    /// were last reported; the finished ones are then forgotten. `skip`: the
+    /// ID of a job being waited for, left alone.
+    pub(crate) fn job_reports(&mut self, skip: Option<usize>) -> Vec<u8> {
+        self.reap_jobs(skip);
         let mut out = String::new();
         for k in 0..self.jobs.len() {
             if self.jobs[k].changed {
@@ -4446,8 +4492,70 @@ impl Shell {
                 self.jobs[k].changed = false;
             }
         }
-        self.jobs.retain(|j| !matches!(j.state(), JobState::Done(_)));
-        let _ = io::stderr().write_all(&encode(&out));
+        self.jobs.retain(|j| Some(j.id) == skip || !matches!(j.state(), JobState::Done(_)));
+        encode(&out).into_owned()
+    }
+
+    /// `set -b` reports due, if a child changed state since the last ones.
+    pub(crate) fn async_reports(&mut self) -> Option<Vec<u8>> {
+        if !self.chld_caught || !CHILD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        Some(self.job_reports(None)).filter(|r| !r.is_empty())
+    }
+
+    /// `waitpid`, retried when a signal interrupts it. `None` when there is
+    /// no such child (ECHILD).
+    fn wait_pid(&mut self, pid: i32, flags: i32) -> Option<i32> {
+        let mut raw = 0;
+        loop {
+            if self.wait_reporting(pid, &mut raw, flags, None) >= 0 {
+                return Some(raw);
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(EINTR) {
+                return None;
+            }
+        }
+    }
+
+    /// `waitpid`, reporting other jobs as they change meanwhile under
+    /// `set -b`. Like `waitpid` it fails with EINTR when another signal is
+    /// caught, so callers keep their own handling of Ctrl-C and traps.
+    fn wait_reporting(&mut self, pid: i32, raw: &mut i32, flags: i32, skip: Option<usize>) -> i32 {
+        if !self.chld_caught {
+            return unsafe { waitpid(pid, raw, flags) };
+        }
+        // SIGCHLD stays blocked between the check and the sleep, so a child
+        // that ends in between still wakes `sigsuspend`.
+        let mut block = [0u64; 16];
+        block[0] = 1 << (SIGCHLD - 1);
+        let mut old = [0u64; 16];
+        unsafe { sigprocmask(SIG_BLOCK, &block, &mut old) };
+        let r = loop {
+            let r = unsafe { waitpid(pid, raw, flags | WNOHANG) };
+            if r != 0 {
+                break r;
+            }
+            if CHILD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let out = self.job_reports(skip);
+                let _ = io::stderr().write_all(&out);
+                continue;
+            }
+            let before = (INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst), pending_trap_signal());
+            unsafe { sigsuspend(&old) };
+            // Another signal: EINTR from sigsuspend, also when a child ended
+            // at the same time (a Ctrl-C or trap must not be missed).
+            let after = (INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst), pending_trap_signal());
+            if after != before || !CHILD.load(std::sync::atomic::Ordering::SeqCst) {
+                break -1;
+            }
+        };
+        let errno = io::Error::last_os_error();
+        unsafe { sigprocmask(SIG_SETMASK, &old, std::ptr::null_mut()) };
+        if r < 0 {
+            set_errno(errno.raw_os_error().unwrap_or(EINTR));
+        }
+        r
     }
 
     /// Resolve a job ID (POSIX XCU 3 "Job Control Job ID") to a table index.
@@ -4505,7 +4613,7 @@ impl Shell {
 
     /// `jobs [-l|-p] [job...]`: report jobs; finished ones are then forgotten.
     fn builtin_jobs(&mut self, args: &[String], io: &Io) -> Flow {
-        self.reap_jobs();
+        self.reap_jobs(None);
         let (mut long, mut pids, mut i) = (false, false, 0);
         while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
             i += 1;
@@ -4568,7 +4676,7 @@ impl Shell {
             self.error(&format!("{}: no job control", name), io);
             return Flow::normal(2);
         }
-        self.reap_jobs();
+        self.reap_jobs(None);
         let current = ["%%".to_string()];
         let specs = if args.is_empty() { &current[..] } else { args };
         let mut status = 0;
@@ -5509,6 +5617,9 @@ fn pending_trap_signal() -> Option<i32> {
 extern "C" fn on_trapped_signal(sig: i32) {
     if let Some(flag) = PENDING_SIGNALS.get(sig as usize) {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if sig == SIGCHLD {
+        on_sigchld(sig); // a CHLD trap keeps `set -b` reports going
     }
 }
 
