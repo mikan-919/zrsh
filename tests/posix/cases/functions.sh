@@ -15,3 +15,8 @@ echo hi 1>&2 2>/dev/null | wc -l | tr -d ' '
 (eval '>/dev/null for i in 1; do echo $i; done') 2>/dev/null; echo "redirect before for $?"
 (eval '{ :; } if true; then :; fi') 2>/dev/null; echo "if after group $?"
 (readonly r=1; r=$(echo side) echo run; echo after) 2>/dev/null; echo "readonly prefix $?"
+for i
+in one two
+do echo "$i"; done
+for i in a do b; do printf '%s,' "$i"; done; echo
+v=$(printf 'a\nb\001'); set | grep '^v='; eval "$(set | grep '^v=')"; [ "$v" = "$(printf 'a\nb\001')" ] && echo "round trip"

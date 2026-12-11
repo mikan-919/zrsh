@@ -7,4 +7,6 @@ t6
 t7
 t8
 s=2
+three args with -a 0
+three args with -o 0
 status=0

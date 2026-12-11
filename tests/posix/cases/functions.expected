@@ -19,4 +19,9 @@ bad name 2
 redirect before for 2
 if after group 2
 readonly prefix 1
+one
+two
+a,do,b,
+v=$'a\nb\001'
+round trip
 status=0

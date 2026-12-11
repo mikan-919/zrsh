@@ -2709,7 +2709,7 @@ impl Shell {
                     return p.text.clone();
                 }
                 p.text.chars().fold(String::new(), |mut s, c| {
-                    if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                    if pattern_special(c) {
                         s.push('\\');
                     }
                     s.push(c);
@@ -3422,7 +3422,7 @@ impl Shell {
                     let mut out = String::new();
                     for k in keys {
                         match self.var(k) {
-                            Some(v) => out.push_str(&format!("{} {}={}\n", name, k, single_quote(&v))),
+                            Some(v) => out.push_str(&format!("{} {}={}\n", name, k, quote_value(&v))),
                             None => out.push_str(&format!("{} {}\n", name, k)),
                         }
                     }
@@ -4551,7 +4551,7 @@ impl Shell {
             let mut names: Vec<&String> = self.globals.keys().chain(self.locals.iter().flat_map(|f| f.keys())).filter(|k| valid_name(k)).collect();
             names.sort();
             names.dedup();
-            let out: String = names.iter().filter_map(|k| Some(format!("{}={}\n", k, single_quote(&self.var(k)?)))).collect();
+            let out: String = names.iter().filter_map(|k| Some(format!("{}={}\n", k, quote_value(&self.var(k)?)))).collect();
             self.write_str(io, &out);
             return Flow::normal(0);
         }
@@ -5009,7 +5009,7 @@ struct Splitter<'a> {
 impl Splitter<'_> {
     fn push_char(&mut self, c: char, glob: bool) {
         self.cur.push(c);
-        if !glob && matches!(c, '*' | '?' | '[' | ']' | '\\') {
+        if !glob && pattern_special(c) {
             self.pattern.push('\\');
         }
         self.pattern.push(c);
@@ -5107,8 +5107,32 @@ fn valid_name(s: &str) -> bool {
     chars.all(is_name_char)
 }
 
-/// Quote a value for `set` / `export -p` output the way dash does:
-/// `a'b` becomes `'a'"'"'b'`.
+/// Quote a variable value for `set` / `export -p` / `readonly -p`. Control
+/// characters are written as `$'\n'` (POSIX.1-2024, as zsh does), so each
+/// variable stays on one line; other values as `single_quote`.
+fn quote_value(s: &str) -> String {
+    if !s.chars().any(|c| c.is_ascii_control()) {
+        return single_quote(s);
+    }
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\\' | '\'' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Quote a word the way dash does: `a'b` becomes `'a'"'"'b'`.
 fn single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     let mut rest = s;
@@ -6000,6 +6024,12 @@ fn glob_expand(pattern: &str) -> Vec<String> {
     paths
 }
 
+/// Characters a quoted part escapes with `\` in a pattern, including the
+/// ones special only inside brackets: a quoted `-` in `[C\-D]` is literal.
+fn pattern_special(c: char) -> bool {
+    matches!(c, '*' | '?' | '[' | ']' | '\\' | '-' | '!' | '^' | ':')
+}
+
 fn unescape_glob(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -6093,6 +6123,9 @@ fn test_expr(args: &[String]) -> Result<bool, String> {
         [op, x] if is_test_unary(op) => test_unary(op, x),
         [_, _] => Err(format!("{}: unary operator expected", a[0])),
         [x, op, y] if is_test_binary(op) => test_binary(x, op, y),
+        // Three arguments: `-a`/`-o` in the middle are binary too (`[ -z -a -a ]`).
+        [x, "-a", y] => Ok(!x.is_empty() && !y.is_empty()),
+        [x, "-o", y] => Ok(!x.is_empty() || !y.is_empty()),
         ["!", x, y] => test_expr(&[x.to_string(), y.to_string()]).map(|v| !v),
         ["(", x, ")"] => Ok(!x.is_empty()),
         ["!", ..] if a.len() == 4 => test_expr(&args[1..]).map(|v| !v),

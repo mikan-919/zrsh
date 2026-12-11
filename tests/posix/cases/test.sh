@@ -8,3 +8,5 @@ test -d / -a -f /etc/passwd && echo t2
 [ -n ] && echo t7
 [ ! ] && echo t8
 [ x -eq 1 ] 2>/dev/null; echo "s=$?"
+[ -z -a -a ]; echo "three args with -a $?"
+[ '' -o x ]; echo "three args with -o $?"

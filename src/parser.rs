@@ -984,13 +984,16 @@ impl Parser {
             Some(Tok::Word(w)) => return Err(ParseError::new(format!("bad for loop variable '{}'", w.raw))),
             _ => return Err(ParseError::new("expected variable after 'for'")),
         };
-        let list = if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "in") {
-            self.next();
+        // `in` may come after newlines; the list runs to `;` or a newline,
+        // and `do` in it is an ordinary word (POSIX 2.4).
+        let mut k = 0;
+        while matches!(self.peek_at(k), Some(Tok::Nl)) {
+            k += 1;
+        }
+        let list = if matches!(self.peek_at(k), Some(Tok::Word(w)) if w.raw == "in") {
+            self.pos += k + 1;
             let mut list_words: Vec<Word> = Vec::new();
             while let Some(Tok::Word(w)) = self.peek() {
-                if w.raw == "do" {
-                    break;
-                }
                 list_words.push(w.clone());
                 self.next();
             }
