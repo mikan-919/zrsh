@@ -292,6 +292,44 @@ fn notify_at_the_prompt_on_a_pty() {
     assert!(out[..done].contains("hel") && out[done..].contains("hel") && out[done..].contains("hello\r\n"), "{out:?}");
 }
 
+/// `set -o vi`: insert mode at each prompt, ESC to command mode, history
+/// with `k`, and `v` editing the line with `vi` (a function here).
+#[test]
+fn vi_mode_on_a_pty() {
+    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !probe.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no util-linux script");
+        return;
+    }
+    let hist = std::env::temp_dir().join(format!("zrsh-pty-vi-{}", std::process::id()));
+    let _ = std::fs::remove_file(&hist);
+    let mut child = Command::new("script")
+        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
+        .env("TERM", "xterm")
+        .env("HISTFILE", &hist)
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let keys = ["set -o vi\r", "echo hello\x1b0wcwbye\x1b\r", "\x1bkA!\r", "vi() { sed -i s/bye/VI/ \"$1\"; }\r", "echo bye\x1bv", "exit\r"];
+    for k in keys {
+        pause(400);
+        stdin.write_all(k.as_bytes()).unwrap();
+    }
+    pause(400);
+    drop(stdin);
+    let (_, out, _) = finish(child);
+    for want in ["\r\nbye\r\n", "\r\nbye!\r\n", "echo VI\r\nVI\r\n"] {
+        assert!(out.contains(want), "missing {want:?} in {out:?}");
+    }
+    let saved = std::fs::read_to_string(&hist).unwrap();
+    assert_eq!(saved, "set -o vi\necho bye\necho bye!\nvi() { sed -i s/bye/VI/ \"$1\"; }\necho VI\nexit\n");
+    let _ = std::fs::remove_file(&hist);
+}
+
 /// `set -o ignoreeof` keeps the shell on Ctrl-D; `set -o nolog` keeps
 /// function definitions out of the history file.
 #[test]

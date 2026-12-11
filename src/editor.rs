@@ -88,7 +88,14 @@ fn term_cols() -> usize {
 }
 
 fn out(s: &str) {
-    let _ = std::io::stderr().write_all(s.as_bytes());
+    if !cfg!(test) {
+        let _ = std::io::stderr().write_all(s.as_bytes());
+    }
+}
+
+/// Alert the terminal (vi mode, for a command that cannot be done).
+fn bell() {
+    out("\x07");
 }
 
 // ---------------------------------------------------------------- width
@@ -755,12 +762,14 @@ fn warn_simple(shell: &Shell, c: &SimpleCommand, cond: bool, out: &mut Vec<Strin
 
 // ---------------------------------------------------------------- editor
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Key {
     Char(char),
     /// Control character (`\x01` for Ctrl-A, ...).
     Ctrl(u8),
     Alt(char),
+    /// A lone ESC (vi mode only; emacs mode reads ESC as Alt).
+    Esc,
     Enter,
     Tab,
     Backspace,
@@ -811,6 +820,29 @@ pub struct Editor {
     /// Rows from the top of the prompt to the cursor, as last drawn.
     cursor_row: usize,
     pending: VecDeque<u8>,
+    /// `set -o vi`: vi-mode editing for this line.
+    vi: bool,
+    /// vi: keys to process before reading more (`.` repeats).
+    keyq: VecDeque<Key>,
+    /// vi: the last `f` `F` `t` `T` and its character, for `;` and `,`.
+    vi_find: Option<(char, char)>,
+    /// vi: the last change (its count and keys), for `.`; kept across lines.
+    vi_dot: Option<(Option<usize>, Vec<Key>)>,
+    /// vi: the change being typed, while it inserts text.
+    vi_rec: Option<(Option<usize>, Vec<Key>)>,
+    /// vi: the last `/` or `?` pattern, and whether it searched older lines.
+    vi_search: Option<(String, bool)>,
+}
+
+/// What `Editor::read_line` read.
+#[derive(Debug, PartialEq)]
+pub enum Read {
+    /// A line, ending in a newline.
+    Line(String),
+    /// vi `v`: the shell edits this text with `vi` and runs the result.
+    Edit(String),
+    /// End of input, or Ctrl-C (`INTERRUPTED` set).
+    End,
 }
 
 impl Editor {
@@ -831,6 +863,12 @@ impl Editor {
             color: true,
             cursor_row: 0,
             pending: VecDeque::new(),
+            vi: false,
+            keyq: VecDeque::new(),
+            vi_find: None,
+            vi_dot: None,
+            vi_rec: None,
+            vi_search: None,
         }
     }
 
@@ -883,21 +921,21 @@ impl Editor {
         self.history.pop();
     }
 
-    /// Read one line with `prompt`, ending in a newline. `None` at end of
-    /// input (Ctrl-D on an empty line) or on Ctrl-C (`INTERRUPTED` set).
+    /// Read one line with `prompt`, in vi mode under `set -o vi`.
     /// `shell` is mutable only for `set -b` job reports while reading.
-    pub fn read_line(&mut self, shell: &mut Shell, prompt: &str) -> Option<String> {
+    pub fn read_line(&mut self, shell: &mut Shell, prompt: &str) -> Read {
         self.open_history(shell, true);
         self.paths.refresh(&shell.var("PATH").unwrap_or_default());
         self.color = shell.var("NO_COLOR").is_none_or(|v| v.is_empty());
         self.cols = term_cols();
+        self.vi = shell.opts.vi;
         self.raw_on();
         // Output that did not end in a newline: mark it and start the prompt
         // on a fresh line (zsh's PROMPT_SP).
         out(&format!("\x1b[7m%\x1b[0m{}\r\x1b[K", " ".repeat(self.cols - 1)));
-        let line = self.edit(shell, prompt);
+        let read = if self.vi { self.edit_vi(shell, prompt) } else { self.edit(shell, prompt).map_or(Read::End, Read::Line) };
         self.raw_off();
-        line
+        read
     }
 
     fn raw_on(&mut self) {
@@ -927,6 +965,9 @@ impl Editor {
     fn next_byte(&mut self, timeout: i32) -> Input {
         if let Some(b) = self.pending.pop_front() {
             return Input::Byte(b);
+        }
+        if cfg!(test) {
+            return Input::Eof; // unit tests type into `pending` only
         }
         let mut p = PollFd { fd: 0, events: POLLIN, revents: 0 };
         match unsafe { poll(&mut p, 1, timeout) } {
@@ -1020,6 +1061,13 @@ impl Editor {
                 Some(b'F') => Key::End,
                 _ => Key::Other,
             },
+            // vi: ESC is a key of its own; what came right after it is the
+            // next key (typed fast, or pasted).
+            Some(b) if self.vi => {
+                self.pending.push_front(b);
+                Key::Esc
+            }
+            None if self.vi => Key::Esc,
             Some(0x7f | 0x08) => Key::AltBackspace,
             Some(c) if c.is_ascii_alphabetic() => Key::Alt(c.to_ascii_lowercase() as char),
             _ => Key::Other,
@@ -1223,6 +1271,10 @@ impl Editor {
                     out("\r\n");
                     return None;
                 }
+                Key::Eof => {
+                    out("\r\n"); // the terminal went away
+                    return None;
+                }
                 Key::Ctrl(0x04) | Key::Delete => {
                     if pos < buf.len() {
                         buf.remove(pos);
@@ -1328,6 +1380,855 @@ impl Editor {
                 _ => {}
             }
             self.refresh(shell, &prompt, &buf, pos);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- vi mode
+
+// Indexes of the terminal's special characters in `Termios::cc` (Linux).
+const VINTR: usize = 0;
+const VERASE: usize = 2;
+const VKILL: usize = 3;
+const VEOF: usize = 4;
+
+/// The line being edited in vi mode (POSIX sh "Command Line Editing
+/// (vi-mode)"). The edit line is the newest history line: changing an
+/// older line shown with `k` first makes a copy of it the edit line.
+struct Vi {
+    buf: Vec<char>,
+    pos: usize,
+    insert: bool,
+    /// `R`: typed characters replace the ones under the cursor.
+    replace: bool,
+    /// History index of the line shown; `history.len()` is the edit line.
+    hidx: usize,
+    /// The edit line while an older line is shown.
+    edit_line: Vec<char>,
+    /// The edit line before its changes, for `U`.
+    orig: Vec<char>,
+    /// The line before the last change, for `u`.
+    undo: (Vec<char>, usize),
+    /// `@` aliases expanded on this line (a loop guard).
+    macros: usize,
+}
+
+impl Vi {
+    /// A new line: empty, in insert mode (POSIX), after `newest` history lines.
+    fn new(newest: usize) -> Self {
+        Vi {
+            buf: Vec::new(),
+            pos: 0,
+            insert: true,
+            replace: false,
+            hidx: newest,
+            edit_line: Vec::new(),
+            orig: Vec::new(),
+            undo: (Vec::new(), 0),
+            macros: 0,
+        }
+    }
+}
+
+/// vi word classes: blank, word (letters, digits, `_`) and other; in a
+/// bigword every non-blank is alike.
+fn class(c: char, big: bool) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if big || c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Start of the next word after `i`, or `buf.len()`.
+fn next_word(buf: &[char], mut i: usize, big: bool) -> usize {
+    let n = buf.len();
+    if i >= n {
+        return n;
+    }
+    let k = class(buf[i], big);
+    if k != 0 {
+        while i < n && class(buf[i], big) == k {
+            i += 1;
+        }
+    }
+    while i < n && class(buf[i], big) == 0 {
+        i += 1;
+    }
+    i
+}
+
+/// End of the word at `i`, or of the next one when `i` ends a word; `i`
+/// when there is none.
+fn word_end(buf: &[char], i: usize, big: bool) -> usize {
+    let n = buf.len();
+    let mut j = i + 1;
+    while j < n && class(buf[j], big) == 0 {
+        j += 1;
+    }
+    if j >= n {
+        return i;
+    }
+    let k = class(buf[j], big);
+    while j + 1 < n && class(buf[j + 1], big) == k {
+        j += 1;
+    }
+    j
+}
+
+/// Start of the word at `i`, or of the previous one when `i` starts a word.
+fn word_back(buf: &[char], i: usize, big: bool) -> usize {
+    let mut j = i.min(buf.len());
+    while j > 0 && class(buf[j - 1], big) == 0 {
+        j -= 1;
+    }
+    if j == 0 {
+        return 0;
+    }
+    let k = class(buf[j - 1], big);
+    while j > 0 && class(buf[j - 1], big) == k {
+        j -= 1;
+    }
+    j
+}
+
+/// `f` `F` `t` `T` (`again` for `;` and `,`: a `t` or `T` must get past the
+/// character it stopped next to): the target and whether it is inclusive.
+fn find_char(buf: &[char], pos: usize, kind: char, ch: char, n: usize, again: bool) -> Option<(usize, bool)> {
+    if matches!(kind, 'f' | 't') {
+        let from = pos + 1 + (kind == 't' && again) as usize;
+        let i = (from..buf.len()).filter(|&i| buf[i] == ch).nth(n - 1)?;
+        Some((if kind == 't' { i - 1 } else { i }, true))
+    } else {
+        let below = pos.saturating_sub((kind == 'T' && again) as usize);
+        let i = (0..below).rev().filter(|&i| buf[i] == ch).nth(n - 1)?;
+        Some((if kind == 'T' { i + 1 } else { i }, false))
+    }
+}
+
+/// The bigword at `pos`, or the empty one after it when `pos` is a blank.
+fn bigword(buf: &[char], pos: usize) -> (usize, usize) {
+    if pos >= buf.len() || buf[pos].is_whitespace() {
+        let p = (pos + 1).min(buf.len());
+        return (p, p);
+    }
+    let (mut s, mut e) = (pos, pos);
+    while s > 0 && !buf[s - 1].is_whitespace() {
+        s -= 1;
+    }
+    while e < buf.len() && !buf[e].is_whitespace() {
+        e += 1;
+    }
+    (s, e)
+}
+
+/// Pathname expansions of a bigword for vi `=`, `\` and `*`, with whether
+/// each is a directory. Without `?`, `*` or `[` a `*` is added; a leading
+/// `~/` is HOME. Only pathname expansion: nothing typed is run.
+fn expansions(word: &str, home: &str) -> Vec<(String, bool)> {
+    let mut pat = dequote(word);
+    if !pat.contains(['*', '?', '[']) {
+        pat.push('*');
+    }
+    let home = home.trim_end_matches('/');
+    let tilde = pat.starts_with("~/") && !home.is_empty();
+    if tilde {
+        let mut escaped = String::new();
+        for c in home.chars() {
+            if "*?[\\".contains(c) {
+                escaped.push('\\');
+            }
+            escaped.push(c);
+        }
+        pat = format!("{}{}", escaped, &pat[1..]);
+    }
+    crate::exec::glob_expand(&pat)
+        .into_iter()
+        .map(|p| {
+            let dir = Path::new(&*crate::bytes::os(&p)).is_dir();
+            let shown = match p.strip_prefix(home).filter(|_| tilde) {
+                Some(rest) => format!("~{}", rest),
+                None => p,
+            };
+            (shown, dir)
+        })
+        .collect()
+}
+
+/// A path as typed back on the line: quoted, a leading `~` kept.
+fn requote(path: &str) -> String {
+    match path.strip_prefix('~') {
+        Some(rest) => format!("~{}", quote_inner(rest)),
+        None => quote(path),
+    }
+}
+
+impl Editor {
+    fn edit_vi(&mut self, shell: &mut Shell, prompt: &str) -> Read {
+        let mut v = Vi::new(self.history.len());
+        self.keyq.clear();
+        self.vi_rec = None;
+        self.cursor_row = 0;
+        self.refresh(shell, prompt, &v.buf, v.pos);
+        loop {
+            if INTERRUPTED.load(SeqCst) {
+                return Read::End;
+            }
+            self.signals(shell, prompt, &v.buf, v.pos);
+            let key = match self.keyq.pop_front() {
+                Some(k) => k,
+                None => self.read_key(),
+            };
+            if let Some(read) = self.vi_key(shell, &mut v, key, prompt) {
+                return read;
+            }
+            self.refresh(shell, prompt, &v.buf, v.pos);
+        }
+    }
+
+    fn vi_key(&mut self, shell: &mut Shell, v: &mut Vi, key: Key, prompt: &str) -> Option<Read> {
+        match key {
+            Key::Signal => None, // handled at the top of the loop
+            Key::Eof => {
+                out("\r\n"); // the terminal went away
+                Some(Read::End)
+            }
+            Key::Enter => {
+                self.vi_finish_rec();
+                Some(self.vi_accept(shell, v, prompt))
+            }
+            k if self.is_cc(&k, VINTR, 0x03) => {
+                // Like emacs mode: the line is dropped and `$?` is 130.
+                self.vi_rec = None;
+                self.refresh(shell, prompt, &v.buf, v.buf.len());
+                out("^C");
+                INTERRUPTED.store(true, SeqCst);
+                Some(Read::End)
+            }
+            k if v.insert => self.vi_insert(v, k),
+            k => self.vi_command(shell, v, k, prompt),
+        }
+    }
+
+    /// The terminal's `stty` character `idx` (default `dflt`), as POSIX
+    /// asks of vi insert mode. The usual Backspace bytes always erase.
+    fn is_cc(&self, key: &Key, idx: usize, dflt: u8) -> bool {
+        let b = self.cooked.map_or(dflt, |t| t.cc[idx]);
+        match key {
+            _ if b == 0 => false, // disabled
+            Key::Ctrl(x) => *x == b,
+            Key::Backspace => b == 0x7f || b == 0x08,
+            Key::Char(c) => *c == b as char,
+            _ => false,
+        }
+    }
+
+    fn vi_accept(&mut self, shell: &Shell, v: &Vi, prompt: &str) -> Read {
+        self.refresh(shell, prompt, &v.buf, v.buf.len());
+        out("\r\n");
+        let mut line: String = v.buf.iter().collect();
+        line.push('\n');
+        Read::Line(line)
+    }
+
+    /// The next key of a command being typed (a `.` repeat's first).
+    fn vi_next(&mut self) -> Key {
+        loop {
+            let k = match self.keyq.pop_front() {
+                Some(k) => k,
+                None => self.read_key(),
+            };
+            if k != Key::Signal {
+                return k;
+            }
+        }
+    }
+
+    /// An insert ends: what it typed becomes the change `.` repeats.
+    fn vi_finish_rec(&mut self) {
+        if let Some((n, mut keys)) = self.vi_rec.take() {
+            if keys.last() != Some(&Key::Esc) {
+                keys.push(Key::Esc);
+            }
+            self.vi_dot = Some((n, keys));
+        }
+    }
+
+    /// Before a change: a line shown from the history becomes the edit line.
+    fn vi_own(&self, v: &mut Vi) {
+        if v.hidx != self.history.len() {
+            v.hidx = self.history.len();
+            v.orig = v.buf.clone();
+            v.undo = (v.buf.clone(), v.pos);
+        }
+    }
+
+    /// Before a command that changes the line: also remember it for `u`.
+    fn vi_change(&self, v: &mut Vi) {
+        self.vi_own(v);
+        v.undo = (v.buf.clone(), v.pos);
+    }
+
+    /// Show history line `idx` (`history.len()`: the edit line).
+    fn vi_goto(&self, v: &mut Vi, idx: usize) {
+        let newest = self.history.len();
+        if v.hidx == newest {
+            v.edit_line = v.buf.clone();
+        }
+        v.hidx = idx;
+        v.buf = if idx == newest { v.edit_line.clone() } else { self.history[idx].chars().collect() };
+        v.pos = 0;
+        v.undo = (v.buf.clone(), 0);
+    }
+
+    fn vi_insert(&mut self, v: &mut Vi, key: Key) -> Option<Read> {
+        // Cursor keys (not POSIX) end the text `.` repeats.
+        if matches!(key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::Delete) {
+            self.vi_finish_rec();
+        } else if let Some((_, keys)) = &mut self.vi_rec {
+            keys.push(key.clone());
+        }
+        let c = match key {
+            Key::Esc => {
+                v.insert = false;
+                v.replace = false;
+                v.pos = v.pos.saturating_sub(1); // onto the last character typed
+                self.vi_finish_rec();
+                return None;
+            }
+            k if self.is_cc(&k, VEOF, 0x04) => {
+                if v.buf.is_empty() {
+                    out("\r\n");
+                    return Some(Read::End);
+                }
+                return None; // unspecified elsewhere on the line: ignored
+            }
+            k if k == Key::Backspace || self.is_cc(&k, VERASE, 0x7f) => {
+                if v.pos > 0 {
+                    self.vi_own(v);
+                    v.pos -= 1;
+                    v.buf.remove(v.pos);
+                }
+                return None;
+            }
+            k if self.is_cc(&k, VKILL, 0x15) => {
+                self.vi_own(v);
+                v.buf.clear();
+                v.pos = 0;
+                return None;
+            }
+            Key::Ctrl(0x17) => {
+                // Back over blanks and punctuation, then over the word.
+                let i = word_left(&v.buf, v.pos);
+                if i < v.pos {
+                    self.vi_own(v);
+                    v.buf.drain(i..v.pos);
+                    v.pos = i;
+                }
+                return None;
+            }
+            Key::Ctrl(0x16) => {
+                // Ctrl-V: the next character as it is.
+                let next = self.vi_next();
+                if let Some((_, keys)) = &mut self.vi_rec {
+                    keys.push(next.clone());
+                }
+                match next {
+                    Key::Char(c) => c,
+                    Key::Ctrl(b) => b as char,
+                    Key::Tab => '\t',
+                    Key::Enter => '\r',
+                    Key::Backspace => '\x7f',
+                    Key::Esc => '\x1b',
+                    _ => return None,
+                }
+            }
+            Key::Left => {
+                v.pos = v.pos.saturating_sub(1);
+                return None;
+            }
+            Key::Right => {
+                v.pos = (v.pos + 1).min(v.buf.len());
+                return None;
+            }
+            Key::Home => {
+                v.pos = 0;
+                return None;
+            }
+            Key::End => {
+                v.pos = v.buf.len();
+                return None;
+            }
+            Key::Delete => {
+                if v.pos < v.buf.len() {
+                    self.vi_own(v);
+                    v.buf.remove(v.pos);
+                }
+                return None;
+            }
+            Key::Up | Key::Down => {
+                let newest = self.history.len();
+                let to = if key == Key::Up { v.hidx.checked_sub(1) } else { Some(v.hidx + 1).filter(|&i| i <= newest) };
+                match to {
+                    Some(i) => {
+                        self.vi_goto(v, i);
+                        v.pos = v.buf.len();
+                    }
+                    None => bell(),
+                }
+                return None;
+            }
+            // Everything else, Tab and control characters included, is text.
+            Key::Char(c) => c,
+            Key::Tab => '\t',
+            Key::Ctrl(b) => b as char,
+            _ => return None,
+        };
+        self.vi_own(v);
+        if v.replace && v.pos < v.buf.len() {
+            v.buf[v.pos] = c;
+        } else {
+            v.buf.insert(v.pos, c);
+        }
+        v.pos += 1;
+        None
+    }
+
+    /// A count: digits that do not start with 0.
+    fn vi_count(&mut self, mut key: Key) -> (Option<usize>, Key) {
+        let mut count: Option<usize> = None;
+        while let Key::Char(d @ '0'..='9') = key {
+            if d == '0' && count.is_none() {
+                break; // the `0` motion
+            }
+            count = Some(count.unwrap_or(0).saturating_mul(10).saturating_add(d as usize - '0' as usize));
+            key = self.vi_next();
+        }
+        (count, key)
+    }
+
+    /// Where motion `m` goes from `pos`: the target and whether the
+    /// character there is part of the range. Forward motions may give
+    /// `buf.len()` (the end, for an operator). `None`: it cannot be done.
+    /// `rec` gets the character an `f`-like motion reads.
+    fn vi_motion(&mut self, buf: &[char], pos: usize, m: char, count: Option<usize>, rec: &mut Vec<Key>) -> Option<(usize, bool)> {
+        let n = count.unwrap_or(1);
+        let len = buf.len();
+        let last = len.saturating_sub(1);
+        let repeat = |f: &dyn Fn(usize) -> usize| (0..n).fold(pos, |i, _| f(i));
+        Some(match m {
+            'l' | ' ' => ((pos + n).min(len), false),
+            'h' => (pos.saturating_sub(n), false),
+            'w' | 'W' => (repeat(&|i| next_word(buf, i, m == 'W')), false),
+            'e' | 'E' => (repeat(&|i| word_end(buf, i, m == 'E')), true),
+            'b' | 'B' => (repeat(&|i| word_back(buf, i, m == 'B')), false),
+            '^' => (buf.iter().position(|c| !c.is_whitespace()).unwrap_or(last), false),
+            '$' => (last, true),
+            '0' => (0, false),
+            '|' => ((n - 1).min(last), false),
+            'f' | 'F' | 't' | 'T' => {
+                let Key::Char(ch) = self.vi_next() else {
+                    return None;
+                };
+                rec.push(Key::Char(ch));
+                self.vi_find = Some((m, ch));
+                return find_char(buf, pos, m, ch, n, false);
+            }
+            ';' | ',' => {
+                let (kind, ch) = self.vi_find?;
+                let kind = match (m, kind) {
+                    (';', k) => k,
+                    (_, 'f') => 'F',
+                    (_, 'F') => 'f',
+                    (_, 't') => 'T',
+                    _ => 't',
+                };
+                return find_char(buf, pos, kind, ch, n, true);
+            }
+            _ => return None,
+        })
+    }
+
+    fn vi_command(&mut self, shell: &mut Shell, v: &mut Vi, key: Key, prompt: &str) -> Option<Read> {
+        let (count, key) = self.vi_count(key);
+        // Cursor keys (not POSIX) act as the commands of the same moves.
+        let c = match key {
+            Key::Char(c) => c,
+            Key::Left | Key::Backspace => 'h',
+            Key::Right => 'l',
+            Key::Up => 'k',
+            Key::Down => 'j',
+            Key::Home => '0',
+            Key::End => '$',
+            Key::Delete => 'x',
+            Key::Ctrl(0x0c) => return None, // Ctrl-L: the line is drawn again
+            Key::Enter | Key::Eof => return self.vi_key(shell, v, key, prompt),
+            k if self.is_cc(&k, VINTR, 0x03) => return self.vi_key(shell, v, k, prompt),
+            _ => {
+                bell();
+                return None;
+            }
+        };
+        let n = count.unwrap_or(1);
+        let len = v.buf.len();
+        let newest = self.history.len();
+        match c {
+            'h' | 'l' | ' ' | 'w' | 'W' | 'e' | 'E' | 'b' | 'B' | '^' | '$' | '0' | '|' | 'f' | 'F' | 't' | 'T' | ';' | ',' => {
+                match self.vi_motion(&v.buf, v.pos, c, count, &mut Vec::new()) {
+                    // The cursor stays on a character; a move that cannot
+                    // go anywhere alerts.
+                    Some((t, _)) if !(t.min(len.saturating_sub(1)) == v.pos && "hl wWeEbB".contains(c)) => {
+                        v.pos = t.min(len.saturating_sub(1));
+                    }
+                    _ => bell(),
+                }
+            }
+            'c' | 'd' | 'y' => {
+                let next = self.vi_next();
+                let (count2, mkey) = self.vi_count(next);
+                let total = match (count, count2) {
+                    (Some(a), Some(b)) => Some(a.saturating_mul(b)),
+                    (a, b) => a.or(b),
+                };
+                let Key::Char(m) = mkey else {
+                    bell();
+                    return None;
+                };
+                let mut rec = vec![Key::Char(c), Key::Char(m)];
+                let on_word = v.pos < len && !v.buf[v.pos].is_whitespace();
+                let range = if m == c {
+                    Some((0, len)) // cc dd yy: the whole line
+                } else if c == 'c' && matches!(m, 'w' | 'W') && on_word {
+                    // As in vi, `cw` on a word changes to its end.
+                    let big = m == 'W';
+                    let mut e = v.pos;
+                    while e + 1 < len && class(v.buf[e + 1], big) == class(v.buf[v.pos], big) {
+                        e += 1;
+                    }
+                    let e = (1..total.unwrap_or(1)).fold(e, |i, _| word_end(&v.buf, i, big));
+                    Some((v.pos, e + 1))
+                } else {
+                    self.vi_motion(&v.buf, v.pos, m, total, &mut rec).map(|(t, incl)| {
+                        // Toward the end the cursor's character goes too;
+                        // toward the start it stays.
+                        if t >= v.pos {
+                            (v.pos, (t + incl as usize).min(len))
+                        } else {
+                            (t, v.pos)
+                        }
+                    })
+                };
+                let Some((a, b)) = range.filter(|(a, b)| a < b || m == c) else {
+                    bell();
+                    return None;
+                };
+                let text: String = v.buf[a..b].iter().collect();
+                if c == 'y' {
+                    self.yank = text; // the cursor does not move
+                    return None;
+                }
+                self.vi_change(v);
+                v.buf.drain(a..b);
+                self.yank = text;
+                v.pos = a;
+                if c == 'd' {
+                    v.pos = a.min(v.buf.len().saturating_sub(1));
+                    self.vi_dot = Some((total, rec));
+                } else {
+                    v.insert = true;
+                    self.vi_rec = Some((total, rec));
+                }
+            }
+            'C' | 'D' => {
+                self.vi_change(v);
+                self.yank = v.buf.drain(v.pos.min(len)..).collect();
+                if c == 'D' {
+                    v.pos = v.pos.min(v.buf.len().saturating_sub(1));
+                    self.vi_dot = Some((None, vec![Key::Char('D')]));
+                } else {
+                    v.pos = v.buf.len();
+                    v.insert = true;
+                    self.vi_rec = Some((None, vec![Key::Char('C')]));
+                }
+            }
+            'S' => {
+                self.vi_change(v);
+                self.yank = v.buf.drain(..).collect();
+                v.pos = 0;
+                v.insert = true;
+                self.vi_rec = Some((None, vec![Key::Char('S')]));
+            }
+            'Y' => self.yank = v.buf[v.pos.min(len)..].iter().collect(),
+            'x' | 'X' => {
+                let (a, b) = if c == 'x' { (v.pos, (v.pos + n).min(len)) } else { (v.pos.saturating_sub(n), v.pos) };
+                if a >= b {
+                    bell();
+                    return None;
+                }
+                self.vi_change(v);
+                self.yank = v.buf.drain(a..b).collect();
+                v.pos = a.min(v.buf.len().saturating_sub(1));
+                self.vi_dot = Some((count, vec![Key::Char(c)]));
+            }
+            'p' | 'P' => {
+                if self.yank.is_empty() {
+                    bell();
+                    return None;
+                }
+                self.vi_change(v);
+                let at = if c == 'p' && len > 0 { v.pos + 1 } else { v.pos };
+                let put: Vec<char> = self.yank.chars().collect::<Vec<_>>().repeat(n);
+                v.pos = at + put.len() - 1;
+                v.buf.splice(at..at, put);
+                self.vi_dot = Some((count, vec![Key::Char(c)]));
+            }
+            'r' => {
+                let Key::Char(ch) = self.vi_next() else {
+                    bell();
+                    return None;
+                };
+                if len == 0 {
+                    bell();
+                    return None;
+                }
+                self.vi_change(v);
+                let end = (v.pos + n).min(len);
+                v.buf[v.pos..end].fill(ch);
+                v.pos = end - 1;
+                self.vi_dot = Some((count, vec![Key::Char('r'), Key::Char(ch)]));
+            }
+            '~' => {
+                if len == 0 {
+                    bell();
+                    return None;
+                }
+                self.vi_change(v);
+                let end = (v.pos + n).min(len);
+                for ch in &mut v.buf[v.pos..end] {
+                    let mut swapped = if ch.is_lowercase() { ch.to_uppercase().collect::<Vec<_>>() } else { ch.to_lowercase().collect() };
+                    if swapped.len() == 1 {
+                        *ch = swapped.remove(0);
+                    }
+                }
+                v.pos = end.min(len - 1);
+                self.vi_dot = Some((count, vec![Key::Char('~')]));
+            }
+            'a' | 'A' | 'i' | 'I' | 'R' => {
+                self.vi_change(v);
+                v.pos = match c {
+                    'a' => (v.pos + 1).min(len),
+                    'A' => len,
+                    'I' => 0,
+                    _ => v.pos,
+                };
+                v.insert = true;
+                v.replace = c == 'R';
+                self.vi_rec = Some((None, vec![Key::Char(c)]));
+            }
+            '_' => {
+                // A bigword of the previous line (the last, or the count-th).
+                let prev = self.history.last().cloned().unwrap_or_default();
+                let words: Vec<&str> = prev.split_whitespace().collect();
+                let Some(word) = (match count {
+                    Some(k) => k.checked_sub(1).and_then(|k| words.get(k)),
+                    None => words.last(),
+                }) else {
+                    bell();
+                    return None;
+                };
+                self.vi_change(v);
+                let at = (v.pos + 1).min(len);
+                let text: Vec<char> = std::iter::once(' ').chain(word.chars()).collect();
+                v.pos = at + text.len();
+                v.buf.splice(at..at, text);
+                v.insert = true;
+                self.vi_rec = Some((count, vec![Key::Char('_')]));
+            }
+            '#' => {
+                // A comment, each line of it, entered into the history.
+                self.vi_change(v);
+                let mut i = 0;
+                while i <= v.buf.len() {
+                    if i == 0 || v.buf[i - 1] == '\n' {
+                        v.buf.insert(i, '#');
+                    }
+                    i += 1;
+                }
+                return Some(self.vi_accept(shell, v, prompt));
+            }
+            'u' => {
+                let now = (v.buf.clone(), v.pos);
+                (v.buf, v.pos) = std::mem::replace(&mut v.undo, now);
+                v.pos = v.pos.min(v.buf.len().saturating_sub(1));
+            }
+            'U' => {
+                if v.hidx == newest {
+                    v.undo = (v.buf.clone(), v.pos);
+                    v.buf = v.orig.clone();
+                    v.pos = 0;
+                }
+            }
+            'k' | '-' => match v.hidx.checked_sub(n) {
+                Some(i) => self.vi_goto(v, i),
+                None => bell(),
+            },
+            'j' | '+' => {
+                if v.hidx + n > newest {
+                    bell(); // past the edit line: back on it
+                }
+                if v.hidx != newest {
+                    self.vi_goto(v, (v.hidx + n).min(newest));
+                }
+            }
+            'G' => {
+                // The oldest line, or the one numbered as `fc` numbers it.
+                let i = match count {
+                    None => 0,
+                    Some(num) => num.wrapping_sub(self.hist_base),
+                };
+                if i < newest {
+                    self.vi_goto(v, i);
+                } else {
+                    bell();
+                }
+            }
+            '/' | '?' => {
+                // The pattern is typed on the line, after the `/` or `?`.
+                let mut pat = String::new();
+                loop {
+                    let shown: Vec<char> = std::iter::once(c).chain(pat.chars()).collect();
+                    let color = std::mem::replace(&mut self.color, false); // not a command
+                    self.refresh(shell, prompt, &shown, shown.len());
+                    self.color = color;
+                    match self.vi_next() {
+                        Key::Enter => break,
+                        Key::Char(ch) => pat.push(ch),
+                        Key::Tab => pat.push('\t'),
+                        k if k == Key::Backspace || self.is_cc(&k, VERASE, 0x7f) => {
+                            if pat.pop().is_none() {
+                                return None; // erased the `/`: no search
+                            }
+                        }
+                        k if self.is_cc(&k, VINTR, 0x03) => return self.vi_key(shell, v, k, prompt),
+                        Key::Esc | Key::Eof => return None,
+                        _ => {}
+                    }
+                }
+                // An empty pattern searches for the last one again.
+                match (pat.is_empty(), self.vi_search.take()) {
+                    (false, _) => self.vi_search = Some((pat, c == '/')),
+                    (true, Some((last, _))) => self.vi_search = Some((last, c == '/')),
+                    (true, None) => {
+                        bell();
+                        return None;
+                    }
+                }
+                self.vi_search_again(v, false);
+            }
+            'n' | 'N' => self.vi_search_again(v, c == 'N'),
+            '.' => {
+                let Some((c0, keys)) = self.vi_dot.clone() else {
+                    bell();
+                    return None;
+                };
+                // A count here replaces the one the change had.
+                let digits = count.or(c0).map(|k| k.to_string()).unwrap_or_default();
+                for k in digits.chars().map(Key::Char).chain(keys).rev() {
+                    self.keyq.push_front(k);
+                }
+            }
+            '@' => {
+                // Alias `_x`: its value is input, as if typed here.
+                let Key::Char(l) = self.vi_next() else {
+                    bell();
+                    return None;
+                };
+                if let Some(value) = shell.aliases.get(&format!("_{}", l)) {
+                    v.macros += 1;
+                    if v.macros > 1000 {
+                        bell(); // an alias that keeps calling itself
+                        return None;
+                    }
+                    for &b in crate::bytes::encode(value).iter().rev() {
+                        self.pending.push_front(b);
+                    }
+                }
+            }
+            'v' => {
+                // Edit the line (or line number `count`) with vi, then run it.
+                let text = match count {
+                    None => v.buf.iter().collect(),
+                    Some(num) => match num.checked_sub(self.hist_base).and_then(|i| self.history.get(i)) {
+                        Some(line) => line.clone(),
+                        None => {
+                            bell();
+                            return None;
+                        }
+                    },
+                };
+                self.refresh(shell, prompt, &v.buf, v.buf.len());
+                out("\r\n");
+                return Some(Read::Edit(text));
+            }
+            '=' | '\\' | '*' => {
+                let (s, e) = bigword(&v.buf, v.pos);
+                let word: String = v.buf[s..e].iter().collect();
+                let found = expansions(&word, &shell.var("HOME").unwrap_or_default());
+                if found.is_empty() {
+                    bell();
+                    return None;
+                }
+                let text = match c {
+                    '=' => {
+                        let names: Vec<String> = found.iter().map(|(p, dir)| format!("{}{}", p, if *dir { "/" } else { "" })).collect();
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        self.list(prompt, &v.buf, &names);
+                        return None;
+                    }
+                    '*' => found.iter().map(|(p, _)| requote(p)).collect::<Vec<_>>().join(" "),
+                    // `\`: the one match, or as much as all of them share.
+                    _ => match found.as_slice() {
+                        [(p, dir)] => format!("{}{}", requote(p), if *dir { "/" } else { " " }),
+                        _ if word.contains(['*', '?', '[']) => {
+                            bell();
+                            return None;
+                        }
+                        _ => {
+                            let first: Vec<char> = found[0].0.chars().collect();
+                            let n = found.iter().map(|(p, _)| first.iter().zip(p.chars()).take_while(|(a, b)| **a == *b).count()).min().unwrap_or(0);
+                            requote(&first[..n].iter().collect::<String>())
+                        }
+                    },
+                };
+                self.vi_change(v);
+                let text: Vec<char> = text.chars().collect();
+                v.pos = s + text.len();
+                v.buf.splice(s..e, text);
+                v.insert = true;
+            }
+            _ => bell(),
+        }
+        None
+    }
+
+    /// `n` (`reverse`: `N`): the last `/` or `?` search again. History
+    /// lines match as strings; a leading `^` anchors the pattern.
+    fn vi_search_again(&mut self, v: &mut Vi, reverse: bool) {
+        let Some((pat, older)) = self.vi_search.clone() else {
+            bell();
+            return;
+        };
+        let glob = match pat.strip_prefix('^') {
+            Some(rest) => format!("{}*", rest),
+            None => format!("*{}*", pat),
+        };
+        let hit = |i: &usize| crate::exec::glob_match(&glob, &self.history[*i]);
+        let found = if older != reverse { (0..v.hidx).rev().find(hit) } else { (v.hidx + 1..self.history.len()).find(hit) };
+        match found {
+            Some(i) => self.vi_goto(v, i),
+            None => bell(),
         }
     }
 }
@@ -1494,5 +2395,125 @@ mod tests {
         assert!(w("if ok; then deploy; fi").is_empty());
         assert!(w("deploy").is_empty());
         assert!(w("if (").is_empty()); // parse errors: nothing to say
+    }
+
+    /// Type `keys` on a new vi-mode line: (line, cursor, what it returned).
+    fn vi_run(ed: &mut Editor, shell: &mut Shell, keys: &str) -> (String, usize, Option<Read>) {
+        ed.vi = true;
+        ed.pending.extend(keys.bytes());
+        let mut v = Vi::new(ed.history.len());
+        loop {
+            let key = match ed.keyq.pop_front() {
+                Some(k) => k,
+                None => ed.read_key(),
+            };
+            if key == Key::Eof {
+                return (v.buf.iter().collect(), v.pos, None);
+            }
+            if let Some(r) = ed.vi_key(shell, &mut v, key, "") {
+                return (v.buf.iter().collect(), v.pos, Some(r));
+            }
+        }
+    }
+
+    fn vi(keys: &str) -> (String, usize) {
+        let (line, pos, _) = vi_run(&mut Editor::new(), &mut Shell::default(), keys);
+        (line, pos)
+    }
+
+    fn vi_hist(keys: &str) -> String {
+        let mut ed = Editor::new();
+        ed.history = vec!["echo one".into(), "echo two".into()];
+        vi_run(&mut ed, &mut Shell::default(), keys).0
+    }
+
+    #[test]
+    fn vi_motions() {
+        let at = |keys: &str| vi(keys).1;
+        assert_eq!(vi("hello world\x1b"), ("hello world".into(), 10)); // ESC: onto the last character
+        assert_eq!((at("hello world\x1b0w"), at("hello world\x1b0ee"), at("hello world\x1bb"), at("hello world\x1b0$")), (6, 10, 6, 10));
+        assert_eq!((at("  ab\x1b^"), at("a b c\x1b02w"), at("abcdef\x1b3|"), at("abcdef\x1b0 l"), at("abc\x1b9h")), (2, 4, 2, 2, 0));
+        // Words stop at punctuation; bigwords only at blanks.
+        assert_eq!((at("foo.bar baz\x1b0w"), at("foo.bar baz\x1b0W"), at("foo.bar baz\x1b0E"), at("foo.bar baz\x1bB")), (3, 8, 6, 8));
+        // f F t T, `;` repeats and `,` reverses; `t` again gets past its stop.
+        assert_eq!((at("a.b.c.d\x1b0f."), at("a.b.c.d\x1b0f.;"), at("a.b.c.d\x1b0f.;,"), at("a.b.c.d\x1b02f.")), (1, 3, 1, 3));
+        assert_eq!((at("a.b.c.d\x1b0t."), at("a.b.c.d\x1b0t.;"), at("a.b.c.d\x1bF."), at("a.b.c.d\x1bT.")), (0, 2, 5, 6));
+        assert_eq!(at("abc\x1b0fz"), 0); // not found: no move
+    }
+
+    #[test]
+    fn vi_changes() {
+        assert_eq!(vi("foo bar baz\x1b0dw").0, "bar baz");
+        assert_eq!((vi("a b c d\x1b0d2w").0, vi("a b c d\x1b02dw").0, vi("a b c d\x1b02d2w").0), ("c d".into(), "c d".into(), "".into()));
+        assert_eq!((vi("a.b.c\x1b0df.").0, vi("a.b.c\x1bdb").0, vi("abc\x1bd0").0), ("b.c".into(), "a.bc".into(), "c".into()));
+        assert_eq!(vi("foo bar\x1b0cwxyz\x1b"), ("xyz bar".into(), 2)); // cw: to the end of the word
+        assert_eq!((vi("foo\x1bccbar\x1b").0, vi("foo bar\x1b0wCx\x1b").0, vi("foo bar\x1b0wD"), vi("foo\x1bSx\x1b").0), ("bar".into(), "foo x".into(), ("foo ".into(), 3), "x".into()));
+        assert_eq!((vi("abc\x1b0x"), vi("abc\x1bx"), vi("abc\x1bX"), vi("abc\x1b03x").0), (("bc".into(), 0), ("ab".into(), 1), ("ac".into(), 1), "".into()));
+        assert_eq!((vi("abc\x1b0xp"), vi("abc\x1b0xP"), vi("ab\x1b0yl$2p")), (("bac".into(), 1), ("abc".into(), 0), ("abaa".into(), 3)));
+        assert_eq!((vi("abc\x1b02rx"), vi("abc\x1b05rx"), vi("abc\x1b02~"), vi("aBc\x1b0~~~")), (("xxc".into(), 1), ("xxx".into(), 2), ("ABc".into(), 2), ("AbC".into(), 2)));
+        assert_eq!((vi("bc\x1b0iA\x1b").0, vi("ac\x1b0ab\x1b").0, vi("b\x1bIa\x1bAc\x1b").0, vi("abcd\x1b0Rxy\x1b"), vi("ab\x1b0Rxyz\x1b").0), ("Abc".into(), "abc".into(), "abc".into(), ("xycd".into(), 1), "xyz".into()));
+        // u undoes the last change (and the undo); U all changes to the line.
+        assert_eq!((vi("abc\x1b0xxu").0, vi("abc\x1b0xxuu").0, vi("abc\x1b0xxU").0, vi("abc\x1bu").0), ("bc".into(), "c".into(), "".into(), "".into()));
+        // `.` repeats the last change; a count replaces its count.
+        assert_eq!((vi("a b c d\x1b0dw.").0, vi("a b c d\x1b0dw2.").0, vi("abcdef\x1b03x.").0, vi("foo foo\x1b0cwbar\x1bw.").0), ("c d".into(), "d".into(), "".into(), "bar bar".into()));
+        // Invalid: nothing changes.
+        assert_eq!((vi("abc\x1b0dh").0, vi("abc\x1b0dz").0, vi("\x1bx").0, vi("ab\x1b0P").0), ("abc".into(), "abc".into(), "".into(), "ab".into()));
+    }
+
+    #[test]
+    fn vi_insert_mode_keys() {
+        assert_eq!((vi("abc def\x17").0, vi("abc\x15x").0, vi("abc\x7f").0, vi("a\x16\x03b").0, vi("a\tb").0), ("abc ".into(), "x".into(), "ab".into(), "a\x03b".into(), "a\tb".into()));
+        let (_, _, r) = vi_run(&mut Editor::new(), &mut Shell::default(), "\x04");
+        assert_eq!(r, Some(Read::End));
+        assert_eq!(vi("a\x04").0, "a"); // EOF after the start of the line: ignored
+        let (_, _, r) = vi_run(&mut Editor::new(), &mut Shell::default(), "echo hi\x1b0iX\x1b\r");
+        assert_eq!(r, Some(Read::Line("Xecho hi\n".into())));
+        let (_, _, r) = vi_run(&mut Editor::new(), &mut Shell::default(), "echo hi\x1b#");
+        assert_eq!(r, Some(Read::Line("#echo hi\n".into())));
+    }
+
+    #[test]
+    fn vi_history() {
+        assert_eq!((vi_hist("\x1bk"), vi_hist("\x1bkk"), vi_hist("\x1bkkk"), vi_hist("\x1bkkj"), vi_hist("draft\x1bkj")), ("echo two".into(), "echo one".into(), "echo one".into(), "echo two".into(), "draft".into()));
+        // Changing an older line makes it the edit line; the history keeps it.
+        assert_eq!((vi_hist("\x1bkxkj"), vi_hist("\x1bkxj"), vi_hist("\x1bkxU")), ("cho two".into(), "cho two".into(), "echo two".into()));
+        assert_eq!((vi_hist("\x1bG"), vi_hist("\x1b2G"), vi_hist("\x1b5G")), ("echo one".into(), "echo two".into(), "".into()));
+        assert_eq!((vi_hist("\x1b/one\r"), vi_hist("\x1b/echo\r"), vi_hist("\x1b/echo\rn"), vi_hist("\x1b/echo\rnN")), ("echo one".into(), "echo two".into(), "echo one".into(), "echo two".into()));
+        assert_eq!((vi_hist("\x1b/^two\r"), vi_hist("\x1b/^e*t\r"), vi_hist("\x1b/one\rj/\r")), ("".into(), "echo two".into(), "echo one".into()));
+        assert_eq!((vi_hist("ls\x1b_"), vi_hist("ls\x1b1_"), vi_hist("ls\x1b3_")), ("ls two".into(), "ls echo".into(), "ls".into()));
+        let mut ed = Editor::new();
+        ed.history = vec!["echo one".into()];
+        let (_, _, r) = vi_run(&mut ed, &mut Shell::default(), "\x1b1v");
+        assert_eq!(r, Some(Read::Edit("echo one".into())));
+    }
+
+    #[test]
+    fn vi_repeat_and_aliases_across_lines() {
+        let mut ed = Editor::new();
+        let mut shell = Shell::default();
+        vi_run(&mut ed, &mut shell, "abc\x1b0x\r");
+        assert_eq!(vi_run(&mut ed, &mut shell, "xyz\x1b0.").0, "yz");
+        shell.aliases.insert("_q".into(), "0x".into());
+        assert_eq!(vi_run(&mut ed, &mut shell, "abc\x1b@q").0, "bc");
+        shell.aliases.insert("_r".into(), "@r".into());
+        assert_eq!(vi_run(&mut ed, &mut shell, "abc\x1b@r").0, "abc"); // stops
+    }
+
+    #[test]
+    fn vi_pathname_expansion() {
+        let d = tmpdir("vi-glob");
+        std::fs::create_dir(d.join("alpine")).unwrap();
+        std::fs::write(d.join("alpha.txt"), "").unwrap();
+        std::fs::write(d.join("beta"), "").unwrap();
+        let ds = d.to_str().unwrap();
+        let t = |keys: String| vi(&keys);
+        assert_eq!(t(format!("ls {ds}/al\x1b\\")).0, format!("ls {ds}/alp"));
+        assert_eq!(t(format!("ls {ds}/be\x1b\\")).0, format!("ls {ds}/beta "));
+        assert_eq!(t(format!("ls {ds}/alpi\x1b\\x")).0, format!("ls {ds}/alpine/x")); // then insert mode
+        assert_eq!(t(format!("ls {ds}/a\x1b*")).0, format!("ls {ds}/alpha.txt {ds}/alpine"));
+        assert_eq!(t(format!("ls {ds}/a*e\x1b*")).0, format!("ls {ds}/alpine"));
+        assert_eq!(t(format!("ls {ds}/a\x1b=")).0, format!("ls {ds}/a")); // only lists
+        assert_eq!(t(format!("ls {ds}/zz\x1b\\")).0, format!("ls {ds}/zz"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

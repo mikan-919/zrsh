@@ -43,7 +43,7 @@ use crate::bytes::{byte_char, char_byte, decode, decode_vec, encode, encode_into
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::os::unix::net::UnixStream;
@@ -77,6 +77,8 @@ pub struct Options {
     pub ignoreeof: bool,
     /// `set -o nolog`: command lines defining functions stay out of history.
     pub nolog: bool,
+    /// `set -o vi`: the line editor uses vi-mode editing (POSIX).
+    pub vi: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -944,7 +946,20 @@ impl Shell {
     fn read_line(&mut self, prompt: Option<&str>) -> Option<String> {
         if let Some(ed) = self.editor.clone().filter(|_| self.line_editor) {
             if unsafe { isatty(0) == 1 && isatty(2) == 1 } {
-                return ed.borrow_mut().read_line(self, prompt.unwrap_or(""));
+                let read = ed.borrow_mut().read_line(self, prompt.unwrap_or(""));
+                return match read {
+                    crate::editor::Read::Line(line) => Some(line),
+                    crate::editor::Read::End => None,
+                    // vi `v`: what `vi` saves is the line, shown as fc shows it.
+                    crate::editor::Read::Edit(text) => match self.edit_text("vi", "vi", &format!("{}\n", text), &Io::default()) {
+                        Ok(cmd) => {
+                            let cmd = format!("{}\n", cmd.trim_end_matches('\n'));
+                            let _ = io::stderr().write_all(&encode(&cmd));
+                            Some(cmd)
+                        }
+                        Err(_) => Some(String::new()),
+                    },
+                };
             }
         }
         if let Some(p) = prompt {
@@ -3917,26 +3932,35 @@ impl Shell {
         // Edit the commands in a file with -e editor, $FCEDIT or ed; a
         // failing editor runs nothing.
         let text: String = range.iter().map(|&k| format!("{}\n", hist[k])).collect();
-        let path = std::env::temp_dir().join(format!("zrsh-fc-{}", self.pid));
-        if let Err(e) = std::fs::write(&path, encode(&text)) {
-            self.error(&format!("fc: {}: {}", path.display(), e), io);
-            return Flow::normal(1);
-        }
         let editor = editor.or_else(|| self.var("FCEDIT").filter(|e| !e.is_empty())).unwrap_or_else(|| "ed".into());
+        match self.edit_text("fc", &editor, &text, io) {
+            Ok(cmd) => self.fc_run(&ed, cmd.trim_end_matches('\n').to_string(), io),
+            Err(flow) => flow,
+        }
+    }
+
+    /// Edit `text` in a temporary file with `editor` (run as a command
+    /// line): the new contents, or the flow of an editor that failed.
+    fn edit_text(&mut self, who: &str, editor: &str, text: &str, io: &Io) -> Result<String, Flow> {
+        let path = std::env::temp_dir().join(format!("zrsh-edit-{}", self.pid));
+        // A fresh file of our own: never follow what someone left there.
+        let _ = std::fs::remove_file(&path);
+        let created = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
+        if let Err(e) = created.and_then(|mut f| f.write_all(&encode(text))) {
+            self.error(&format!("{}: {}: {}", who, path.display(), e), io);
+            return Err(Flow::normal(1));
+        }
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
         let flow = self.run_source(&format!("{} {}", editor, single_quote(&from_os(path.as_os_str()))), self.lineno.max(1), io, &mut ctx);
         let edited = std::fs::read(&path).map(decode_vec);
         let _ = std::fs::remove_file(&path);
         if flow.kind != FlowKind::Normal || flow.status != 0 {
-            return flow;
+            return Err(flow);
         }
-        match edited {
-            Ok(cmd) => self.fc_run(&ed, cmd.trim_end_matches('\n').to_string(), io),
-            Err(e) => {
-                self.error(&format!("fc: {}", e), io);
-                Flow::normal(1)
-            }
-        }
+        edited.map_err(|e| {
+            self.error(&format!("{}: {}", who, e), io);
+            Flow::normal(1)
+        })
     }
 
     /// Put `cmd` in the history in place of the `fc` line, show it on
@@ -4996,6 +5020,7 @@ impl Shell {
             "hashall" => &mut o.hashall,
             "ignoreeof" => &mut o.ignoreeof,
             "nolog" => &mut o.nolog,
+            "vi" => &mut o.vi,
             _ => return None,
         })
     }
@@ -5004,7 +5029,7 @@ impl Shell {
     fn print_options(&mut self, human: bool, io: &Io) {
         let names = [
             "allexport", "errexit", "hashall", "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset",
-            "pipefail", "verbose", "xtrace",
+            "pipefail", "verbose", "vi", "xtrace",
         ];
         let mut out = String::new();
         for name in names {
@@ -6426,7 +6451,7 @@ fn contains_glob(s: &str) -> bool {
 
 /// Pathname expansion. Every `/`-separated component may hold glob syntax;
 /// `\x` is a literal x. Returns no paths when nothing matches.
-fn glob_expand(pattern: &str) -> Vec<String> {
+pub(crate) fn glob_expand(pattern: &str) -> Vec<String> {
     let absolute = pattern.starts_with('/');
     let mut paths = vec![if absolute { "/".to_string() } else { String::new() }];
     let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
@@ -6487,7 +6512,7 @@ fn unescape_glob(s: &str) -> String {
     out
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     fn m(p: &[char], t: &[char]) -> bool {
         if p.is_empty() {
             return t.is_empty();
