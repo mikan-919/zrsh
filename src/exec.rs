@@ -147,6 +147,9 @@ pub struct Shell {
     tstp_caught: bool,
     /// SIGCHLD is caught to report jobs as soon as they change (`set -b`).
     chld_caught: bool,
+    /// In an in-process subshell: shell fds `exec` changed, with a copy of
+    /// what each was (-1: not open), given back when the subshell ends.
+    subshell_fds: Option<Vec<(i32, i32)>>,
     /// Close-on-exec copy of the controlling terminal (fd 0), or -1.
     tty_fd: i32,
     /// A forked subshell: no job control of its own (POSIX 2.11).
@@ -240,6 +243,7 @@ impl Default for Shell {
             job_sigs: false,
             tstp_caught: false,
             chld_caught: false,
+            subshell_fds: None,
             tty_fd: -1,
             subshell: false,
             depth: 0,
@@ -571,9 +575,12 @@ fn dup_raw_fd(n: i32) -> Option<OwnedFd> {
 fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
     if target == "-" {
         match src {
-            0 => io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(Vec::new())))),
-            1 | 2 => {
-                let null = File::options().write(true).open("/dev/null").map_err(|e| e.to_string())?;
+            // Closed 0, 1, 2: /dev/null open for the other direction, so a
+            // read or write fails with EBADF as on a closed descriptor.
+            // ponytail: the number stays taken (fstat works on it); close
+            // it in the child if a program ever needs it really gone.
+            0..=2 => {
+                let null = File::options().read(src != 0).write(src == 0).open("/dev/null").map_err(|e| e.to_string())?;
                 set_fd(io, src, null.into());
             }
             n => io.extra.push((n, None)),
@@ -1118,8 +1125,8 @@ impl Shell {
         let cwd = std::env::current_dir().ok();
         let mask = unsafe { umask(0o022) };
         unsafe { umask(mask) };
-        // ponytail: `exec` redirections inside an in-process subshell still
-        // change the parent's fds; forking would isolate them.
+        // fds that `exec` changes in here are given back afterwards.
+        sub.subshell_fds = Some(Vec::new());
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
         let flow = body(&mut sub, &mut sub_ctx);
         let status = match flow.kind {
@@ -1127,6 +1134,17 @@ impl Shell {
             FlowKind::Exit | FlowKind::Return | FlowKind::Catch => flow.status,
         };
         let status = sub.run_exit_trap(status, io);
+        let _ = io::stdout().flush();
+        for (fd, copy) in sub.subshell_fds.take().unwrap_or_default().into_iter().rev() {
+            unsafe {
+                if copy >= 0 {
+                    dup2(copy, fd);
+                    close(copy);
+                } else {
+                    close(fd);
+                }
+            }
+        }
         if let Some(dir) = cwd {
             let _ = std::env::set_current_dir(dir);
         }
@@ -2488,6 +2506,7 @@ impl Shell {
                 RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn | RedirectOp::ReadWrite => 0,
                 _ => 1,
             });
+            self.save_fd(fd as i32);
             // `exec 3>&-` closes the shell's own fd.
             if fd > 2 && cmd_io.extra.iter().rev().find(|(k, _)| *k == fd).is_some_and(|(_, f)| f.is_none()) {
                 unsafe { close(fd as i32) };
@@ -2510,6 +2529,17 @@ impl Shell {
             }
         }
         Flow::normal(0)
+    }
+
+    /// In an in-process subshell, keep a copy of shell fd `fd` before `exec`
+    /// changes it, for the parent to get back (a subshell's changes stay in
+    /// it, POSIX 2.13).
+    fn save_fd(&mut self, fd: i32) {
+        if let Some(saved) = &mut self.subshell_fds {
+            if !saved.iter().any(|(n, _)| *n == fd) {
+                saved.push((fd, unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 10) }));
+            }
+        }
     }
 
     fn external_command(
@@ -5347,7 +5377,9 @@ impl Shell {
     /// Whether the write succeeded (`echo hi >/dev/full` fails).
     fn write_out(&self, io: &Io, bytes: &[u8]) -> bool {
         let res = match &io.stdout {
-            OutputStream::Inherit => io::stdout().write_all(bytes),
+            // Straight to fd 1: Rust's stdout treats EBADF (fd 1 closed by
+            // `exec >&-`) as success.
+            OutputStream::Inherit => (&*std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(1) })).write_all(bytes),
             OutputStream::File(f) => (&*f).write_all(bytes),
             OutputStream::Pipe(s) => (&*s).write_all(bytes),
             OutputStream::Capture(buf) => {

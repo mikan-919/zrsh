@@ -11,4 +11,9 @@ c
 type to a full disk 1
 pwd to a full disk 1
 eval keeps its status 0
+closed out 1
+closed in 1
+exec closed 1
+still out
+fd 7 closed
 status=0
