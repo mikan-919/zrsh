@@ -248,3 +248,39 @@ fn line_editor_on_a_pty() {
     assert_eq!(saved, "echo xyz uniquefile_abc \necho $PWD >/dev/null\nexit\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `set -o ignoreeof` keeps the shell on Ctrl-D; `set -o nolog` keeps
+/// function definitions out of the history file.
+#[test]
+fn ignoreeof_and_nolog_on_a_pty() {
+    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !probe.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no util-linux script");
+        return;
+    }
+    let hist = std::env::temp_dir().join(format!("zrsh-pty-nolog-{}", std::process::id()));
+    let _ = std::fs::remove_file(&hist);
+    let mut child = Command::new("script")
+        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
+        .env("TERM", "xterm")
+        .env("HISTFILE", &hist)
+        .env_remove("ENV")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for keys in ["set -o ignoreeof -o nolog\r", "\x04", "f() { echo fn; }\r", "f\r", "exit\r"] {
+        pause(400);
+        stdin.write_all(keys.as_bytes()).unwrap();
+    }
+    pause(400);
+    drop(stdin);
+    let (_, out, _) = finish(child);
+    assert!(out.contains("exit を使って"), "{out:?}");
+    assert!(out.contains("fn\r\n"), "{out:?}");
+    let saved = std::fs::read_to_string(&hist).unwrap();
+    assert_eq!(saved, "set -o ignoreeof -o nolog\nf\nexit\n");
+    let _ = std::fs::remove_file(&hist);
+}

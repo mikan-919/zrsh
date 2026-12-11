@@ -68,6 +68,14 @@ pub struct Options {
     pub stdin: bool,
     /// `zrsh -i`, or no operands with stdin and stderr on a terminal.
     pub interactive: bool,
+    /// `set -b`: accepted; job changes are reported before the next prompt.
+    pub notify: bool,
+    /// `set -h`: accepted; commands are looked up on PATH when they run.
+    pub hashall: bool,
+    /// `set -o ignoreeof`: Ctrl-D does not end an interactive shell.
+    pub ignoreeof: bool,
+    /// `set -o nolog`: command lines defining functions stay out of history.
+    pub nolog: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -797,6 +805,12 @@ impl Shell {
                     }
                 }
                 None if buf.is_empty() => {
+                    // `set -o ignoreeof`: Ctrl-D at the line editor does not
+                    // exit (a real end of input still does).
+                    if interactive && self.opts.ignoreeof && self.editor.is_some() {
+                        eprintln!("zrsh: 終了するには exit を使ってください");
+                        continue;
+                    }
                     self.reap_jobs();
                     if interactive && !warned && self.jobs.iter().any(|j| j.state() == JobState::Stopped) {
                         eprintln!("zrsh: 停止中のジョブがあります");
@@ -810,7 +824,12 @@ impl Shell {
             warned = false;
             self.error_exit = false;
             if let Some(ed) = self.editor.clone() {
-                ed.borrow_mut().add_history(self, buf.trim_end_matches('\n'));
+                let defines_function = || {
+                    crate::parser::parse(&buf).is_ok_and(|p| p.stmts.iter().any(|s| matches!(s, Stmt::FunctionDef { .. })))
+                };
+                if !(self.opts.nolog && defines_function()) {
+                    ed.borrow_mut().add_history(self, buf.trim_end_matches('\n'));
+                }
                 // Spec §1 principle 4: warnings only; the command runs as typed.
                 for w in crate::editor::warnings(self, &buf) {
                     eprintln!("zrsh: 警告: {}", w);
@@ -4676,6 +4695,8 @@ impl Shell {
             'n' => "noexec",
             'v' => "verbose",
             'm' => "monitor",
+            'b' => "notify",
+            'h' => "hashall",
             _ => return None,
         };
         self.option_by_name(name)
@@ -4694,13 +4715,20 @@ impl Shell {
             "noexec" => &mut o.noexec,
             "verbose" => &mut o.verbose,
             "monitor" => &mut o.monitor,
+            "notify" => &mut o.notify,
+            "hashall" => &mut o.hashall,
+            "ignoreeof" => &mut o.ignoreeof,
+            "nolog" => &mut o.nolog,
             _ => return None,
         })
     }
 
     /// `set -o` (human-readable) or `set +o` (commands that restore them).
     fn print_options(&mut self, human: bool, io: &Io) {
-        let names = ["allexport", "errexit", "monitor", "noclobber", "noexec", "noglob", "nounset", "pipefail", "verbose", "xtrace"];
+        let names = [
+            "allexport", "errexit", "hashall", "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset",
+            "pipefail", "verbose", "xtrace",
+        ];
         let mut out = String::new();
         for name in names {
             let on = *self.option_by_name(name).unwrap();
@@ -4716,8 +4744,8 @@ impl Shell {
     /// `$-`: the single-letter options that are on.
     fn option_letters(&self) -> String {
         let o = &self.opts;
-        [(o.allexport, 'a'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.interactive, 'i'), (o.monitor, 'm'),
- (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
+        [(o.allexport, 'a'), (o.notify, 'b'), (o.noclobber, 'C'), (o.errexit, 'e'), (o.noglob, 'f'), (o.hashall, 'h'),
+ (o.interactive, 'i'), (o.monitor, 'm'), (o.noexec, 'n'), (o.stdin, 's'), (o.nounset, 'u'), (o.verbose, 'v'), (o.xtrace, 'x')]
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, c)| *c)
@@ -5451,9 +5479,21 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
     let mut stop = false;
     let chars: Vec<char> = fmt.chars().collect();
     let mut out = Vec::new();
-    let mut args = args.iter();
+    // `%2$s` and `*2$` take an argument by number (POSIX.1-2024), counted
+    // from `base`, the first argument of this pass over the format; others
+    // take the next one in order. `end` is past the last one this pass used.
+    let mut base = 0;
+    let numbered = |i: &mut usize| -> Option<usize> {
+        let digits = chars[*i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || chars.get(*i + digits) != Some(&'$') {
+            return None;
+        }
+        let n = chars[*i..*i + digits].iter().collect::<String>().parse::<usize>().ok().filter(|&n| n >= 1)?;
+        *i += digits + 1;
+        Some(n)
+    };
     loop {
-        let mut used = false;
+        let (mut next, mut end) = (base, base);
         let mut i = 0;
         while i < chars.len() {
             if chars[i] == '\\' && i + 1 < chars.len() {
@@ -5484,16 +5524,18 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
                 i += 1;
                 continue;
             }
+            let arg_no = numbered(&mut i);
             let mut flags = String::new();
             while i < chars.len() && "-+ #0".contains(chars[i]) {
                 flags.push(chars[i]);
                 i += 1;
             }
-            let number = |i: &mut usize, args: &mut std::slice::Iter<String>, used: &mut bool| -> Option<i64> {
+            let number = |i: &mut usize, next: &mut usize, end: &mut usize| -> Option<i64> {
                 if chars.get(*i) == Some(&'*') {
                     *i += 1;
-                    *used = true;
-                    return Some(args.next().map_or(0, |a| printf_int(a).0.clamp(i64::MIN as i128, i64::MAX as i128) as i64));
+                    let n = numbered(i);
+                    let arg = printf_arg(args, base, n, next, end);
+                    return Some(arg.map_or(0, |a| printf_int(a).0.clamp(i64::MIN as i128, i64::MAX as i128) as i64));
                 }
                 let start = *i;
                 while *i < chars.len() && chars[*i].is_ascii_digit() {
@@ -5501,22 +5543,20 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
                 }
                 (*i > start).then(|| chars[start..*i].iter().collect::<String>().parse().unwrap_or(0))
             };
-            let mut width = number(&mut i, &mut args, &mut used);
+            let mut width = number(&mut i, &mut next, &mut end);
             if width.is_some_and(|w| w < 0) {
                 flags.push('-');
                 width = width.map(|w| -w);
             }
             let precision = if chars.get(i) == Some(&'.') {
                 i += 1;
-                Some(number(&mut i, &mut args, &mut used).unwrap_or(0).max(0) as usize)
+                Some(number(&mut i, &mut next, &mut end).unwrap_or(0).max(0) as usize)
             } else {
                 None
             };
             let Some(&conv) = chars.get(i) else { break };
             i += 1;
-            let arg = args.next();
-            used |= arg.is_some();
-            let arg = arg.map(String::as_str).unwrap_or("");
+            let arg = printf_arg(args, base, arg_no, &mut next, &mut end).map(String::as_str).unwrap_or("");
             let cut = |b: &[u8]| b[..b.len().min(precision.unwrap_or(usize::MAX))].to_vec();
             let body: Vec<u8> = match conv {
                 's' => cut(&encode(arg)),
@@ -5574,11 +5614,26 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
             }
         }
         // Reuse the format while arguments remain (only if it consumed some).
-        if !used || args.len() == 0 {
+        if end == base || end >= args.len() {
             break;
         }
+        base = end;
     }
     (out, error)
+}
+
+/// printf argument `n` (1-based, counted from `base`) or, without a number,
+/// the next in order; `end` grows to just past the argument taken.
+fn printf_arg<'a>(args: &'a [String], base: usize, n: Option<usize>, next: &mut usize, end: &mut usize) -> Option<&'a String> {
+    let k = match n {
+        Some(n) => base + n - 1,
+        None => {
+            *next += 1;
+            *next - 1
+        }
+    };
+    *end = (*end).max(k + 1);
+    args.get(k)
 }
 
 /// Numeric printf operand: (value of the longest numeric prefix, whether
