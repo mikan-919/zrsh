@@ -148,6 +148,10 @@ fn parse(src: &str) -> Vec<Case> {
                 expect.stdout = Some(text);
                 continue;
             }
+            if let (Some(false), Some(code)) = (target, rest.strip_prefix("code: ")) {
+                case.code = format!("{}\n", code);
+                continue;
+            }
             let value = if let Some(v) = rest.strip_prefix("stdout: ") {
                 Some(("stdout", format!("{}\n", v)))
             } else if let Some(v) = rest.strip_prefix("stdout-json: ") {
