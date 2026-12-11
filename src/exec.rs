@@ -152,6 +152,14 @@ pub struct Shell {
     tilde_colon: bool,
     /// $? from before the running trap action: a bare `exit` there uses it.
     trap_status: Option<i32>,
+    /// Signals ignored on entry (bit per number), which a non-interactive
+    /// shell may not trap.
+    ignored_on_entry: u32,
+    /// `$$`: the shell's process id, also in forked subshells (POSIX).
+    pid: u32,
+    /// Starting an asynchronous list: without job control its processes
+    /// ignore SIGINT and SIGQUIT (POSIX 2.11).
+    async_list: bool,
     /// Utilities found on PATH (`hash`), valid while PATH is `hash_path`.
     hashed: std::collections::BTreeMap<String, String>,
     hash_path: String,
@@ -216,6 +224,9 @@ impl Default for Shell {
             last_bg_pid: None,
             tilde_colon: false,
             trap_status: None,
+            ignored_on_entry: ignored_on_entry(),
+            pid: std::process::id(),
+            async_list: false,
             hashed: Default::default(),
             hash_path: String::new(),
             last_subst_status: None,
@@ -290,6 +301,7 @@ extern "C" {
     fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
     fn tcgetpgrp(fd: i32) -> i32;
     fn siginterrupt(sig: i32, flag: i32) -> i32;
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn geteuid() -> u32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     #[link_name = "write"]
@@ -354,6 +366,15 @@ struct Tms {
 struct Rlimit {
     cur: u64,
     max: u64,
+}
+
+/// `struct sigaction` (glibc and musl, Linux): only read here.
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
 }
 
 const _SC_CLK_TCK: i32 = 2;
@@ -1324,11 +1345,13 @@ impl Shell {
                 // they share a new process group that never gets the terminal.
                 let saved = (self.depth, self.job_pg.replace((0, false)));
                 self.depth = 1;
+                self.async_list = true;
                 let stages = match inner.as_ref() {
                     Stmt::Pipeline(stages) => self.start_pipeline(stages, &bg_io, ctx, true).0,
                     Stmt::Simple(_) => self.start_pipeline(std::slice::from_ref(inner.as_ref()), &bg_io, ctx, true).0,
                     _ => vec![self.fork_stage(inner, bg_io, -1, ctx)],
                 };
+                self.async_list = false;
                 let pgid = if self.job_control() { self.job_pg.map_or(0, |p| p.0) } else { 0 };
                 (self.depth, self.job_pg) = saved;
                 let Some(last) = stages.iter().rev().find_map(|s| if let Stage::Pid(p) = s { Some(*p) } else { None }) else {
@@ -1650,6 +1673,9 @@ impl Shell {
             _ if self.tstp_caught => sigs.push((SIGTSTP, SIG_DFL)),
             _ => {}
         }
+        if self.async_list && !self.job_control() {
+            sigs.extend([(SIGINT, SIG_IGN), (SIGQUIT, SIG_IGN)]);
+        }
         sigs
     }
 
@@ -1696,12 +1722,7 @@ impl Shell {
                     tcsetpgrp(self.tty_fd, getpgrp());
                 }
             }
-            for (sig, handler) in self.child_signals(pg) {
-                signal(sig, handler);
-            }
         }
-        // A subshell has no job control of its own.
-        (self.subshell, self.job_sigs, self.tstp_caught) = (true, false, false);
         // A subshell starts with caught signals back at their defaults;
         // ignored ones stay ignored.
         let caught: Vec<String> = self.traps.iter().filter(|(_, a)| a.as_deref() != Some("")).map(|(k, _)| k.clone()).collect();
@@ -1711,6 +1732,12 @@ impl Shell {
             }
             self.traps.remove(&name);
         }
+        // After the reset: an asynchronous list keeps SIGINT ignored.
+        for (sig, handler) in self.child_signals(pg) {
+            unsafe { signal(sig, handler) };
+        }
+        // A subshell has no job control of its own.
+        (self.subshell, self.job_sigs, self.tstp_caught, self.async_list) = (true, false, false, false);
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
         let flow = self.exec_stmt(stage, &stage_io, &mut sub_ctx);
         let status = match flow.kind {
@@ -3146,7 +3173,7 @@ impl Shell {
             "@" | "*" => (!self.positional.is_empty()).then(|| self.positional.join(" ")),
             "#" => Some(self.positional.len().to_string()),
             "?" => Some(self.status.to_string()),
-            "$" => Some(std::process::id().to_string()),
+            "$" => Some(self.pid.to_string()),
             "!" => self.last_bg_pid.map(|p| p.to_string()),
             "-" => Some(self.option_letters()),
             n if n.chars().all(|c| c.is_ascii_digit()) => match n.parse::<usize>().unwrap_or(0) {
@@ -3205,7 +3232,7 @@ impl Shell {
         let exp = match name {
             "?" => Expansion::Scalar(self.status.to_string()),
             "#" => Expansion::Scalar(self.positional.len().to_string()),
-            "$" => Expansion::Scalar(std::process::id().to_string()),
+            "$" => Expansion::Scalar(self.pid.to_string()),
             "-" => Expansion::Scalar(self.option_letters()),
             "@" => Expansion::Positional { values: self.positional.clone(), star: false },
             "*" => Expansion::Positional { values: self.positional.clone(), star: true },
@@ -3784,6 +3811,11 @@ impl Shell {
                 if name == "KILL" || name == "STOP" {
                     continue; // cannot be caught; accepted without effect like dash
                 }
+                // POSIX: ignored on entry to a non-interactive shell, it can
+                // be neither trapped nor reset; no error is required.
+                if !self.opts.interactive && self.ignored_on_entry & (1 << num) != 0 {
+                    continue;
+                }
                 let handler = match action.as_deref() {
                     None => self.default_handler(num),
                     Some("") => SIG_IGN,
@@ -3791,8 +3823,10 @@ impl Shell {
                 };
                 unsafe {
                     signal(num, handler);
-                    if handler == on_sigint as *const () as usize {
-                        siginterrupt(num, 1); // Ctrl-C must interrupt a read at the prompt
+                    // Ctrl-C must interrupt a read at the prompt, and a
+                    // trapped signal the `wait` builtin (POSIX).
+                    if handler == on_sigint as *const () as usize || handler == on_trapped_signal as *const () as usize {
+                        siginterrupt(num, 1);
                     }
                 }
             }
@@ -4066,8 +4100,12 @@ impl Shell {
     fn builtin_wait(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
             while !self.jobs.is_empty() {
-                if self.wait_job(0, false) == 130 && INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+                let status = self.wait_job(0, false);
+                if status == 130 && INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
                     return Flow::normal(130);
+                }
+                if status > 128 && pending_trap_signal().is_some() {
+                    return Flow::normal(status);
                 }
             }
             return Flow::normal(0);
@@ -4090,6 +4128,9 @@ impl Shell {
                     127
                 }
             };
+            if status > 128 && pending_trap_signal().is_some() {
+                break;
+            }
         }
         Flow::normal(status)
     }
@@ -4165,6 +4206,13 @@ impl Shell {
                 }
                 if interactive && INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
                     return 130;
+                }
+                // POSIX: a trapped signal makes `wait` return at once with
+                // a status above 128; the trap runs right after it.
+                if !untraced {
+                    if let Some(sig) = pending_trap_signal() {
+                        return 128 + sig;
+                    }
                 }
             };
         }
@@ -5191,8 +5239,29 @@ fn find_on_path(name: &str, path: &str) -> Option<String> {
 const SIGNALS: &[(&str, i32)] = &[
     ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ILL", 4), ("TRAP", 5), ("ABRT", 6), ("BUS", 7), ("FPE", 8),
     ("KILL", 9), ("USR1", 10), ("SEGV", 11), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15),
-    ("CHLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22), ("WINCH", 28),
+    ("STKFLT", 16), ("CHLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22),
+    ("URG", 23), ("XCPU", 24), ("XFSZ", 25), ("VTALRM", 26), ("PROF", 27), ("WINCH", 28), ("IO", 29),
+    ("PWR", 30), ("SYS", 31),
 ];
+
+/// Signals ignored when the shell started, as a bit mask: a non-interactive
+/// shell cannot trap or reset them (POSIX `trap`).
+fn ignored_on_entry() -> u32 {
+    let mut mask = 0;
+    for &(name, num) in SIGNALS {
+        // Rust ignores SIGPIPE before main: how it was inherited is unknown.
+        if matches!(name, "KILL" | "STOP" | "PIPE") {
+            continue;
+        }
+        // Query only: changing a disposition, even for a moment, would race
+        // with other threads (SIGCHLD ignored reaps their children).
+        let mut old = SigAction { handler: 0, mask: [0; 16], flags: 0, restorer: 0 };
+        if unsafe { sigaction(num, std::ptr::null(), &mut old) } == 0 && old.handler == SIG_IGN {
+            mask |= 1 << num;
+        }
+    }
+    mask
+}
 
 /// Canonical trap condition name: `EXIT` or a signal name without `SIG`.
 fn normalize_signal(s: &str) -> Option<String> {
@@ -5213,6 +5282,11 @@ fn signal_number(name: &str) -> Option<i32> {
 
 /// Signals caught by a trap, set by the handler and consumed between commands.
 static PENDING_SIGNALS: [std::sync::atomic::AtomicBool; 32] = [const { std::sync::atomic::AtomicBool::new(false) }; 32];
+
+/// A signal caught by a trap whose action has not run yet.
+fn pending_trap_signal() -> Option<i32> {
+    (1..32).find(|&s| PENDING_SIGNALS[s].load(std::sync::atomic::Ordering::SeqCst)).map(|s| s as i32)
+}
 
 extern "C" fn on_trapped_signal(sig: i32) {
     if let Some(flag) = PENDING_SIGNALS.get(sig as usize) {

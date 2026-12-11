@@ -7,4 +7,9 @@ inner 4
 subshell in trap 5
 action ' 4 ' 0
 bad option 2
+usr1
+wait interrupted 138
+async list ignores SIGINT 0
+same $$ in a forked subshell
+urg
 status=0
