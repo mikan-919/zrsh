@@ -110,6 +110,11 @@ fn parse(src: &str) -> Vec<Case> {
                 break;
             }
             lines.next();
+            // Like Oils' sh_spec.py: other lines starting with `#` are
+            // comments, in the code and in expected-output blocks alike.
+            if is_comment(l) {
+                continue;
+            }
             let Some(meta) = l.strip_prefix("## ") else {
                 case.code.push_str(l);
                 case.code.push('\n');
@@ -137,6 +142,9 @@ fn parse(src: &str) -> Vec<Case> {
                         break;
                     }
                     lines.next();
+                    if is_comment(b) {
+                        continue;
+                    }
                     text.push_str(b);
                     text.push('\n');
                 }
@@ -173,6 +181,11 @@ fn parse(src: &str) -> Vec<Case> {
         cases.push(case);
     }
     cases
+}
+
+fn is_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('#') && !t.starts_with("##")
 }
 
 fn json_string(s: &str) -> String {
