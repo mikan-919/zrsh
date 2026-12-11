@@ -1,0 +1,9 @@
+/home/bar /home/bar/x ~ ~ /home/bar ~ a:~
+/home/bar:/home/bar/a:b~:~:/home/bar
+foo:~,
+~
+/home/bar:/home/bar
+a:/home/bar
+w=b:/home/bar
+c:~
+status=0

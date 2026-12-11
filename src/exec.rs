@@ -147,6 +147,9 @@ pub struct Shell {
     /// Number of enclosing loops being executed.
     loop_depth: usize,
     last_bg_pid: Option<i32>,
+    /// Expanding an assignment value: tilde prefixes also follow unquoted
+    /// `:` and end at `:` (POSIX 2.6.1).
+    tilde_colon: bool,
     /// Status of the last command substitution in the current command.
     last_subst_status: Option<i32>,
     /// First failed substitution in a `{ }` body, not yet sent to `catch`.
@@ -204,6 +207,7 @@ impl Default for Shell {
             error_exit: false,
             loop_depth: 0,
             last_bg_pid: None,
+            tilde_colon: false,
             last_subst_status: None,
             subst_failure: None,
             positional: Vec::new(),
@@ -1828,8 +1832,8 @@ impl Shell {
                 // Declaration utilities expand `name=value` like an assignment:
                 // no field splitting or globbing (`local x=$1`).
                 if let Ok((k, v)) = assignment_parts(w) {
-                    match self.expand_text(&v, w.quoted, true, io) {
-                        Ok(value) => words.push(format!("{}={}", k, value.join(""))),
+                    match self.expand_assignment(&v, w.quoted, io) {
+                        Ok(value) => words.push(format!("{}={}", k, value)),
                         Err(e) => return Prepared { flow: self.expansion_failed(&e, io), child: None },
                     }
                     continue;
@@ -1867,9 +1871,8 @@ impl Shell {
         let mut saved: Vec<(String, Option<String>)> = Vec::new();
         let sequential = raw_assignments.len() > 1;
         for (k, v, quoted) in raw_assignments {
-            match self.expand_text(&v, quoted, true, &cmd_io) {
+            match self.expand_assignment(&v, quoted, &cmd_io) {
                 Ok(value) => {
-                    let value = value.join("");
                     if sequential {
                         saved.push((k.clone(), self.var(&k)));
                         self.set_var(&k, value.clone());
@@ -2063,8 +2066,8 @@ impl Shell {
                         return Some(Flow::normal(1));
                     }
                 };
-                let v = match self.expand_text(&v, w.quoted, true, io) {
-                    Ok(fields) => fields.join(" "),
+                let v = match self.expand_assignment(&v, w.quoted, io) {
+                    Ok(value) => value,
                     Err(e) => {
                         return Some(self.expansion_failed(&e, &cmd_io));
                     }
@@ -2590,6 +2593,27 @@ impl Shell {
         Ok(self.expand_text(&quoted, QuoteKind::Double, true, io)?.join(""))
     }
 
+    /// An assignment value: no splitting or globbing, and tilde prefixes
+    /// also after unquoted `:` (`PATH=~/bin:~x/bin`).
+    fn expand_assignment(&mut self, value: &str, quoted: QuoteKind, io: &Io) -> Result<String, String> {
+        self.tilde_colon = true;
+        let fields = self.expand_text(value, quoted, true, io);
+        self.tilde_colon = false;
+        Ok(fields?.join(""))
+    }
+
+    /// `~` or `~login` at `chars[i]`, ending at `/` (or `:` in an
+    /// assignment): the home directory and the index after the prefix.
+    fn tilde_prefix(&self, chars: &[char], i: usize) -> Option<(String, usize)> {
+        let end = chars[i..]
+            .iter()
+            .position(|&c| c == '/' || (self.tilde_colon && c == ':'))
+            .map_or(chars.len(), |p| i + p);
+        let user: String = chars[i + 1..end].iter().collect();
+        let home = if user.is_empty() { self.var("HOME") } else { home_of(&user) }?;
+        Some((home, end))
+    }
+
     fn expand_scalar_word(&mut self, word: &Word, io: &Io) -> Result<String, String> {
         let fields = self.expand_text(&word.raw, word.quoted, true, io)?;
         Ok(fields.join(" "))
@@ -2675,12 +2699,8 @@ impl Shell {
         let chars: Vec<char> = raw.chars().collect();
         let mut pieces: Vec<Piece> = Vec::new();
         let mut i = 0;
-        // Tilde prefix: `~` or `~user` up to the first `/`.
         if chars.first() == Some(&'~') {
-            let end = chars.iter().position(|&c| c == '/').unwrap_or(chars.len());
-            let user: String = chars[1..end].iter().collect();
-            let home = if user.is_empty() { self.var("HOME") } else { home_of(&user) };
-            if let Some(home) = home {
+            if let Some((home, end)) = self.tilde_prefix(&chars, 0) {
                 pieces.push(Piece::quoted(home));
                 i = end;
             }
@@ -2770,6 +2790,15 @@ impl Shell {
                         let (exp, next) = self.expand_dollar(&chars, i + 1, false, io)?;
                         self.push_expansion(&mut pieces, exp, false, scalar)?;
                         i = next;
+                    }
+                    ':' if self.tilde_colon && chars.get(i + 1) == Some(&'~') => {
+                        literal.push(':');
+                        i += 1;
+                        if let Some((home, end)) = self.tilde_prefix(&chars, i) {
+                            pieces.push(Piece::literal(std::mem::take(&mut literal)));
+                            pieces.push(Piece::quoted(home));
+                            i = end;
+                        }
                     }
                     '`' => {
                         if !literal.is_empty() {
@@ -2991,7 +3020,22 @@ impl Shell {
         let chars: Vec<char> = inner.chars().collect();
         let bad = || format!("bad substitution: ${{{}}}", inner);
         let name_end = match chars.first() {
-            Some('#') if chars.len() > 1 => return self.expand_parameter(inner),
+            // `${#name}` is a length; otherwise `#` is `$#` before an
+            // operator: `${##}` is the length of `$#`, `${##2}` trims it.
+            Some('#') if chars.len() > 1 => {
+                let p = &inner[1..];
+                let name_len = p.find(|c: char| !is_name_char(c)).unwrap_or(p.len());
+                let parameter = match p.chars().next() {
+                    Some(c) if is_name_start(c) => name_len == p.len() || p[name_len..].starts_with('['),
+                    Some(c) if c.is_ascii_digit() => name_len == p.len() && p.chars().all(|c| c.is_ascii_digit()),
+                    Some(c) => p.len() == 1 && "@*#?$!-".contains(c),
+                    None => false,
+                };
+                if parameter {
+                    return self.expand_parameter(inner);
+                }
+                1
+            }
             Some(&c) if is_name_start(c) => {
                 let mut e = 1;
                 while e < chars.len() && is_name_char(chars[e]) {
@@ -3112,7 +3156,15 @@ impl Shell {
             if let Some(entries) = self.assoc_entries(rest) {
                 return Ok(Expansion::Scalar(entries.len().to_string()));
             }
-            return Ok(Expansion::Scalar(self.var(rest).unwrap_or_default().chars().count().to_string()));
+            // `${#@}` / `${#*}` are unspecified in POSIX; like zsh, the count.
+            if matches!(rest, "@" | "*") {
+                return Ok(Expansion::Scalar(self.positional.len().to_string()));
+            }
+            let value = self.param_value(rest);
+            if value.is_none() && self.opts.nounset {
+                return Err(format!("{}: unbound variable", rest));
+            }
+            return Ok(Expansion::Scalar(value.unwrap_or_default().chars().count().to_string()));
         }
         if let Some((base, spec)) = name.split_once('[') {
             let spec = spec.trim_end_matches(']');
@@ -3122,18 +3174,15 @@ impl Shell {
             "?" => Expansion::Scalar(self.status.to_string()),
             "#" => Expansion::Scalar(self.positional.len().to_string()),
             "$" => Expansion::Scalar(std::process::id().to_string()),
-            "!" => Expansion::Scalar(self.last_bg_pid.map(|p| p.to_string()).unwrap_or_default()),
             "-" => Expansion::Scalar(self.option_letters()),
             "@" => Expansion::Positional { values: self.positional.clone(), star: false },
             "*" => Expansion::Positional { values: self.positional.clone(), star: true },
-            n if n.chars().all(|c| c.is_ascii_digit()) => {
-                let idx: usize = n.parse().unwrap_or(0);
-                Expansion::Scalar(if idx == 0 {
-                    self.script.clone()
-                } else {
-                    self.positional.get(idx - 1).cloned().unwrap_or_default()
-                })
-            }
+            // `$!` and positional parameters can be unset; `set -u` reports them.
+            n if n == "!" || n.chars().all(|c| c.is_ascii_digit()) => match self.param_value(n) {
+                Some(v) => Expansion::Scalar(v),
+                None if self.opts.nounset => return Err(format!("{}: unbound variable", n)),
+                None => Expansion::Scalar(String::new()),
+            },
             n => {
                 if let Some(vals) = self.array_values(n) {
                     Expansion::Multi(vals)
@@ -3162,7 +3211,10 @@ impl Shell {
             extra: io.extra.clone(),
         };
         let ctx = ExecCtx { suppress_errexit: true, in_function: false };
-        let flow = self.run_subshell(&io, &ctx, |sub, c| sub.run_source(src, sub.lineno.max(1), &io, c));
+        let flow = self.run_subshell(&io, &ctx, |sub, c| {
+            sub.tilde_colon = false;
+            sub.run_source(src, sub.lineno.max(1), &io, c)
+        });
         // An assignment-only command reports the last substitution's status.
         self.last_subst_status = Some(flow.status);
         // Spec §7/§8: inside a `{ }` body a failed substitution is a failure
@@ -6116,7 +6168,10 @@ impl Arith<'_> {
     }
 
     fn var(&mut self, name: &str) -> ArithResult {
-        let Some(v) = self.shell.var(name) else { return Ok(0) };
+        let Some(v) = self.shell.var(name) else {
+            // POSIX `set -u` covers names in arithmetic too (dash differs).
+            return if self.shell.opts.nounset { Err(format!("{}: unbound variable", name)) } else { Ok(0) };
+        };
         let t = v.trim();
         if t.is_empty() {
             return Ok(0);
@@ -6415,7 +6470,8 @@ fn pieces_text(pieces: &[Piece]) -> String {
 
 /// Make single quotes literal (`\'`), leaving nested substitutions alone;
 /// used for `${x:-word}` inside double quotes. A backslash there quotes only
-/// `$ ` " \ }`, so `\z` stays `\z`.
+/// `$ ` " \ }`, so `\z` stays `\z`. `~` is quoted too: no tilde expansion
+/// inside double quotes.
 fn escape_single_quotes(word: &str) -> String {
     let chars: Vec<char> = word.chars().collect();
     let mut out = String::new();
@@ -6434,8 +6490,9 @@ fn escape_single_quotes(word: &str) -> String {
                 out.extend(&chars[i..end]);
                 i = end;
             }
-            '\'' => {
-                out.push_str("\\'");
+            '\'' | '~' => {
+                out.push('\\');
+                out.push(chars[i]);
                 i += 1;
             }
             c => {

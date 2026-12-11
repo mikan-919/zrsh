@@ -8,4 +8,8 @@ b c|b c d
 b c-d
 [a  b]
 5
+3 2 1
+2 12 2 2 12
+nounset length
+nounset positional
 status=0

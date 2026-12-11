@@ -9,3 +9,7 @@ IFS=-; echo "$*"; IFS='
 '
 y='a  b'; z=$y; echo "[$z]"
 echo $(( ${#y} + 1 ))
+set -- abc de; echo "${#1} ${#2} ${#?}"
+set -- 1 2 3 4 5 6 7 8 9 10 11 12; echo "${##} ${###} ${##1} ${###1} ${#:-x}"
+(set -u; echo ${#undef}) 2>/dev/null || echo "nounset length"
+(set -u; set --; echo $1) 2>/dev/null || echo "nounset positional"
