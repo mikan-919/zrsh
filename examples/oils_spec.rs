@@ -240,7 +240,8 @@ fn run(zrsh: &Path, oils: &Path, path: &str, code: &str) -> (String, i32) {
     let start = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
-            break s.code().unwrap_or_else(|| 128 + std::os::unix::process::ExitStatusExt::signal(&s).unwrap_or(0));
+            // Killed by signal N: -N, as Python reports it to sh_spec.py.
+            break s.code().unwrap_or_else(|| -std::os::unix::process::ExitStatusExt::signal(&s).unwrap_or(0));
         }
         if start.elapsed() > Duration::from_secs(5) {
             let _ = child.kill();
