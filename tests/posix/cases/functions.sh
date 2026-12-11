@@ -11,3 +11,4 @@ for i in 1 2; do echo w$i; while break; do echo x; done; done
 (exit 257); echo "e=$?"
 echo $(case x in x) echo letter;; esac)
 echo hi 1>&2 2>/dev/null | wc -l | tr -d ' '
+(eval 'foo-bar() { :; }') 2>/dev/null; echo "bad name $?"

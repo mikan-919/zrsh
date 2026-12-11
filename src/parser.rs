@@ -804,6 +804,10 @@ impl Parser {
                     && self.peek_op_at(1, "(")
                     && self.peek_op_at(2, ")")
                 {
+                    // POSIX `fname` is a NAME: `foo-bar()` and `$f()` are errors.
+                    if !valid_name(&name) {
+                        return Err(ParseError::new(format!("bad function name '{}'", name)));
+                    }
                     self.next(); // consume name
                     self.next(); // consume '('
                     self.next(); // consume ')'
