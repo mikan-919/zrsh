@@ -1,3 +1,4 @@
+initial OPTIND=1
 opt=a arg=
 opt=b arg=val
 opt=c arg=
@@ -5,4 +6,7 @@ opt=a arg=
 OPTIND=6
 o=: OPTARG=x
 o=q 2
+end 1 OPTIND=2
+no args 1 OPTIND=1
+bad name 2
 status=0

@@ -99,7 +99,8 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`（`-p` / `-n`）, `readonly`（`-p`）,
   `local`, `unset`（`-f`）, `read`, `collect`, `test`（`-a` / `-o` / 括弧）, `[`, `eval`, `type`, `getopts`,
-  `command`（`-p` / `-v` / `-V`）, `trap`, `umask`, `times`, `wait`, `kill`（`-s` / `-l`）, `jobs`（`-l` / `-p`）, `fg`, `bg`, `ulimit`, `builtin`,
+  `command`（`-p` / `-v` / `-V`）, `trap`（`-p`）, `umask`, `times`, `wait`, `kill`（`-s` / `-l`）, `jobs`（`-l` / `-p`）, `fg`, `bg`, `ulimit`, `builtin`,
+  `hash`（`-r`。見つけたコマンドの場所を記録して表示するだけで、コマンドを実行するたびに `PATH` を探し直す。zsh と同じ）,
   `.`（PATH のみ探索）, `exec`（コマンド置換と、リダイレクトのみの永続化）, `alias` / `unalias`
 - スクリプト・`eval`・`.`・コマンド置換は1行ずつ解析して実行する（前の行で定義した alias が次の行に効く。構文エラーより前の行は実行される）
 - `set -e`, `set -u`, `set -f`, `set -x`, `set -a`, `set -C`（`>|` で上書き）, `set -n`, `set -m`, `set -o pipefail`

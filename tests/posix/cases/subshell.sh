@@ -9,3 +9,5 @@ echo body
 umask 022; umask -S; umask g-w,o-w; umask; umask u=rwx,g=rx,o=; umask; umask 077; umask g=u; umask
 trap -- 'echo trap-list' USR2; trap | grep -c USR2; trap USR2; trap | grep -c USR2
 true() { echo fn; }; : ok; eval 'echo special-first'
+d=$(mktemp -d); (cd "$d" && rmdir "$d" && pwd | sed "s|^$d\$|removed dir kept|" && cd / && [ "$OLDPWD" = "$d" ] && echo "OLDPWD kept")
+(umask 0124; umask -wx 2>/dev/null; echo "umask option $?"; umask; umask -- -wx; umask)

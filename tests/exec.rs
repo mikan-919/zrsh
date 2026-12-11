@@ -405,7 +405,7 @@ fn command_query_and_function_bypass() {
     assert_eq!(status, 0);
     assert_eq!(
         fs::read_to_string(&out).unwrap(),
-        "real\nfake\nprintf\ns=1\nf\nf is function\n"
+        "real\nfake\nprintf\ns=1\nf\nf is a function\n"
     );
 }
 
@@ -450,7 +450,7 @@ fn ulimit_query_and_set() {
     let _ = fs::remove_file(&out);
     let src = format!(
         "old=$(ulimit -n); ulimit -n > {out}; ulimit -a >> {out}; \
-         ulimit -n 256; ulimit -n >> {out}; ulimit -n $old; ulimit -n >> {out}"
+         ulimit -S -n 256; ulimit -n >> {out}; ulimit -S -n $old; ulimit -n >> {out}"
     );
     let (status, _) = run(&src);
     assert_eq!(status, 0);

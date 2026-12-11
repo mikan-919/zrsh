@@ -1,0 +1,10 @@
+trap -- 'echo it'"'"'s' INT
+trap -- '' QUIT
+reset done
+exit in trap 3
+exit in function in trap 1
+inner 4
+subshell in trap 5
+action ' 4 ' 0
+bad option 2
+status=0

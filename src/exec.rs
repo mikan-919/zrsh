@@ -150,6 +150,11 @@ pub struct Shell {
     /// Expanding an assignment value: tilde prefixes also follow unquoted
     /// `:` and end at `:` (POSIX 2.6.1).
     tilde_colon: bool,
+    /// $? from before the running trap action: a bare `exit` there uses it.
+    trap_status: Option<i32>,
+    /// Utilities found on PATH (`hash`), valid while PATH is `hash_path`.
+    hashed: std::collections::BTreeMap<String, String>,
+    hash_path: String,
     /// Status of the last command substitution in the current command.
     last_subst_status: Option<i32>,
     /// First failed substitution in a `{ }` body, not yet sent to `catch`.
@@ -180,10 +185,12 @@ impl Default for Shell {
             std::env::vars_os().map(|(k, v)| (crate::bytes::from_os_string(k), crate::bytes::from_os_string(v))).collect();
         let exported: HashSet<String> = env.keys().cloned().collect();
         // POSIX startup variables, as dash sets them: IFS from the
-        // environment is ignored, PATH gets a default, PPID is our parent.
+        // environment is ignored, PATH gets a default, PPID is our parent,
+        // OPTIND starts at 1.
         env.insert("IFS".into(), " \t\n".into());
         env.entry("PATH".into()).or_insert_with(|| DEFAULT_COMMAND_PATH.into());
         env.insert("PPID".into(), std::os::unix::process::parent_id().to_string());
+        env.insert("OPTIND".into(), "1".into());
         let mut shell = Shell {
             globals: env,
             locals: Vec::new(),
@@ -208,6 +215,9 @@ impl Default for Shell {
             loop_depth: 0,
             last_bg_pid: None,
             tilde_colon: false,
+            trap_status: None,
+            hashed: Default::default(),
+            hash_path: String::new(),
             last_subst_status: None,
             subst_failure: None,
             positional: Vec::new(),
@@ -967,7 +977,9 @@ impl Shell {
             return status;
         }
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
+        let outer = self.trap_status.replace(status);
         let flow = self.run_source(&action, self.lineno.max(1), io, &mut ctx);
+        self.trap_status = outer;
         if flow.kind == FlowKind::Exit { flow.status } else { status }
     }
 
@@ -978,6 +990,7 @@ impl Shell {
         let mut sub = self.clone();
         sub.profile = Profile::default();
         sub.traps.retain(|_, action| action.as_deref() == Some(""));
+        sub.trap_status = None;
         let cwd = std::env::current_dir().ok();
         let mask = unsafe { umask(0o022) };
         unsafe { umask(mask) };
@@ -1022,7 +1035,9 @@ impl Shell {
             }
             let saved = self.status;
             let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
+            let outer = self.trap_status.replace(saved);
             let flow = self.run_source(&action, self.lineno.max(1), io, &mut ctx);
+            self.trap_status = outer;
             if flow.kind == FlowKind::Exit {
                 return Some(flow);
             }
@@ -2293,6 +2308,10 @@ impl Shell {
         })?;
         self.join_job(child.id() as i32);
         self.profile.forks += 1;
+        if !words[0].contains('/') && !default_path && !assignments.iter().any(|(k, _)| k == "PATH") {
+            self.hash_table_for_path();
+            self.hashed.insert(words[0].clone(), from_os(cmd.get_program()));
+        }
         Ok(child)
     }
 
@@ -3298,6 +3317,9 @@ impl Shell {
             "exit" | "return" => {
                 // Statuses wrap modulo 256 (`return -1` is 255).
                 let code = match args.first().map(|s| s.trim().parse::<i64>()) {
+                    // A bare `exit` ending a trap action exits with the
+                    // status from before the trap (POSIX).
+                    None if name == "exit" => self.trap_status.unwrap_or(self.status),
                     None => self.status,
                     Some(Ok(n)) => (n & 0xff) as i32,
                     Some(Err(_)) => {
@@ -3514,28 +3536,23 @@ impl Shell {
                 self.run_source(&src, self.lineno.max(1), io, &mut ctx)
             }
             "type" => {
+                let path = self.var("PATH").unwrap_or_default();
                 let mut status = 0;
                 for a in args {
-                    let kind = if crate::parser::is_reserved_word(a) {
-                        "a shell keyword".to_string()
-                    } else if is_special_builtin(a) {
-                        "a special shell builtin".to_string()
-                    } else if self.functions.contains_key(a) {
-                        "a function".to_string()
-                    } else if is_builtin(a) {
-                        "a shell builtin".to_string()
-                    } else if let Some(path) = find_on_path(a, &self.var("PATH").unwrap_or_default()) {
-                        path
-                    } else {
-                        self.error(&format!("type: {}: not found", a), io);
-                        status = 1;
-                        continue;
-                    };
-                    self.write_str(io, &format!("{} is {}\n", a, kind));
+                    match self.describe(a, &path) {
+                        Some((_, long)) => {
+                            self.write_str(io, &format!("{}\n", long));
+                        }
+                        None => {
+                            self.error(&format!("type: {}: not found", a), io);
+                            status = 1;
+                        }
+                    }
                 }
                 Flow::normal(status)
             }
             "command" => self.builtin_command(args, io),
+            "hash" => self.builtin_hash(args, io),
             "trap" => self.builtin_trap(args, io),
             "umask" => self.builtin_umask(args, io),
             "times" => self.builtin_times(io),
@@ -3557,73 +3574,162 @@ impl Shell {
         }
     }
 
+    /// `command -v name...` / `command -V name...`.
     fn builtin_command(&self, args: &[String], io: &Io) -> Flow {
-        // `-v` prints just the resolved name/path; `-V` adds the kind.
         let mut verbose = false;
+        let mut default_path = false;
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
-                "-v" => { verbose = false; i += 1; }
-                "-V" => { verbose = true; i += 1; }
-                "-p" | "--" => { i += 1; }
+                "-v" => verbose = false,
+                "-V" => verbose = true,
+                "-p" => default_path = true,
+                "--" => {
+                    i += 1;
+                    break;
+                }
                 _ => break,
             }
+            i += 1;
         }
-        if i >= args.len() {
-            return Flow::normal(0);
-        }
-        let path = self
-            .var("PATH")
-            .or_else(|| std::env::var("PATH").ok())
-            .unwrap_or_else(|| DEFAULT_COMMAND_PATH.to_string());
+        let path = if default_path { DEFAULT_COMMAND_PATH.to_string() } else { self.var("PATH").unwrap_or_default() };
         let mut status = 0;
         for name in &args[i..] {
-            let found = if self.functions.contains_key(name) {
-                Some((name.clone(), "function"))
-            } else if is_builtin(name) {
-                Some((name.clone(), "shell builtin"))
-            } else {
-                find_on_path(name, &path).map(|p| (p, "external"))
-            };
-            match found {
-                Some((text, kind)) => {
-                    let line = if verbose {
-                        format!("{} is {}\n", name, kind)
-                    } else {
-                        format!("{}\n", text)
-                    };
-                    self.write_str(io, &line);
+            match self.describe(name, &path) {
+                Some((short, long)) => {
+                    self.write_str(io, &format!("{}\n", if verbose { long } else { short }));
                 }
-                None => status = 1,
+                None => {
+                    if verbose {
+                        self.error(&format!("command: {}: not found", name), io);
+                    }
+                    status = 1;
+                }
             }
         }
         Flow::normal(status)
     }
 
-    fn builtin_trap(&mut self, args: &[String], io: &Io) -> Flow {
-        let args = match args.first().map(String::as_str) {
-            Some("--") | Some("-p") => &args[1..],
-            _ => args,
+    /// How `name` would run, in the order of POSIX 2.9.1.4 after alias and
+    /// reserved-word recognition: the `command -v` text and the `type` text.
+    fn describe(&self, name: &str, path: &str) -> Option<(String, String)> {
+        let (short, kind) = if let Some(value) = self.aliases.get(name) {
+            (format!("alias {}={}", name, single_quote(value)), format!("an alias for {}", value))
+        } else if crate::parser::is_reserved_word(name) {
+            (name.to_string(), "a shell keyword".to_string())
+        } else if is_special_builtin(name) {
+            (name.to_string(), "a special shell builtin".to_string())
+        } else if self.functions.contains_key(name) {
+            (name.to_string(), "a function".to_string())
+        } else if is_builtin(name) {
+            (name.to_string(), "a shell builtin".to_string())
+        } else {
+            let found = find_on_path(name, path)?;
+            (found.clone(), found)
         };
-        if args.is_empty() {
-            let mut names: Vec<String> = self
-                .traps
-                .iter()
-                .filter(|(_, v)| v.is_some())
-                .map(|(k, _)| k.clone())
-                .collect();
-            names.sort();
-            for name in names {
-                let action = self.traps.get(&name).and_then(|v| v.clone()).unwrap_or_default();
-                let escaped = action.replace('\'', "'\\''");
-                self.write_str(io, &format!("trap -- '{}' {}\n", escaped, name));
+        Some((short, format!("{} is {}", name, kind)))
+    }
+
+    /// `hash [utility...]`, `hash -r`. The table only records where PATH
+    /// search found utilities; like zsh, every command searches PATH again.
+    fn builtin_hash(&mut self, args: &[String], io: &Io) -> Flow {
+        self.hash_table_for_path();
+        let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
+        match args.first().map(String::as_str) {
+            None => {
+                let out: String = self.hashed.values().map(|p| format!("{}\n", p)).collect();
+                self.write_str(io, &out);
+                Flow::normal(0)
             }
-            return Flow::normal(0);
+            Some("-r") if args.len() == 1 => {
+                self.hashed.clear();
+                Flow::normal(0)
+            }
+            Some(a) if a.starts_with('-') => {
+                self.error("hash: usage: hash [utility...] or hash -r", io);
+                Flow::normal(2)
+            }
+            Some(_) => {
+                let path = self.var("PATH").unwrap_or_default();
+                let mut status = 0;
+                for name in args {
+                    // Builtins and functions are not searched for.
+                    if is_builtin(name) || self.functions.contains_key(name) {
+                        continue;
+                    }
+                    match find_on_path(name, &path) {
+                        Some(found) if !name.contains('/') => {
+                            self.hashed.insert(name.clone(), found);
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.error(&format!("hash: {}: not found", name), io);
+                            status = 1;
+                        }
+                    }
+                }
+                Flow::normal(status)
+            }
         }
-        // POSIX: a first operand that is an unsigned integer means every
-        // operand is a condition to reset.
+    }
+
+    /// Forget remembered locations once PATH has changed.
+    fn hash_table_for_path(&mut self) {
+        let path = self.var("PATH").unwrap_or_default();
+        if path != self.hash_path {
+            self.hashed.clear();
+            self.hash_path = path;
+        }
+    }
+
+    fn builtin_trap(&mut self, args: &[String], io: &Io) -> Flow {
+        let mut args = args;
+        let mut print = false;
+        while let Some(a) = args.first() {
+            match a.as_str() {
+                "--" => {
+                    args = &args[1..];
+                    break;
+                }
+                "-p" => print = true,
+                s if s.len() > 1 && s.starts_with('-') => {
+                    self.error(&format!("trap: {}: invalid option", s), io);
+                    return self.fatal(2);
+                }
+                _ => break,
+            }
+            args = &args[1..];
+        }
+        // `trap` and `trap -p` list every trap; `trap -p cond...` those named.
+        if print || args.is_empty() {
+            let mut status = 0;
+            let mut names: Vec<String> = Vec::new();
+            for a in args {
+                match normalize_signal(a) {
+                    Some(name) => names.push(name),
+                    None => {
+                        self.error(&format!("trap: unknown signal '{}'", a), io);
+                        status = 1;
+                    }
+                }
+            }
+            if args.is_empty() {
+                names = self.traps.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k.clone()).collect();
+                names.sort();
+            }
+            for name in names {
+                if let Some(Some(action)) = self.traps.get(&name) {
+                    let line = format!("trap -- {} {}\n", single_quote(action), name);
+                    self.write_str(io, &line);
+                }
+            }
+            return Flow::normal(status);
+        }
+        // POSIX: a first operand that is an unsigned decimal integer means
+        // every operand is a condition to reset (`trap 0 INT`, not `" 4 "`).
         // A single operand that names a condition also resets it (`trap EXIT`).
-        let (action, conditions) = if args[0].trim().parse::<u32>().is_ok() || (args.len() == 1 && normalize_signal(&args[0]).is_some()) {
+        let reset = args[0].bytes().all(|b| b.is_ascii_digit()) && !args[0].is_empty();
+        let (action, conditions) = if reset || (args.len() == 1 && normalize_signal(&args[0]).is_some()) {
             (None, args)
         } else {
             (if args[0] == "-" { None } else { Some(args[0].clone()) }, &args[1..])
@@ -3752,11 +3858,14 @@ impl Shell {
         Flow::normal(0)
     }
 
-    /// PWD when it still names the current directory, otherwise the real path.
+    /// PWD when it is an absolute path without `.`/`..` naming the current
+    /// directory, otherwise the real path. When the directory was removed
+    /// (no real path), PWD as it is, like dash.
     fn logical_pwd(&self) -> String {
-        match self.var("PWD") {
-            Some(p) if p.starts_with('/') && same_dir(&p, ".") => p,
-            _ => std::env::current_dir().map(|p| from_os(p.as_os_str())).unwrap_or_default(),
+        let pwd = self.var("PWD").filter(|p| p.starts_with('/') && !p.split('/').any(|c| c == "." || c == ".."));
+        match pwd {
+            Some(p) if same_dir(&p, ".") => p,
+            pwd => std::env::current_dir().map(|p| from_os(p.as_os_str())).ok().or(pwd).unwrap_or_default(),
         }
     }
 
@@ -3778,11 +3887,16 @@ impl Shell {
         let finish = |shell: &mut Shell, optind: usize, pos: usize, opt: &str, status: i32| {
             shell.set_var("OPTIND", optind.to_string());
             shell.getopts_state = (optind, pos);
+            if !valid_name(name) {
+                shell.error(&format!("getopts: {}: bad variable name", name), io);
+                return Flow::normal(2);
+            }
             shell.set_var(name, opt);
             Flow::normal(status)
         };
+        // Past the last argument: OPTIND is $# + 1 (POSIX).
         let Some(arg) = argv.get(optind - 1) else {
-            return finish(self, optind, 0, "?", 1);
+            return finish(self, optind.min(argv.len() + 1), 0, "?", 1);
         };
         if pos == 0 {
             if arg == "--" {
@@ -3840,8 +3954,25 @@ impl Shell {
     /// `umask [-S] [mask]`: octal or symbolic (`u=rwx,g-w,o=`) masks;
     /// `-S` prints the allowed permissions symbolically.
     fn builtin_umask(&mut self, args: &[String], io: &Io) -> Flow {
-        let symbolic_out = args.first().is_some_and(|a| a == "-S");
-        let rest: Vec<&String> = args.iter().filter(|a| a.as_str() != "-S").collect();
+        // Options end at `--` or the first operand: `umask -wx` is an error,
+        // `umask -- -wx` a mode.
+        let mut symbolic_out = false;
+        let mut rest = args;
+        while let Some(a) = rest.first() {
+            match a.as_str() {
+                "-S" => symbolic_out = true,
+                "--" => {
+                    rest = &rest[1..];
+                    break;
+                }
+                s if s.len() > 1 && s.starts_with('-') => {
+                    self.error(&format!("umask: {}: invalid option", s), io);
+                    return Flow::normal(2);
+                }
+                _ => break,
+            }
+            rest = &rest[1..];
+        }
         if rest.len() > 1 {
             self.error("umask: too many arguments", io);
             return Flow::normal(2);
@@ -4284,14 +4415,14 @@ impl Shell {
             ("-u", RLIMIT_NPROC, "max user processes", 1),
             ("-v", RLIMIT_AS, "virtual memory (bytes)", 1),
         ];
-        let mut hard = false;
+        let (mut hard, mut soft) = (false, false);
         let mut all = false;
         let mut selected: Option<usize> = None;
         let mut value: Option<String> = None;
         for a in args {
             match a.as_str() {
                 "-H" => hard = true,
-                "-S" => hard = false,
+                "-S" => soft = true,
                 "-a" => all = true,
                 s if s.starts_with('-') => {
                     match LIMITS.iter().position(|(flag, _, _, _)| *flag == s) {
@@ -4318,14 +4449,20 @@ impl Shell {
                 (v / scale).to_string()
             }
         };
+        // Reports show the soft limit unless only -H is given.
+        let report_hard = hard && !soft;
         if all {
+            if value.is_some() {
+                self.error("ulimit: -a takes no limit", io);
+                return Flow::normal(2);
+            }
             for (_, res, desc, scale) in LIMITS {
                 let mut r = Rlimit { cur: 0, max: 0 };
                 if unsafe { getrlimit(*res, &mut r) } != 0 {
                     self.error("ulimit: getrlimit failed", io);
                     return Flow::normal(1);
                 }
-                let v = if hard { r.max } else { r.cur };
+                let v = if report_hard { r.max } else { r.cur };
                 self.write_str(io, &format!("{}: {}\n", desc, show(v, *scale)));
             }
             return Flow::normal(0);
@@ -4338,7 +4475,7 @@ impl Shell {
             return Flow::normal(1);
         }
         let Some(v) = value else {
-            let current = if hard { r.max } else { r.cur };
+            let current = if report_hard { r.max } else { r.cur };
             self.write_str(io, &format!("{}\n", show(current, scale)));
             return Flow::normal(0);
         };
@@ -4354,10 +4491,13 @@ impl Shell {
                 }
             },
         };
-        if hard {
+        // POSIX: with neither -H nor -S a new limit sets both. A soft limit
+        // above the hard one, or raising the hard one, fails in setrlimit.
+        if hard || !soft {
             r.max = new;
-        } else {
-            r.cur = new.min(r.max);
+        }
+        if soft || !hard {
+            r.cur = new;
         }
         if unsafe { setrlimit(res, &r) } != 0 {
             self.error("ulimit: setrlimit failed", io);
@@ -4996,7 +5136,7 @@ extern "C" fn on_trapped_signal(sig: i32) {
 pub(crate) const BUILTIN_NAMES: &[&str] = &[
     ":", ".", "break", "cd", "continue", "eval", "exec", "exit", "export", "false", "local", "printf", "pwd", "read",
     "readonly", "return", "set", "shift", "test", "[", "times", "trap", "true", "type", "ulimit", "umask", "unset",
-    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg",
+    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg", "hash",
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
@@ -5005,7 +5145,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg" | "bg"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg" | "bg" | "hash"
     )
 }
 

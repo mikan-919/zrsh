@@ -14,5 +14,10 @@ u=rwx,g=rx,o=rx
 0
 0
 special-first
+removed dir kept
+OLDPWD kept
+umask option 2
+0124
+0337
 top-exit
 status=0

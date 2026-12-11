@@ -1,0 +1,20 @@
+f
+f is a function
+f is a function
+alias ll='ls -l'
+ll is an alias for ls -l
+ll is an alias for ls -l
+if
+if is a shell keyword
+if is a shell keyword
+.
+. is a special shell builtin
+. is a special shell builtin
+echo
+echo is a shell builtin
+echo is a shell builtin
+missing 1
+empty 1
+hash empty 0
+hash missing 1
+status=0
