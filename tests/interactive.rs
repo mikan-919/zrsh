@@ -284,3 +284,20 @@ fn ignoreeof_and_nolog_on_a_pty() {
     assert_eq!(saved, "set -o ignoreeof -o nolog\nf\nexit\n");
     let _ = std::fs::remove_file(&hist);
 }
+
+/// `fc` lists, re-runs and edits the history of an interactive shell, also
+/// without the line editor; the line running `fc` is not counted.
+#[test]
+fn fc_lists_reruns_and_edits_history() {
+    let input = "echo one\necho two\nfc -l\nfc -s -2\nfc -ln -1\nfor i in 1 2\ndo echo $i; done\nfc -l -1\nFCEDIT='sed -i s/one/ONE/'\nfc 1\nfc -e false\necho st=$?\n";
+    let (status, out, err) = run(&["-i"], input);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out,
+        "one\ntwo\n1\techo one\n2\techo two\ntwo\n\techo two\n1\n2\n6\tfor i in 1 2\n\tdo echo $i; done\nONE\nst=1\n"
+    );
+    assert!(err.contains("echo two\n") && err.contains("echo ONE\n"), "{err}");
+    let (status, _, err) = run(&["-c", "fc -l"], "");
+    assert_eq!(status, 1);
+    assert!(err.contains("no command history"), "{err}");
+}

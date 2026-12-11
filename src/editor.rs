@@ -797,6 +797,9 @@ struct Search {
 
 pub struct Editor {
     history: Vec<String>,
+    /// Number of `history[0]` for `fc`: entries keep their numbers when
+    /// older ones are dropped past HISTSIZE.
+    hist_base: usize,
     hist_file: Option<PathBuf>,
     loaded: bool,
     /// The terminal modes to restore: the last canonical modes seen.
@@ -818,6 +821,7 @@ impl Editor {
         }
         Editor {
             history: Vec::new(),
+            hist_base: 1,
             hist_file: None,
             loaded: false,
             cooked: None,
@@ -838,28 +842,51 @@ impl Editor {
         self.history.push(entry.to_string());
         let max = hist_size(shell);
         if self.history.len() > max {
-            self.history.drain(..self.history.len() - max);
+            let excess = self.history.len() - max;
+            self.history.drain(..excess);
+            self.hist_base += excess;
         }
         if let Some(f) = &self.hist_file {
             append_history(f, entry);
         }
     }
 
+    /// Once, after `$ENV` (so it can set HISTFILE): read the history file.
+    /// Without `persist` (an interactive shell not using the line editor)
+    /// the history lives in memory only.
+    pub fn open_history(&mut self, shell: &Shell, persist: bool) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        if !persist {
+            return;
+        }
+        self.hist_file = match shell.var("HISTFILE") {
+            Some(f) if f.is_empty() => None,
+            Some(f) => Some(PathBuf::from(f)),
+            None => shell.var("HOME").filter(|h| !h.is_empty()).map(|h| Path::new(&h).join(".zrsh_history")),
+        };
+        if let Some(f) = &self.hist_file {
+            self.history = load_history(f, hist_size(shell));
+        }
+    }
+
+    /// The history for `fc`: the number of the first entry, and the entries.
+    pub fn history(&self) -> (usize, &[String]) {
+        (self.hist_base, &self.history)
+    }
+
+    /// Drop the newest entry: `fc` replaces its own command line with the
+    /// commands it runs (the history file keeps it).
+    pub fn pop_history(&mut self) {
+        self.history.pop();
+    }
+
     /// Read one line with `prompt`, ending in a newline. `None` at end of
     /// input (Ctrl-D on an empty line) or on Ctrl-C (`INTERRUPTED` set).
     pub fn read_line(&mut self, shell: &Shell, prompt: &str) -> Option<String> {
-        if !self.loaded {
-            // After `$ENV`, so it can set HISTFILE.
-            self.loaded = true;
-            self.hist_file = match shell.var("HISTFILE") {
-                Some(f) if f.is_empty() => None,
-                Some(f) => Some(PathBuf::from(f)),
-                None => shell.var("HOME").filter(|h| !h.is_empty()).map(|h| Path::new(&h).join(".zrsh_history")),
-            };
-            if let Some(f) = &self.hist_file {
-                self.history = load_history(f, hist_size(shell));
-            }
-        }
+        self.open_history(shell, true);
         self.paths.refresh(&shell.var("PATH").unwrap_or_default());
         self.color = shell.var("NO_COLOR").is_none_or(|v| v.is_empty());
         self.cols = term_cols();

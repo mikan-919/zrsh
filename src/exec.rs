@@ -167,6 +167,9 @@ pub struct Shell {
     pid: u32,
     /// A write to standard output failed in the running builtin.
     write_failed: std::cell::Cell<bool>,
+    /// Interactive input comes through the line editor (a terminal that is
+    /// not dumb); `editor` also exists without it, to keep the history.
+    line_editor: bool,
     /// Starting an asynchronous list: without job control its processes
     /// ignore SIGINT and SIGQUIT (POSIX 2.11).
     async_list: bool,
@@ -237,6 +240,7 @@ impl Default for Shell {
             ignored_on_entry: ignored_on_entry(),
             pid: std::process::id(),
             write_failed: Default::default(),
+            line_editor: false,
             async_list: false,
             hashed: Default::default(),
             hash_path: String::new(),
@@ -807,7 +811,7 @@ impl Shell {
                 None if buf.is_empty() => {
                     // `set -o ignoreeof`: Ctrl-D at the line editor does not
                     // exit (a real end of input still does).
-                    if interactive && self.opts.ignoreeof && self.editor.is_some() {
+                    if interactive && self.opts.ignoreeof && self.line_editor {
                         eprintln!("zrsh: 終了するには exit を使ってください");
                         continue;
                     }
@@ -828,8 +832,12 @@ impl Shell {
                     crate::parser::parse(&buf).is_ok_and(|p| p.stmts.iter().any(|s| matches!(s, Stmt::FunctionDef { .. })))
                 };
                 if !(self.opts.nolog && defines_function()) {
-                    ed.borrow_mut().add_history(self, buf.trim_end_matches('\n'));
+                    let mut ed = ed.borrow_mut();
+                    ed.open_history(self, self.line_editor);
+                    ed.add_history(self, buf.trim_end_matches('\n'));
                 }
+            }
+            if self.line_editor {
                 // Spec §1 principle 4: warnings only; the command runs as typed.
                 for w in crate::editor::warnings(self, &buf) {
                     eprintln!("zrsh: 警告: {}", w);
@@ -899,10 +907,11 @@ impl Shell {
         if self.var("PS2").is_none() {
             self.set_var("PS2", "> ");
         }
+        // Every interactive shell keeps a history (for `fc`); lines are read
+        // with the line editor only on a terminal that is not dumb.
         let term = self.var("TERM").unwrap_or_default();
-        if unsafe { isatty(0) == 1 && isatty(2) == 1 } && !term.is_empty() && term != "dumb" {
-            self.editor = Some(Rc::new(RefCell::new(crate::editor::Editor::new())));
-        }
+        self.line_editor = unsafe { isatty(0) == 1 && isatty(2) == 1 } && !term.is_empty() && term != "dumb";
+        self.editor = Some(Rc::new(RefCell::new(crate::editor::Editor::new())));
         if let Some(env) = self.var("ENV") {
             let path = self.expand_here_doc(&env, io).unwrap_or(env);
             if std::path::Path::new(&*os(&path)).is_file() {
@@ -924,7 +933,7 @@ impl Shell {
     /// input, or when Ctrl-C interrupts (`INTERRUPTED` set).
     /// On a terminal (TERM set and not `dumb`) the line editor reads instead.
     fn read_line(&mut self, prompt: Option<&str>) -> Option<String> {
-        if let Some(ed) = self.editor.clone() {
+        if let Some(ed) = self.editor.clone().filter(|_| self.line_editor) {
             if unsafe { isatty(0) == 1 && isatty(2) == 1 } {
                 return ed.borrow_mut().read_line(self, prompt.unwrap_or(""));
             }
@@ -3652,6 +3661,7 @@ impl Shell {
             }
             "command" => self.builtin_command(args, io),
             "hash" => self.builtin_hash(args, io),
+            "fc" => self.builtin_fc(args, io),
             "trap" => self.builtin_trap(args, io),
             "umask" => self.builtin_umask(args, io),
             "times" => self.builtin_times(io),
@@ -3770,6 +3780,142 @@ impl Shell {
                 Flow::normal(status)
             }
         }
+    }
+
+    /// `fc -l [-nr] [first [last]]`, `fc -s [old=new] [first]` and
+    /// `fc [-r] [-e editor] [first [last]]` (POSIX). The line running `fc`
+    /// is the newest history entry and is not counted: `-1` is the command
+    /// before it. Re-run commands take the place of that line.
+    fn builtin_fc(&mut self, args: &[String], io: &Io) -> Flow {
+        let Some(ed) = self.editor.clone() else {
+            self.error("fc: no command history", io);
+            return Flow::normal(1);
+        };
+        let (mut list, mut numbers, mut reverse, mut rerun) = (false, true, false, false);
+        let mut editor: Option<String> = None;
+        let mut i = 0;
+        while let Some(a) = args.get(i) {
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            // `-5` is an operand (five commands back), not an option.
+            if !a.starts_with('-') || a.len() == 1 || a[1..].bytes().all(|b| b.is_ascii_digit()) {
+                break;
+            }
+            let mut letters = a[1..].chars();
+            while let Some(c) = letters.next() {
+                match c {
+                    'l' => list = true,
+                    'n' => numbers = false,
+                    'r' => reverse = true,
+                    's' => rerun = true,
+                    'e' => {
+                        let attached: String = letters.by_ref().collect();
+                        if !attached.is_empty() {
+                            editor = Some(attached);
+                        } else if let Some(e) = args.get(i + 1) {
+                            editor = Some(e.clone());
+                            i += 1;
+                        } else {
+                            self.error("fc: -e: option requires an argument", io);
+                            return Flow::normal(2);
+                        }
+                    }
+                    _ => {
+                        self.error(&format!("fc: -{}: invalid option", c), io);
+                        return Flow::normal(2);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let operands = &args[i..];
+        let (base, hist) = {
+            let ed = ed.borrow();
+            let (base, entries) = ed.history();
+            (base, entries[..entries.len().saturating_sub(1)].to_vec())
+        };
+        // `fc -e -` is the historical spelling of `fc -s`.
+        if rerun || editor.as_deref() == Some("-") {
+            let (subst, first) = match operands {
+                [s, rest @ ..] if s.contains('=') => (s.split_once('='), rest.first()),
+                [f, ..] => (None, Some(f)),
+                [] => (None, None),
+            };
+            let Some(k) = fc_index(&hist, base, first.map_or("-1", String::as_str)) else {
+                self.error("fc: no command found", io);
+                return Flow::normal(1);
+            };
+            let cmd = match subst {
+                Some((old, new)) => hist[k].replacen(old, new, 1),
+                None => hist[k].clone(),
+            };
+            return self.fc_run(&ed, cmd, io);
+        }
+        let first = operands.first().map_or(if list { "-16" } else { "-1" }, String::as_str);
+        let last = operands.get(1).map_or(if list { "-1" } else { first }, String::as_str);
+        let (Some(a), Some(b)) = (fc_index(&hist, base, first), fc_index(&hist, base, last)) else {
+            self.error("fc: history specification out of range", io);
+            return Flow::normal(1);
+        };
+        let mut range: Vec<usize> = if a <= b { (a..=b).collect() } else { (b..=a).rev().collect() };
+        if reverse {
+            range.reverse();
+        }
+        if list {
+            let mut out = String::new();
+            for k in range {
+                let mut lines = hist[k].split('\n');
+                let head = lines.next().unwrap_or("");
+                if numbers {
+                    out.push_str(&format!("{}\t{}\n", base + k, head));
+                } else {
+                    out.push_str(&format!("\t{}\n", head));
+                }
+                for line in lines {
+                    out.push_str(&format!("\t{}\n", line));
+                }
+            }
+            self.write_str(io, &out);
+            return Flow::normal(0);
+        }
+        // Edit the commands in a file with -e editor, $FCEDIT or ed; a
+        // failing editor runs nothing.
+        let text: String = range.iter().map(|&k| format!("{}\n", hist[k])).collect();
+        let path = std::env::temp_dir().join(format!("zrsh-fc-{}", self.pid));
+        if let Err(e) = std::fs::write(&path, encode(&text)) {
+            self.error(&format!("fc: {}: {}", path.display(), e), io);
+            return Flow::normal(1);
+        }
+        let editor = editor.or_else(|| self.var("FCEDIT").filter(|e| !e.is_empty())).unwrap_or_else(|| "ed".into());
+        let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
+        let flow = self.run_source(&format!("{} {}", editor, single_quote(&from_os(path.as_os_str()))), self.lineno.max(1), io, &mut ctx);
+        let edited = std::fs::read(&path).map(decode_vec);
+        let _ = std::fs::remove_file(&path);
+        if flow.kind != FlowKind::Normal || flow.status != 0 {
+            return flow;
+        }
+        match edited {
+            Ok(cmd) => self.fc_run(&ed, cmd.trim_end_matches('\n').to_string(), io),
+            Err(e) => {
+                self.error(&format!("fc: {}", e), io);
+                Flow::normal(1)
+            }
+        }
+    }
+
+    /// Put `cmd` in the history in place of the `fc` line, show it on
+    /// standard error and run it.
+    fn fc_run(&mut self, ed: &Rc<RefCell<crate::editor::Editor>>, cmd: String, io: &Io) -> Flow {
+        {
+            let mut e = ed.borrow_mut();
+            e.pop_history();
+            e.add_history(self, &cmd);
+        }
+        self.write_err(io, &format!("{}\n", cmd));
+        let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
+        self.run_source(&cmd, self.lineno.max(1), io, &mut ctx)
     }
 
     /// Forget remembered locations once PATH has changed.
@@ -5348,7 +5494,7 @@ extern "C" fn on_trapped_signal(sig: i32) {
 pub(crate) const BUILTIN_NAMES: &[&str] = &[
     ":", ".", "break", "cd", "continue", "eval", "exec", "exit", "export", "false", "local", "printf", "pwd", "read",
     "readonly", "return", "set", "shift", "test", "[", "times", "trap", "true", "type", "ulimit", "umask", "unset",
-    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg", "hash",
+    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg", "hash", "fc",
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
@@ -5357,7 +5503,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg" | "bg" | "hash"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg" | "bg" | "hash" | "fc"
     )
 }
 
@@ -5620,6 +5766,20 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
         base = end;
     }
     (out, error)
+}
+
+/// Index in `hist` of an `fc` operand: a command number, `-N` (N commands
+/// back) or a prefix (the newest command starting with it). Numbers past
+/// either end are clamped to the oldest or newest command (POSIX).
+fn fc_index(hist: &[String], base: usize, spec: &str) -> Option<usize> {
+    let last = hist.len().checked_sub(1)?;
+    if let Some(back) = spec.strip_prefix('-').and_then(|n| n.parse::<usize>().ok()) {
+        return Some(last.saturating_sub(back.saturating_sub(1)));
+    }
+    if let Ok(n) = spec.strip_prefix('+').unwrap_or(spec).parse::<usize>() {
+        return Some(n.saturating_sub(base).min(last));
+    }
+    hist.iter().rposition(|h| h.starts_with(spec))
 }
 
 /// printf argument `n` (1-based, counted from `base`) or, without a number,
