@@ -115,6 +115,24 @@ fn notify_reports_jobs_at_once() {
     assert!(at("later") < out.rfind("Done").unwrap(), "{out:?}");
 }
 
+/// POSIX MAIL / MAILPATH: a mail file that was created or modified is
+/// reported before the next primary prompt (each prompt with MAILCHECK=0).
+#[test]
+fn mail_files_are_watched() {
+    let dir = std::env::temp_dir().join(format!("zrsh-mail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_str().unwrap();
+    let input = format!(
+        "MAILCHECK=0 MAIL={d}/box\n: >{d}/box\necho a\ntouch -d 2001-01-01 {d}/box\nx=hi MAILPATH='{d}/b\\%x%got $x'\n: >'{d}/b%x'\necho b\n"
+    );
+    let (_, out, err) = run(&["-i"], &input);
+    assert_eq!(out, "a\nb\n");
+    assert_eq!(err.matches("box に新しいメールがあります").count(), 2, "{err}");
+    assert!(err.contains("got hi\n"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn stdin_script_leaves_the_rest_of_stdin_to_commands() {
     let script = "read x\nhello\necho got $x\nhead -n 1\nrest\necho end\n";

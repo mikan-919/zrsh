@@ -181,6 +181,9 @@ pub struct Shell {
     /// Utilities found on PATH (`hash`), valid while PATH is `hash_path`.
     hashed: std::collections::BTreeMap<String, String>,
     hash_path: String,
+    /// When MAIL / MAILPATH were last checked, and the mail files' times then.
+    mail_checked: Option<Instant>,
+    mail_stamps: HashMap<String, Option<std::time::SystemTime>>,
     /// Status of the last command substitution in the current command.
     last_subst_status: Option<i32>,
     /// First failed substitution in a `{ }` body, not yet sent to `catch`.
@@ -250,6 +253,8 @@ impl Default for Shell {
             async_list: false,
             hashed: Default::default(),
             hash_path: String::new(),
+            mail_checked: None,
+            mail_stamps: HashMap::default(),
             last_subst_status: None,
             subst_failure: None,
             positional: Vec::new(),
@@ -801,6 +806,7 @@ impl Shell {
                 (false, _) => None,
                 (true, true) => {
                     self.notify_jobs();
+                    self.check_mail();
                     Some(self.prompt("PS1"))
                 }
                 (true, false) => Some(self.prompt("PS2")),
@@ -4504,6 +4510,37 @@ impl Shell {
         let _ = io::stderr().write_all(&out);
     }
 
+    /// Before a primary prompt (POSIX MAIL, MAILPATH, MAILCHECK): at most
+    /// every MAILCHECK seconds (600 by default, 0 for every prompt), tell
+    /// which mail files were created or modified since the last check. A
+    /// file seen for the first time is only remembered.
+    fn check_mail(&mut self) {
+        let every = self.var("MAILCHECK").and_then(|v| v.parse::<u64>().ok()).unwrap_or(600);
+        if self.mail_checked.is_some_and(|t| t.elapsed().as_secs() < every) {
+            return;
+        }
+        self.mail_checked = Some(Instant::now());
+        let files: Vec<(String, Option<String>)> = match (self.var("MAILPATH"), self.var("MAIL")) {
+            (Some(list), _) => list.split(':').filter(|e| !e.is_empty()).map(mail_entry).collect(),
+            (None, Some(mail)) if !mail.is_empty() => vec![(mail, None)],
+            _ => Vec::new(),
+        };
+        let mut stamps = HashMap::default();
+        for (path, message) in files {
+            let now = std::fs::metadata(&*os(&path)).and_then(|m| m.modified()).ok();
+            if self.mail_stamps.get(&path).is_some_and(|then| now.is_some() && now != *then) {
+                // The `%` message is expanded like a prompt.
+                let text = match message {
+                    Some(m) => self.expand_here_doc(&m, &Io::default()).unwrap_or(m),
+                    None => format!("zrsh: {} に新しいメールがあります", path),
+                };
+                let _ = io::stderr().write_all(&encode(&format!("{}\n", text)));
+            }
+            stamps.insert(path, now);
+        }
+        self.mail_stamps = stamps;
+    }
+
     /// `jobs` lines for the jobs that finished or changed state since they
     /// were last reported; the finished ones are then forgotten. `skip`: the
     /// ID of a job being waited for, left alone.
@@ -5529,6 +5566,24 @@ fn quote_value(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// A MAILPATH entry: the path (where `\%` is a `%`) and the message after
+/// the first other `%`.
+fn mail_entry(entry: &str) -> (String, Option<String>) {
+    let mut path = String::new();
+    let mut chars = entry.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if chars.peek().is_some_and(|&(_, n)| n == '%') => {
+                path.push('%');
+                chars.next();
+            }
+            '%' => return (path, Some(entry[i + 1..].to_string())),
+            _ => path.push(c),
+        }
+    }
+    (path, None)
 }
 
 /// Quote a word the way dash does: `a'b` becomes `'a'"'"'b'`.
