@@ -845,3 +845,13 @@ fn subshell_background_processes_are_reaped() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", src]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
 }
+
+/// POSIX: `break n` / `continue n` past the outermost loop act on it.
+#[test]
+fn loop_counts_past_the_outermost_loop() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", "for i in a; do break 2; done; echo b; for i in 1 2; do for j in a; do continue 5; done; echo no; done; echo c"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "b\nc\n");
+}

@@ -3668,6 +3668,8 @@ impl Shell {
                 if self.loop_depth == 0 {
                     return Flow::normal(0); // outside a loop: no effect
                 }
+                // POSIX: past the outermost loop, that loop is the one left.
+                let levels = levels.min(self.loop_depth as i32);
                 let kind = if name == "break" { FlowKind::Break } else { FlowKind::Continue };
                 Flow { kind, status: levels }
             }
@@ -5978,6 +5980,17 @@ fn unquoted_is(raw: &str, name: &str) -> bool {
     want.next().is_none()
 }
 
+/// One or two hex digits at `b[*i]` as a byte (past them after).
+fn hex_byte(b: &[u8], i: &mut usize) -> u8 {
+    let mut v = 0u8;
+    let end = (*i + 2).min(b.len());
+    while *i < end && b[*i].is_ascii_hexdigit() {
+        v = v * 16 + (b[*i] as char).to_digit(16).unwrap() as u8;
+        *i += 1;
+    }
+    v
+}
+
 /// dash `echo` escapes (the same set as `printf %b`): `\0ddd` and `\ddd`
 /// are octal bytes (mod 256), unknown escapes stay as written. Returns
 /// true at `\c`, which ends all output.
@@ -6013,6 +6026,8 @@ fn echo_escapes(s: &str, out: &mut Vec<u8>) -> bool {
                 }
                 v as u8
             }
+            // `\xHH`: not POSIX, but dash, bash and zsh read it.
+            b'x' if b.get(i).is_some_and(|c| c.is_ascii_hexdigit()) => hex_byte(&b, &mut i),
             _ => {
                 out.push(b'\\');
                 e
@@ -6104,6 +6119,12 @@ fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<String>) {
                     }
                     out.push(val as u8);
                     i = j;
+                } else if chars[i + 1] == 'x' && chars.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit()) {
+                    // `\xHH`, as in echo and %b.
+                    let digits: Vec<u8> = chars[i + 2..(i + 4).min(chars.len())].iter().map(|&c| if c.is_ascii() { c as u8 } else { 0 }).collect();
+                    let mut k = 0;
+                    out.push(hex_byte(&digits, &mut k));
+                    i += 2 + k;
                 } else {
                     out.extend_from_slice(expand_escapes(&chars[i..i + 2].iter().collect::<String>()).as_bytes());
                     i += 2;
