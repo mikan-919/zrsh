@@ -645,7 +645,7 @@ fn scoping_readonly_unset_test_printf_getopts() {
          printf '%5s|%-3s|%03d|%x|%.2f|%b\\n' ab c 7 255 3.14159 'a\\101' >> {out}\n\
          while getopts ab: o -a -b v; do echo \"$o${{OPTARG-}}\" >> {out}; done\n\
          FOO=bar; sh -c 'echo \"child=[$FOO]\"' >> {out}; export FOO; sh -c 'echo \"child=[$FOO]\"' >> {out}\n\
-         readonly r=1; unset r 2>/dev/null; echo \"r=$r\" >> {out}\n"
+         readonly r=1; (unset r 2>/dev/null); echo \"r=$r\" >> {out}\n"
     );
     let (status, _) = run(&src);
     assert_eq!(status, 0);
@@ -653,6 +653,11 @@ fn scoping_readonly_unset_test_printf_getopts() {
         fs::read_to_string(&out).unwrap(),
         "x=1 y-in-g=2\ny=[]\ntest-ok\n   ab|c  |007|ff|3.14|aA\na\nbv\nchild=[]\nchild=[bar]\nr=1\n"
     );
+    // Special builtin errors end a script (POSIX 2.8.1).
+    let (status, _) = run("readonly q=1; unset q; exit 0");
+    assert_eq!(status, 1);
+    let (status, _) = run("unset 'a[0]'; exit 0");
+    assert_eq!(status, 2);
     let (status, _) = run("readonly q=1; q=2; exit 0");
     assert_eq!(status, 1);
 }

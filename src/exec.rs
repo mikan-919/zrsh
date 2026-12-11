@@ -3646,23 +3646,38 @@ impl Shell {
                 Flow::normal(0)
             }
             "unset" => {
-                let functions = args.first().is_some_and(|a| a == "-f");
-                let names = args.iter().skip_while(|a| a.as_str() == "-f" || a.as_str() == "-v");
-                let mut status = 0;
-                for a in names {
+                // `-f` functions, `-v` variables (the default); the last wins.
+                let mut functions = false;
+                let mut i = 0;
+                while let Some(a) = args.get(i).filter(|a| a.len() > 1 && a.starts_with('-')) {
+                    i += 1;
+                    if a == "--" {
+                        break;
+                    }
+                    for c in a[1..].chars() {
+                        match c {
+                            'f' => functions = true,
+                            'v' => functions = false,
+                            _ => {
+                                self.error(&format!("unset: -{}: invalid option", c), io);
+                                return self.fatal(2);
+                            }
+                        }
+                    }
+                }
+                // Errors are those of a special builtin: a script exits.
+                for a in &args[i..] {
                     if functions {
                         self.functions.remove(a);
                         continue;
                     }
                     if !valid_name(a) {
                         self.error(&format!("unset: {}: invalid name", a), io);
-                        status = 2;
-                        continue;
+                        return self.fatal(2);
                     }
                     if self.readonly.contains(a) {
                         self.error(&format!("unset: {}: is read only", a), io);
-                        status = 1;
-                        continue;
+                        return self.fatal(1);
                     }
                     // Remove the innermost binding only (dynamic scope): the
                     // outer variable shows again, with its attributes.
@@ -3689,7 +3704,7 @@ impl Shell {
                         self.assocs.remove(a);
                     }
                 }
-                Flow::normal(status)
+                Flow::normal(0)
             }
             "read" => self.builtin_read(args, io),
             "collect" => self.builtin_collect(args, io),
@@ -6811,7 +6826,7 @@ impl<'a> TestParser<'a> {
 }
 
 fn is_test_unary(op: &str) -> bool {
-    matches!(op, "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-L" | "-n" | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z")
+    matches!(op, "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-L" | "-n" | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z")
 }
 
 fn is_test_binary(op: &str) -> bool {
@@ -6828,7 +6843,8 @@ fn test_unary(op: &str, x: &str) -> Result<bool, String> {
     Ok(match op {
         "-n" => !x.is_empty(),
         "-z" => x.is_empty(),
-        "-e" => meta().is_some(),
+        // `-a file`: not POSIX (unspecified), but as in ksh, bash and zsh.
+        "-a" | "-e" => meta().is_some(),
         "-f" => meta().is_some_and(|m| m.is_file()),
         "-d" => meta().is_some_and(|m| m.is_dir()),
         "-b" => meta().is_some_and(|m| m.file_type().is_block_device()),
