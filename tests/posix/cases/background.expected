@@ -1,4 +1,5 @@
 st=3
 bg-fn
 ext=5
+[1] + Running                    for i in 1; do sleep 1; done >/dev/null
 status=0

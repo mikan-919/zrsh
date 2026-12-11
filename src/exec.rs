@@ -7160,16 +7160,82 @@ fn job_state(raw: i32) -> JobState {
 // keep the source span in the AST if `jobs` must echo them verbatim.
 fn job_text(stmt: &Stmt) -> String {
     let list = |body: &[Stmt]| body.iter().map(job_text).collect::<Vec<_>>().join("; ");
+    let words = |ws: &[Word], sep: &str| ws.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(sep);
     match stmt {
-        Stmt::Simple(cmd) => cmd.words.iter().map(|w| w.raw.as_str()).collect::<Vec<_>>().join(" "),
+        Stmt::Simple(cmd) => {
+            let mut parts: Vec<String> = cmd.words.iter().map(|w| w.raw.clone()).collect();
+            parts.extend(cmd.redirects.iter().map(redirect_text));
+            parts.join(" ")
+        }
         Stmt::Pipeline(stages) => stages.iter().map(job_text).collect::<Vec<_>>().join(" | "),
         Stmt::AndOr { left, op, right } => {
             format!("{} {} {}", job_text(left), if *op == AndOrOp::And { "&&" } else { "||" }, job_text(right))
         }
         Stmt::Not(inner) => format!("! {}", job_text(inner)),
         Stmt::Group(body) => format!("({})", list(body)),
-        Stmt::Braced { body, .. } => format!("{{ {}; }}", list(body)),
-        Stmt::Redirected { body, .. } => job_text(body),
-        other => other.name().to_string(),
+        Stmt::Braced { body, catch, always } => {
+            let mut s = format!("{{ {}; }}", list(body));
+            if let Some(c) = catch {
+                let var = c.var.as_ref().map_or(String::new(), |v| format!(" {}", v));
+                s.push_str(&format!(" catch{} {{ {}; }}", var, list(&c.body)));
+            }
+            if let Some(a) = always {
+                s.push_str(&format!(" always {{ {}; }}", list(a)));
+            }
+            s
+        }
+        Stmt::If { cond, then_body, elif, else_body } => {
+            let mut s = format!("if {}; then {}", list(cond), list(then_body));
+            for (c, b) in elif {
+                s.push_str(&format!("; elif {}; then {}", list(c), list(b)));
+            }
+            if let Some(e) = else_body {
+                s.push_str(&format!("; else {}", list(e)));
+            }
+            s + "; fi"
+        }
+        Stmt::While { cond, body, until } => {
+            let cond = cond.as_deref().map_or(String::new(), list);
+            format!("{} {}; do {}; done", if *until { "until" } else { "while" }, cond, list(body))
+        }
+        Stmt::For { var, list: Some(items), body, .. } => format!("for {} in {}; do {}; done", var, words(items, " "), list(body)),
+        Stmt::For { var, list: None, body, .. } => format!("for {}; do {}; done", var, list(body)),
+        Stmt::Case { word, items, .. } => {
+            let arms: Vec<String> = items
+                .iter()
+                .map(|it| format!("{}) {} {}", words(&it.patterns, " | "), list(&it.body), if it.fallthrough { ";&" } else { ";;" }))
+                .collect();
+            format!("case {} in {} esac", word.raw, arms.join(" "))
+        }
+        Stmt::FunctionDef { name, body } => format!("{}() {{ {}; }}", name, list(body)),
+        Stmt::Block(body) => list(body),
+        Stmt::Background(inner) => format!("{} &", job_text(inner)),
+        Stmt::Redirected { body, redirects } => {
+            let mut s = job_text(body);
+            for r in redirects {
+                s.push(' ');
+                s.push_str(&redirect_text(r));
+            }
+            s
+        }
     }
+}
+
+/// `2>&1`, `>out`, `<<EOF` as written, for `job_text`.
+fn redirect_text(r: &Redirect) -> String {
+    let op = match r.op {
+        RedirectOp::Input => "<",
+        RedirectOp::Output => ">",
+        RedirectOp::Append => ">>",
+        RedirectOp::InputHereDoc => "<<",
+        RedirectOp::DuplicateOut => ">&",
+        RedirectOp::DuplicateIn => "<&",
+        RedirectOp::Clobber => ">|",
+        RedirectOp::ReadWrite => "<>",
+    };
+    let target = match &r.target {
+        RedirectTarget::Word(w) => w.raw.as_str(),
+        RedirectTarget::HereDoc { delim, .. } => delim.as_str(),
+    };
+    format!("{}{}{}", r.descriptor.map_or(String::new(), |d| d.to_string()), op, target)
 }
