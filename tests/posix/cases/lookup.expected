@@ -17,4 +17,8 @@ missing 1
 empty 1
 hash empty 0
 hash missing 1
+x=[]
+y=[2]
+shift 2
+eval 2
 status=0

@@ -2123,23 +2123,21 @@ impl Shell {
                 return Prepared::normal(2);
             }
             if query || j >= words.len() {
-                self.profile.builtins += 1;
-                for (k, v) in assignments {
-                    self.set_var(&k, v);
-                }
-                let flow = self.builtin("command", &words[first..], &cmd_io);
-                self.status = flow.status;
+                let flow = self.builtin_with("command", &words[first..], assignments, false, &cmd_io);
                 return Prepared { flow, child: None };
             }
             let mut target_words = vec![words[j].clone()];
             target_words.extend_from_slice(&words[j + 1..]);
             if is_builtin(&target_words[0]) {
-                self.profile.builtins += 1;
-                for (k, v) in assignments {
-                    self.set_var(&k, v);
+                // POSIX: through `command` a special builtin loses its special
+                // properties: assignments last for the command only, and an
+                // error does not end the shell.
+                let mut flow = self.builtin_with(&target_words[0], &target_words[1..], assignments, false, &cmd_io);
+                if flow.kind == FlowKind::Exit && self.error_exit {
+                    self.error_exit = false;
+                    flow = Flow::normal(flow.status);
+                    self.status = flow.status;
                 }
-                let flow = self.builtin(&target_words[0], &target_words[1..], &cmd_io);
-                self.status = flow.status;
                 return Prepared { flow, child: None };
             }
             return match self.spawn_external(&target_words, &assignments, &cmd_io, default_path) {
@@ -2154,27 +2152,9 @@ impl Shell {
             return Prepared { flow: self.exec_builtin(args, &assignments, &cmd.redirects, &cmd_io), child: None };
         }
         if is_builtin(&name) {
-            self.profile.builtins += 1;
             // Assignments before special builtins persist (spec §2); before
             // regular builtins they last for the command only.
-            let saved: Vec<(String, Option<String>)> = if is_special_builtin(&name) {
-                Vec::new()
-            } else {
-                assignments.iter().map(|(k, _)| (k.clone(), self.var(k))).collect()
-            };
-            for (k, v) in assignments {
-                self.set_var(&k, v);
-            }
-            let flow = self.builtin(&name, args, &cmd_io);
-            for (k, old) in saved {
-                match old {
-                    Some(v) => self.set_var(&k, v),
-                    None => {
-                        self.globals.remove(&k);
-                    }
-                }
-            }
-            self.status = flow.status;
+            let flow = self.builtin_with(&name, args, assignments, is_special_builtin(&name), &cmd_io);
             return Prepared { flow, child: None };
         }
         match self.spawn_external(&words, &assignments, &cmd_io, false) {
@@ -2184,6 +2164,28 @@ impl Shell {
                 Prepared::normal(status)
             }
         }
+    }
+
+    /// Run builtin `name` after the command's assignments, which stay
+    /// afterwards only with `keep` (a special builtin called directly).
+    fn builtin_with(&mut self, name: &str, args: &[String], assignments: Vec<(String, String)>, keep: bool, io: &Io) -> Flow {
+        self.profile.builtins += 1;
+        let saved: Vec<(String, Option<String>)> =
+            if keep { Vec::new() } else { assignments.iter().map(|(k, _)| (k.clone(), self.var(k))).collect() };
+        for (k, v) in assignments {
+            self.set_var(&k, v);
+        }
+        let flow = self.builtin(name, args, io);
+        for (k, old) in saved {
+            match old {
+                Some(v) => self.set_var(&k, v),
+                None => {
+                    self.globals.remove(&k);
+                }
+            }
+        }
+        self.status = flow.status;
+        flow
     }
 
     /// `local x=1 a=(...) m=([k]=v)`: array literals mixed with scalar
