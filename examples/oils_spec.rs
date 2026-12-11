@@ -56,7 +56,8 @@ fn main() {
         let _ = fs::remove_file(helpers.join(h));
         std::os::unix::fs::symlink(env::current_exe().unwrap(), helpers.join(h)).unwrap();
     }
-    let path = format!("{}:{}", helpers.display(), env::var("PATH").unwrap_or_default());
+    // The Python helpers are stood in for; spec/bin has a few plain scripts too.
+    let path = format!("{}:{}:{}", helpers.display(), oils.join("spec/bin").display(), env::var("PATH").unwrap_or_default());
     files.sort();
     let (mut pass, mut like_dash, mut fail) = (0, 0, 0);
     for file in files {
