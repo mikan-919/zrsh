@@ -3540,9 +3540,7 @@ impl Shell {
                 Flow { kind, status: code }
             }
             "break" | "continue" => {
-                if self.loop_depth == 0 {
-                    return Flow::normal(0); // outside a loop: no effect
-                }
+                // The count is checked first, also outside a loop (as dash).
                 let levels = match args.first().map(|a| a.parse::<i32>()) {
                     None => 1,
                     Some(Ok(n)) if n >= 1 => n,
@@ -3551,6 +3549,9 @@ impl Shell {
                         return self.fatal(2);
                     }
                 };
+                if self.loop_depth == 0 {
+                    return Flow::normal(0); // outside a loop: no effect
+                }
                 let kind = if name == "break" { FlowKind::Break } else { FlowKind::Continue };
                 Flow { kind, status: levels }
             }
@@ -3606,7 +3607,7 @@ impl Shell {
                     let (key, value) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
                     if !valid_name(key) {
                         self.error(&format!("{}: {}: bad variable name", name, key), io);
-                        return self.fatal(1);
+                        return self.fatal(2); // as dash and unset
                     }
                     if unexport {
                         if value.is_some() {
@@ -4400,11 +4401,13 @@ impl Shell {
         unsafe { times(&mut buf) };
         let ticks = unsafe { sysconf(_SC_CLK_TCK) };
         let ticks = if ticks > 0 { ticks as f64 } else { 100.0 };
-        let secs = |v: i64| v as f64 / ticks;
-        let line = format!(
-            "{:.2} {:.2}\n{:.2} {:.2}\n",
-            secs(buf.utime), secs(buf.stime), secs(buf.cutime), secs(buf.cstime)
-        );
+        // POSIX: "%dm%fs %dm%fs\n%dm%fs %dm%fs\n" (shell, then children).
+        let time = |v: i64| {
+            let s = v as f64 / ticks;
+            let m = (s / 60.0).floor();
+            format!("{}m{:.6}s", m, s - m * 60.0)
+        };
+        let line = format!("{} {}\n{} {}\n", time(buf.utime), time(buf.stime), time(buf.cutime), time(buf.cstime));
         self.write_str(io, &line);
         Flow::normal(0)
     }

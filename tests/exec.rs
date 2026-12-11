@@ -381,8 +381,10 @@ fn trap_lists_ignores_and_resets() {
         "trap 'echo a' INT; trap '' TERM; trap > {out}; \
          trap - INT TERM; trap >> {out}"
     );
-    let (status, _) = run(&src);
-    assert_eq!(status, 0);
+    // A child process: an ignored TERM here would be inherited by the
+    // shells other tests start meanwhile.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", &src]).status().unwrap();
+    assert_eq!(status.code(), Some(0));
     let text = fs::read_to_string(&out).unwrap();
     assert!(text.contains("trap -- 'echo a' INT\n"), "{}", text);
     assert!(text.contains("trap -- '' TERM\n"), "{}", text);
@@ -438,7 +440,8 @@ fn times_and_wait_builtins() {
     for _ in 0..2 {
         let line = lines.next().expect("times reports two lines");
         assert_eq!(line.split_whitespace().count(), 2, "{}", line);
-        assert!(line.split_whitespace().all(|f| f.parse::<f64>().is_ok()), "{}", line);
+        // POSIX: "%dm%fs %dm%fs", like `0m0.012000s`.
+        assert!(line.split_whitespace().all(|f| f.strip_suffix('s').and_then(|f| f.split_once('m')).is_some_and(|(m, s)| m.parse::<u64>().is_ok() && s.parse::<f64>().is_ok())), "{}", line);
     }
     assert_eq!(lines.next(), Some("w=0"));
     assert_eq!(lines.next(), Some("x=127"));
