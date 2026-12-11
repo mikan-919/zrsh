@@ -22,5 +22,11 @@ umask option 2
 /
 pwd bad option 2
 cd -Pe 0
+after exec 0
+[sub]
+exec status 7
+traps ok
+nofile 64
+no exit trap
 top-exit
 status=0

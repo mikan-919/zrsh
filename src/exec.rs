@@ -147,9 +147,9 @@ pub struct Shell {
     tstp_caught: bool,
     /// SIGCHLD is caught to report jobs as soon as they change (`set -b`).
     chld_caught: bool,
-    /// In an in-process subshell: shell fds `exec` changed, with a copy of
-    /// what each was (-1: not open), given back when the subshell ends.
-    subshell_fds: Option<Vec<(i32, i32)>>,
+    /// In an in-process subshell: what it changed in the process itself, to
+    /// put back when it ends (a subshell's changes stay in it, POSIX 2.13).
+    subshell_undo: Option<Vec<Undo>>,
     /// Close-on-exec copy of the controlling terminal (fd 0), or -1.
     tty_fd: i32,
     /// A forked subshell: no job control of its own (POSIX 2.11).
@@ -243,7 +243,7 @@ impl Default for Shell {
             job_sigs: false,
             tstp_caught: false,
             chld_caught: false,
-            subshell_fds: None,
+            subshell_undo: None,
             tty_fd: -1,
             subshell: false,
             depth: 0,
@@ -402,9 +402,23 @@ struct Tms {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Rlimit {
     cur: u64,
     max: u64,
+}
+
+/// Process state an in-process subshell changed, to put back.
+#[derive(Clone, Copy)]
+enum Undo {
+    /// A descriptor `exec` changed, and a copy of what it was (-1: closed).
+    Fd(i32, i32),
+    /// A resource limit `ulimit` changed, and what it was.
+    // ponytail: a lowered hard limit cannot be raised again without
+    // privileges; fork the subshell if that ever matters.
+    Limit(i32, Rlimit),
+    /// A signal whose disposition `trap` or `set -m` changed.
+    Signal(i32),
 }
 
 /// `struct sigaction` (glibc and musl, Linux): only read here.
@@ -1125,8 +1139,8 @@ impl Shell {
         let cwd = std::env::current_dir().ok();
         let mask = unsafe { umask(0o022) };
         unsafe { umask(mask) };
-        // fds that `exec` changes in here are given back afterwards.
-        sub.subshell_fds = Some(Vec::new());
+        // What it changes in the process (fds, limits, signals) is put back.
+        sub.subshell_undo = Some(Vec::new());
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
         let flow = body(&mut sub, &mut sub_ctx);
         let status = match flow.kind {
@@ -1135,16 +1149,7 @@ impl Shell {
         };
         let status = sub.run_exit_trap(status, io);
         let _ = io::stdout().flush();
-        for (fd, copy) in sub.subshell_fds.take().unwrap_or_default().into_iter().rev() {
-            unsafe {
-                if copy >= 0 {
-                    dup2(copy, fd);
-                    close(copy);
-                } else {
-                    close(fd);
-                }
-            }
-        }
+        self.undo(sub.subshell_undo.take().unwrap_or_default());
         if let Some(dir) = cwd {
             let _ = std::env::set_current_dir(dir);
         }
@@ -1867,6 +1872,7 @@ impl Shell {
         }
         // A subshell has no job control of its own.
         (self.subshell, self.job_sigs, self.tstp_caught, self.chld_caught, self.async_list) = (true, false, false, false, false);
+        self.subshell_undo = None; // a real process: its changes die with it, `exec` replaces it
         let mut sub_ctx = ExecCtx { suppress_errexit: ctx.suppress_errexit, in_function: ctx.in_function };
         let flow = self.exec_stmt(stage, &stage_io, &mut sub_ctx);
         let status = match flow.kind {
@@ -2489,6 +2495,26 @@ impl Shell {
     ) -> Flow {
         let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
         let _ = io::stdout().flush();
+        if !args.is_empty() && self.subshell_undo.is_some() {
+            // An in-process subshell is not a process of its own: `exec cmd`
+            // runs cmd (with the redirections, already in `cmd_io`) and ends
+            // the subshell with its status instead of replacing the shell.
+            let status = match self.spawn_external(args, assignments, cmd_io, false) {
+                Ok(mut child) => {
+                    if let (OutputStream::Capture(buf), Some(mut out)) = (&cmd_io.stdout, child.stdout.take()) {
+                        let _ = out.read_to_end(&mut buf.borrow_mut());
+                    }
+                    self.wait_fg(&[Stage::Pid(child.id() as i32)], None, String::new)[0]
+                }
+                Err((e, status)) => {
+                    self.error(&format!("exec: {}", e), cmd_io);
+                    status
+                }
+            };
+            // As if replaced: the subshell's EXIT trap does not run.
+            self.traps.remove("EXIT");
+            return Flow { kind: FlowKind::Exit, status };
+        }
         if !args.is_empty() {
             let err = match self.external_command(args, assignments, cmd_io, false) {
                 Ok(mut command) => command.exec(),
@@ -2531,14 +2557,59 @@ impl Shell {
         Flow::normal(0)
     }
 
-    /// In an in-process subshell, keep a copy of shell fd `fd` before `exec`
-    /// changes it, for the parent to get back (a subshell's changes stay in
-    /// it, POSIX 2.13).
-    fn save_fd(&mut self, fd: i32) {
-        if let Some(saved) = &mut self.subshell_fds {
-            if !saved.iter().any(|(n, _)| *n == fd) {
-                saved.push((fd, unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 10) }));
+    /// In an in-process subshell, note process state about to change, the
+    /// first time only, so the subshell can put it back when it ends.
+    fn undo_later(&mut self, change: impl FnOnce() -> Undo, same: impl Fn(&Undo) -> bool) {
+        if let Some(list) = &mut self.subshell_undo {
+            if !list.iter().any(same) {
+                list.push(change());
             }
+        }
+    }
+
+    /// Before `exec` changes shell fd `fd`: keep a copy of it.
+    fn save_fd(&mut self, fd: i32) {
+        self.undo_later(|| Undo::Fd(fd, unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 10) }), |u| matches!(u, Undo::Fd(n, _) if *n == fd));
+    }
+
+    /// Before the disposition of `sig` changes.
+    fn save_signal(&mut self, sig: i32) {
+        self.undo_later(|| Undo::Signal(sig), |u| matches!(u, Undo::Signal(n) if *n == sig));
+    }
+
+    /// Put back what an in-process subshell changed, newest first.
+    fn undo(&mut self, list: Vec<Undo>) {
+        for change in list.into_iter().rev() {
+            unsafe {
+                match change {
+                    Undo::Fd(fd, copy) if copy >= 0 => {
+                        dup2(copy, fd);
+                        close(copy);
+                    }
+                    Undo::Fd(fd, _) => {
+                        close(fd);
+                    }
+                    Undo::Limit(res, old) => {
+                        setrlimit(res, &old);
+                    }
+                    Undo::Signal(sig) => self.apply_disposition(sig),
+                }
+            }
+        }
+    }
+
+    /// Set the disposition of `sig` from this shell's traps and modes.
+    fn apply_disposition(&self, sig: i32) {
+        let name = SIGNALS.iter().find(|s| s.1 == sig).map_or("", |s| s.0);
+        let handler = match self.traps.get(name) {
+            Some(Some(a)) if a.is_empty() => SIG_IGN,
+            Some(Some(_)) => on_trapped_signal as *const () as usize,
+            _ => self.default_handler(sig),
+        };
+        let interrupts = handler == on_sigint as *const () as usize || handler == on_trapped_signal as *const () as usize;
+        unsafe {
+            signal(sig, handler);
+            siginterrupt(sig, interrupts as i32);
         }
     }
 
@@ -4161,6 +4232,7 @@ impl Shell {
                     Some("") => SIG_IGN,
                     Some(_) => on_trapped_signal as *const () as usize,
                 };
+                self.save_signal(num);
                 unsafe {
                     signal(num, handler);
                     // Ctrl-C must interrupt a read at the prompt, and a
@@ -4190,6 +4262,7 @@ impl Shell {
             SIGQUIT | SIGTERM if self.opts.interactive => SIG_IGN,
             SIGTSTP if self.tstp_caught => on_sigtstp as *const () as usize,
             SIGCHLD if self.chld_caught => on_sigchld as *const () as usize,
+            SIGTTIN | SIGTTOU if self.job_sigs => SIG_IGN,
             _ => SIG_DFL,
         }
     }
@@ -4490,12 +4563,14 @@ impl Shell {
     pub fn sync_monitor(&mut self) {
         let on = self.job_control();
         if self.tstp_caught != on {
+            self.save_signal(SIGTSTP);
             unsafe { signal(SIGTSTP, if on { on_sigtstp as *const () as usize } else { SIG_DFL }) };
             self.tstp_caught = on;
         }
         let tty = on && unsafe { isatty(0) } == 1;
         if self.job_sigs != tty {
             for s in [SIGTTIN, SIGTTOU] {
+                self.save_signal(s);
                 unsafe { signal(s, if tty { SIG_IGN } else { SIG_DFL }) };
             }
             self.job_sigs = tty;
@@ -4508,6 +4583,7 @@ impl Shell {
         let notify = on && self.opts.notify;
         if self.chld_caught != notify {
             if !self.traps.contains_key("CHLD") {
+                self.save_signal(SIGCHLD);
                 unsafe {
                     signal(SIGCHLD, if notify { on_sigchld as *const () as usize } else { SIG_DFL });
                     siginterrupt(SIGCHLD, 0);
@@ -5046,6 +5122,8 @@ impl Shell {
         };
         // POSIX: with neither -H nor -S a new limit sets both. A soft limit
         // above the hard one, or raising the hard one, fails in setrlimit.
+        let old = r;
+        self.undo_later(|| Undo::Limit(res, old), |u| matches!(u, Undo::Limit(n, _) if *n == res));
         if hard || !soft {
             r.max = new;
         }
