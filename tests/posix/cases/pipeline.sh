@@ -11,3 +11,7 @@ true | false; echo "st=$?"
 if true; then echo a; fi | sed s/a/b/
 echo a |
   cat
+# Only the last stage runs in the shell (spec §2): assignments made while
+# expanding another stage stay in its subshell, also for externals.
+${cmd=echo} hi | wc -l; echo $((n=5)) | cat; echo hi >${f:=/dev/null} | cat; ${b=true} &
+wait; echo "cmd=$cmd n=$n f=$f b=$b"

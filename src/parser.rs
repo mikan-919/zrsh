@@ -1184,8 +1184,9 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
     parser.parse_program()
 }
 
-/// Whether the `${` body starting at `i` uses `#`, `##`, `%` or `%%`.
-fn pattern_operator(chars: &[char], i: usize) -> bool {
+/// The operator of the `${` body starting at `i` (its first one or two
+/// characters after the parameter), or "" when there is none.
+pub fn brace_operator(chars: &[char], i: usize) -> String {
     let at = |k: usize| chars.get(k).copied().unwrap_or('}');
     let mut k = i;
     if at(k).is_ascii_alphabetic() || at(k) == '_' {
@@ -1199,7 +1200,7 @@ fn pattern_operator(chars: &[char], i: usize) -> bool {
     } else if "@*#?-$!".contains(at(k)) {
         k += 1;
     } else {
-        return false;
+        return String::new();
     }
     if at(k) == '[' {
         while k < chars.len() && at(k) != ']' {
@@ -1207,7 +1208,12 @@ fn pattern_operator(chars: &[char], i: usize) -> bool {
         }
         k += 1;
     }
-    matches!(at(k), '#' | '%')
+    [at(k), at(k + 1)].iter().take_while(|c| **c != '}').collect()
+}
+
+/// Whether the `${` body starting at `i` uses `#`, `##`, `%` or `%%`.
+fn pattern_operator(chars: &[char], i: usize) -> bool {
+    brace_operator(chars, i).starts_with(['#', '%'])
 }
 
 /// End (exclusive) of the substitution starting at `start`: `$(...)`,

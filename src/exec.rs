@@ -1611,7 +1611,9 @@ impl Shell {
                 };
                 return (running, flow);
             }
-            let kind = self.stage_kind(stage);
+            // A stage whose expansion assigns runs in a real subshell, so the
+            // assignment stays there (POSIX 2.9.2), like every other stage.
+            let kind = if assigns_when_expanded(stage) { StageKind::Fork } else { self.stage_kind(stage) };
             if let (StageKind::Buffered, Stmt::Simple(cmd), false) = (kind, stage, last) {
                 let buf: Capture = Rc::new(RefCell::new(Vec::new()));
                 let stage_io =
@@ -5633,6 +5635,30 @@ fn single_quote(s: &str) -> String {
 
 fn is_assignment_word(w: &Word) -> bool {
     w.raw.split_once('=').is_some_and(|(name, _)| valid_name(name))
+}
+
+/// Whether expanding the command may assign a variable: `${x=...}`,
+/// `${x:=...}` or arithmetic (`$((x=1))`), in its words, redirection
+/// targets or here-documents.
+fn assigns_when_expanded(stage: &Stmt) -> bool {
+    let Stmt::Simple(cmd) = stage else {
+        return false; // forked anyway
+    };
+    let targets = cmd.redirects.iter().filter_map(|r| match &r.target {
+        RedirectTarget::Word(w) => Some(w.raw.as_str()),
+        RedirectTarget::HereDoc { body, expand: true, .. } => Some(body.as_str()),
+        RedirectTarget::HereDoc { .. } => None,
+    });
+    cmd.words.iter().map(|w| w.raw.as_str()).chain(targets).any(|raw| {
+        let chars: Vec<char> = raw.chars().collect();
+        raw.contains("$((")
+            || (0..chars.len()).any(|i| {
+                chars[i] == '$' && chars.get(i + 1) == Some(&'{') && {
+                    let op = crate::parser::brace_operator(&chars, i + 2);
+                    op.starts_with('=') || op == ":="
+                }
+            })
+    })
 }
 
 fn assignment_parts(w: &Word) -> Result<(String, String), String> {
