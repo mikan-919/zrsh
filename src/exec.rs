@@ -157,6 +157,8 @@ pub struct Shell {
     ignored_on_entry: u32,
     /// `$$`: the shell's process id, also in forked subshells (POSIX).
     pid: u32,
+    /// A write to standard output failed in the running builtin.
+    write_failed: std::cell::Cell<bool>,
     /// Starting an asynchronous list: without job control its processes
     /// ignore SIGINT and SIGQUIT (POSIX 2.11).
     async_list: bool,
@@ -226,6 +228,7 @@ impl Default for Shell {
             trap_status: None,
             ignored_on_entry: ignored_on_entry(),
             pid: std::process::id(),
+            write_failed: Default::default(),
             async_list: false,
             hashed: Default::default(),
             hash_path: String::new(),
@@ -3312,7 +3315,22 @@ impl Shell {
 
     // ---------- builtins ----------
 
+    /// Run builtin `name`. A failed write to its standard output makes a
+    /// successful status 1 (`type echo >/dev/full`), as in dash. Each call
+    /// sees only its own writes: nested builtins (inside `eval`) restore
+    /// the flag.
     fn builtin(&mut self, name: &str, args: &[String], io: &Io) -> Flow {
+        let outer = self.write_failed.replace(false);
+        let mut flow = self.run_builtin(name, args, io);
+        if self.write_failed.get() && flow.status == 0 {
+            self.error(&format!("{}: write error", name), io);
+            flow.status = 1;
+        }
+        self.write_failed.set(outer);
+        flow
+    }
+
+    fn run_builtin(&mut self, name: &str, args: &[String], io: &Io) -> Flow {
         match name {
             ":" | "true" => Flow::normal(0),
             "false" => Flow::normal(1),
@@ -4906,6 +4924,9 @@ impl Shell {
                 signal(SIGPIPE, SIG_DFL);
                 raise(SIGPIPE);
             }
+        }
+        if res.is_err() {
+            self.write_failed.set(true);
         }
         res.is_ok()
     }

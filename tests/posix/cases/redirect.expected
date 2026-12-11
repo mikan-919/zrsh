@@ -8,4 +8,7 @@ in
 leading
 blocked
 c
+type to a full disk 1
+pwd to a full disk 1
+eval keeps its status 0
 status=0

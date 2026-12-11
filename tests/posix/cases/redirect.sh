@@ -10,3 +10,6 @@ if true; then echo in; fi > c; cat c
 >lead echo leading; cat lead
 set -C; echo a > n; echo b > n 2>/dev/null || echo blocked; echo c >| n; cat n
 cd .. && rm -r $d
+type echo >/dev/full 2>/dev/null; echo "type to a full disk $?"
+pwd >/dev/full 2>/dev/null; echo "pwd to a full disk $?"
+eval 'echo x >/dev/full; true' 2>/dev/null; echo "eval keeps its status $?"
