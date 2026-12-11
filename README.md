@@ -96,7 +96,7 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
   `${#a}` / `${a[@]}` / `${a[*]}`、連想配列 `([key]=val)` と
   `${m.keys}` / `${m.values}` / `${m[$k]}`、メソッド
   `push` / `pop` / `set` / `insert` / `remove` / `has`、`collect <var>`
-- 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`, `pwd`, `exit`,
+- 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`（`-L` / `-P` / `-e`）, `pwd`（`-L` / `-P`）, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`（`-p` / `-n`）, `readonly`（`-p`）,
   `local`, `unset`（`-f`）, `read`, `collect`, `test`（`-a` / `-o` / 括弧）, `[`, `eval`, `type`, `getopts`,
   `command`（`-p` / `-v` / `-V`）, `trap`（`-p`）, `umask`, `times`, `wait`, `kill`（`-s` / `-l`）, `jobs`（`-l` / `-p`）, `fg`, `bg`, `ulimit`, `builtin`,

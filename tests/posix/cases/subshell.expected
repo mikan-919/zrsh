@@ -19,5 +19,8 @@ OLDPWD kept
 umask option 2
 0124
 0337
+/
+pwd bad option 2
+cd -Pe 0
 top-exit
 status=0

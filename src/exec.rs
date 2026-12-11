@@ -3413,7 +3413,24 @@ impl Shell {
             "alias" => self.builtin_alias(args, io),
             "unalias" => self.builtin_unalias(args, io),
             "pwd" => {
-                let dir = if args.iter().any(|a| a == "-P") {
+                // `-L` / `-P`, the last wins; operands are ignored, as in dash.
+                let mut physical = false;
+                for a in args.iter().take_while(|a| a.starts_with('-') && a.len() > 1) {
+                    if a == "--" {
+                        break;
+                    }
+                    for c in a[1..].chars() {
+                        match c {
+                            'L' => physical = false,
+                            'P' => physical = true,
+                            _ => {
+                                self.error(&format!("pwd: -{}: invalid option", c), io);
+                                return Flow::normal(2);
+                            }
+                        }
+                    }
+                }
+                let dir = if physical {
                     std::env::current_dir().map(|p| from_os(p.as_os_str())).unwrap_or_default()
                 } else {
                     self.logical_pwd()
@@ -4039,22 +4056,26 @@ impl Shell {
     /// `cd [-L|-P] [dir|-]`: logical by default (PWD keeps symlinks and `..`
     /// is resolved lexically), CDPATH lookup, OLDPWD/PWD updates.
     fn builtin_cd(&mut self, args: &[String], io: &Io) -> Flow {
-        let mut physical = false;
+        // `-L`/`-P` (the last wins) and `-e` (POSIX.1-2024: with -P, fail
+        // when the new PWD cannot be determined); grouped as in `-Pe`.
+        let (mut physical, mut check_pwd) = (false, false);
         let mut rest = args;
         while let Some(opt) = rest.first().filter(|a| a.starts_with('-') && a.len() > 1 && *a != "-") {
-            match opt.as_str() {
-                "-L" => physical = false,
-                "-P" => physical = true,
-                "--" => {
-                    rest = &rest[1..];
-                    break;
-                }
-                _ => {
-                    self.error(&format!("cd: {}: invalid option", opt), io);
-                    return Flow::normal(2);
+            rest = &rest[1..];
+            if opt == "--" {
+                break;
+            }
+            for c in opt[1..].chars() {
+                match c {
+                    'L' => physical = false,
+                    'P' => physical = true,
+                    'e' => check_pwd = true,
+                    _ => {
+                        self.error(&format!("cd: -{}: invalid option", c), io);
+                        return Flow::normal(2);
+                    }
                 }
             }
-            rest = &rest[1..];
         }
         let mut print = false;
         let mut dir = match rest.first().map(String::as_str) {
@@ -4100,14 +4121,16 @@ impl Shell {
             self.error(&format!("cd: {}: {}", dir, e), io);
             return Flow::normal(1);
         }
-        let physical_now = std::env::current_dir().map(|p| from_os(p.as_os_str())).unwrap_or_default();
+        let physical_now = std::env::current_dir().map(|p| from_os(p.as_os_str()));
+        let unknown = physical && physical_now.is_err();
+        let physical_now = physical_now.unwrap_or_default();
         let new = if physical || !same_dir(&logical, ".") { physical_now } else { logical };
         self.set_var("OLDPWD", old);
         self.set_var("PWD", new.clone());
         if print {
             self.write_str(io, &format!("{}\n", new));
         }
-        Flow::normal(0)
+        Flow::normal(if unknown && check_pwd { 1 } else { 0 })
     }
 
     /// PWD when it is an absolute path without `.`/`..` naming the current

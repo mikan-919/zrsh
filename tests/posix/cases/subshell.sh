@@ -11,3 +11,4 @@ trap -- 'echo trap-list' USR2; trap | grep -c USR2; trap USR2; trap | grep -c US
 true() { echo fn; }; : ok; eval 'echo special-first'
 d=$(mktemp -d); (cd "$d" && rmdir "$d" && pwd | sed "s|^$d\$|removed dir kept|" && cd / && [ "$OLDPWD" = "$d" ] && echo "OLDPWD kept")
 (umask 0124; umask -wx 2>/dev/null; echo "umask option $?"; umask; umask -- -wx; umask)
+(cd -PL / && pwd -LP; pwd -x 2>/dev/null; echo "pwd bad option $?"; cd -Pe / && echo "cd -Pe $?")
