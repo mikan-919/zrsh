@@ -819,3 +819,12 @@ fn plain_brace_group_is_posix() {
     let (status, _) = run("{ false; x=after; }; [ \"$x\" = after ]");
     assert_eq!(status, 0);
 }
+
+/// `set -x`: PS4 is expanded (a substitution in it is not traced), and
+/// assignments are traced with the words, quoted where needed.
+#[test]
+fn xtrace_expands_ps4_and_traces_assignments() {
+    let src = "x=5; PS4='[$x $(echo cs)] '; set -x; echo 'a b' \"\" plain >/dev/null; y='1 2' z=3; a=1 true";
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", src]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "[5 cs] echo 'a b' '' plain\n[5 cs] y='1 2' z=3\n[5 cs] a=1 true\n");
+}

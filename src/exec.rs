@@ -942,6 +942,22 @@ impl Shell {
         }
     }
 
+    /// `set -x`: PS4, expanded like a prompt, then the assignments and
+    /// words of the command, quoted where the shell would need it (as zsh
+    /// and bash do; POSIX leaves the form open). PS4 is expanded with
+    /// tracing off, so a substitution in it is not traced in turn.
+    fn trace(&mut self, assignments: &[(String, String)], words: &[String], io: &Io) {
+        self.opts.xtrace = false;
+        let ps4 = match self.var("PS4") {
+            Some(p) => self.expand_here_doc(&p, io).unwrap_or(p),
+            None => "+ ".into(),
+        };
+        self.opts.xtrace = true;
+        let fields: Vec<String> =
+            assignments.iter().map(|(k, v)| format!("{}={}", k, trace_quote(v))).chain(words.iter().map(|w| trace_quote(w))).collect();
+        self.write_err(io, &format!("{}{}\n", ps4, fields.join(" ")));
+    }
+
     /// A prompt variable after parameter expansion (POSIX `PS1`). In PS1,
     /// a second pass then turns `!` into the history number of the next
     /// command and `!!` into `!` (POSIX leaves the order open; zsh's).
@@ -1983,10 +1999,6 @@ impl Shell {
             }
         }
         self.profile.commands += 1;
-        if self.opts.xtrace && !words.is_empty() {
-            let ps4 = self.var("PS4").unwrap_or_else(|| "+ ".into());
-            self.write_err(io, &format!("{}{}\n", ps4, words.join(" ")));
-        }
         // Without redirects the command uses the caller's streams as they are.
         let redirected;
         let cmd_io: &Io = if cmd.redirects.is_empty() {
@@ -2021,6 +2033,9 @@ impl Shell {
                 }
                 Err(e) => return Prepared { flow: self.expansion_failed(&e, &cmd_io), child: None },
             }
+        }
+        if self.opts.xtrace && !(words.is_empty() && assignments.is_empty()) {
+            self.trace(&assignments, &words, io);
         }
         if !words.is_empty() {
             for (k, old) in saved.into_iter().rev() {
@@ -5569,6 +5584,15 @@ fn valid_name(s: &str) -> bool {
 /// Quote a variable value for `set` / `export -p` / `readonly -p`. Control
 /// characters are written as `$'\n'` (POSIX.1-2024, as zsh does), so each
 /// variable stays on one line; other values as `single_quote`.
+/// A word in `set -x` output: as it is when nothing in it is special.
+fn trace_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "-_./:=+,%@".contains(c)) {
+        s.to_string()
+    } else {
+        quote_value(s)
+    }
+}
+
 fn quote_value(s: &str) -> String {
     if !s.chars().any(|c| c.is_ascii_control()) {
         return single_quote(s);
