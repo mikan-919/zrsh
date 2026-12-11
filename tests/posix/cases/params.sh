@@ -13,3 +13,7 @@ set -- abc de; echo "${#1} ${#2} ${#?}"
 set -- 1 2 3 4 5 6 7 8 9 10 11 12; echo "${##} ${###} ${##1} ${###1} ${#:-x}"
 (set -u; echo ${#undef}) 2>/dev/null || echo "nounset length"
 (set -u; set --; echo $1) 2>/dev/null || echo "nounset positional"
+# The closing brace is found skipping quoted strings; inside double
+# quotes single quotes quote only in the word of # ## % %%.
+u= v='}' w='a}b'; echo ${u:-'}'} "${v%'}'}x" "${v#'}'}" ${w%'}'*} "${u:-${v#'}'}}"
+echo "${u:-'}'}" "${u:-"}"}"

@@ -2891,7 +2891,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
-                        let end = crate::parser::subst_end(&chars, i).map_or(chars.len(), |e| e - 1);
+                        let end = crate::parser::subst_end(&chars, i, true).map_or(chars.len(), |e| e - 1);
                         let src = backquote_source(&chars[i + 1..end], true);
                         pieces.push(Piece::quoted(self.command_substitution(&src, io)?));
                         i = end + 1;
@@ -2948,7 +2948,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
-                        let end = crate::parser::subst_end(&chars, i).map_or(chars.len(), |e| e - 1);
+                        let end = crate::parser::subst_end(&chars, i, false).map_or(chars.len(), |e| e - 1);
                         let src = backquote_source(&chars[i + 1..end], false);
                         pieces.push(Piece::expansion(self.command_substitution(&src, io)?));
                         i = end + 1;
@@ -3042,7 +3042,7 @@ impl Shell {
         match chars[start] {
             '{' | '(' => {
                 // `start - 1` is the `$`; the scan skips quotes and nesting.
-                let end = crate::parser::subst_end(chars, start - 1)
+                let end = crate::parser::subst_end(chars, start - 1, in_dq)
                     .ok_or_else(|| format!("unmatched '{}'", chars[start]))?;
                 if chars[start] == '{' {
                     let inner: String = chars[start + 1..end - 1].iter().collect();
@@ -7270,7 +7270,7 @@ fn escape_single_quotes(word: &str) -> String {
                 i += 2;
             }
             '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
-                let end = crate::parser::subst_end(&chars, i).unwrap_or(chars.len());
+                let end = crate::parser::subst_end(&chars, i, true).unwrap_or(chars.len());
                 out.extend(&chars[i..end]);
                 i = end;
             }

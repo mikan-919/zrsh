@@ -401,7 +401,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
             }
             if quote == Some(QuoteKind::Double) {
                 if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
-                    let end = subst_end(&chars, i).unwrap_or_else(|| {
+                    let end = subst_end(&chars, i, true).unwrap_or_else(|| {
                         unclosed = true;
                         n
                     });
@@ -448,7 +448,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
             // unquoted mode: substitutions are scanned before delimiters so
             // spaces and operators inside `$(...)` stay part of the word.
             if (ch == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || ch == '`' {
-                let end = subst_end(&chars, i).unwrap_or_else(|| {
+                let end = subst_end(&chars, i, false).unwrap_or_else(|| {
                     unclosed = true;
                     n
                 });
@@ -1184,10 +1184,38 @@ pub fn parse(src: &str) -> Result<Program, ParseError> {
     parser.parse_program()
 }
 
+/// Whether the `${` body starting at `i` uses `#`, `##`, `%` or `%%`.
+fn pattern_operator(chars: &[char], i: usize) -> bool {
+    let at = |k: usize| chars.get(k).copied().unwrap_or('}');
+    let mut k = i;
+    if at(k).is_ascii_alphabetic() || at(k) == '_' {
+        while at(k).is_ascii_alphanumeric() || at(k) == '_' {
+            k += 1;
+        }
+    } else if at(k).is_ascii_digit() {
+        while at(k).is_ascii_digit() {
+            k += 1;
+        }
+    } else if "@*#?-$!".contains(at(k)) {
+        k += 1;
+    } else {
+        return false;
+    }
+    if at(k) == '[' {
+        while k < chars.len() && at(k) != ']' {
+            k += 1;
+        }
+        k += 1;
+    }
+    matches!(at(k), '#' | '%')
+}
+
 /// End (exclusive) of the substitution starting at `start`: `$(...)`,
 /// `$((...))`, `${...}` or a backquoted command. Quotes, escapes and nested
 /// substitutions inside are skipped, so `"$(echo ")")"` stays one word.
-pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
+/// `in_dq`: the substitution is inside double quotes, where single quotes
+/// in `${...}` quote only in the word of `#` `##` `%` `%%` (as in dash).
+pub fn subst_end(chars: &[char], start: usize, in_dq: bool) -> Option<usize> {
     let n = chars.len();
     if chars[start] == '`' {
         let mut i = start + 1;
@@ -1202,6 +1230,10 @@ pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
     }
     let open = *chars.get(start + 1)?;
     let close = if open == '(' { ')' } else { '}' };
+    // POSIX 2.6.2: the closing brace is found skipping quoted strings.
+    let single_quotes = open == '(' || !in_dq || pattern_operator(chars, start + 2);
+    // A command substitution starts a new quoting context.
+    let nested_dq = in_dq && open == '{';
     let mut depth = 1;
     let mut i = start + 2;
     // Inside `$( case x in a) ...; esac )` the pattern `)` does not close the
@@ -1229,7 +1261,7 @@ pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
                 i += 2;
                 continue;
             }
-            '\'' if open == '(' => {
+            '\'' if single_quotes => {
                 i += 1;
                 while i < n && chars[i] != '\'' {
                     i += 1;
@@ -1241,18 +1273,18 @@ pub fn subst_end(chars: &[char], start: usize) -> Option<usize> {
                     if chars[i] == '\\' {
                         i += 2;
                     } else if (chars[i] == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || chars[i] == '`' {
-                        i = subst_end(chars, i)?;
+                        i = subst_end(chars, i, true)?;
                     } else {
                         i += 1;
                     }
                 }
             }
             '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
-                i = subst_end(chars, i)?;
+                i = subst_end(chars, i, nested_dq)?;
                 continue;
             }
             '`' => {
-                i = subst_end(chars, i)?;
+                i = subst_end(chars, i, false)?;
                 continue;
             }
             c if c == open => depth += 1,

@@ -310,11 +310,11 @@ fn roles(spans: &[(Tok, usize, usize)]) -> (Vec<Role>, bool) {
 }
 
 /// End of the expansion starting at `i` (`$name`, `$1`, `${...}`, `$(...)`,
-/// backquotes), at most `end`.
-fn expansion_end(chars: &[char], i: usize, end: usize) -> usize {
+/// backquotes), at most `end`; `in_dq` inside double quotes.
+fn expansion_end(chars: &[char], i: usize, end: usize, in_dq: bool) -> usize {
     let next = chars.get(i + 1).copied();
     if chars[i] == '`' || matches!(next, Some('(' | '{')) {
-        return subst_end(chars, i).unwrap_or(end).min(end);
+        return subst_end(chars, i, in_dq).unwrap_or(end).min(end);
     }
     match next {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {
@@ -350,7 +350,7 @@ fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style]) {
                             i += 2;
                         }
                         '$' | '`' => {
-                            let end = expansion_end(chars, i, e);
+                            let end = expansion_end(chars, i, e, true);
                             styles[i..end].fill(Style::Var);
                             i = end;
                         }
@@ -375,7 +375,7 @@ fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style]) {
                 i = end;
             }
             '$' | '`' => {
-                let end = expansion_end(chars, i, e);
+                let end = expansion_end(chars, i, e, false);
                 styles[i..end].fill(Style::Var);
                 i = end;
             }
