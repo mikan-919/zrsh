@@ -836,3 +836,12 @@ fn xtrace_expands_ps4_and_traces_assignments() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", src]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stderr), "[5 cs] echo 'a b' '' plain\n[5 cs] y='1 2' z=3\n[5 cs] a=1 true\n");
 }
+
+/// A process started in an in-process subshell is reaped by the shell
+/// once it ends, not left a zombie (Linux /proc).
+#[test]
+fn subshell_background_processes_are_reaped() {
+    let src = "(sleep 0.1 &); x=$(sleep 0.1 & echo s); sleep 0.4; cat /proc/[0-9]*/stat 2>/dev/null | awk -v p=$$ '$4 == p && $3 == \"Z\"' | wc -l";
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh")).args(["-c", src]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+}

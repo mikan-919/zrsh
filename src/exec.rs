@@ -150,6 +150,9 @@ pub struct Shell {
     /// In an in-process subshell: what it changed in the process itself, to
     /// put back when it ends (a subshell's changes stay in it, POSIX 2.13).
     subshell_undo: Option<Vec<Undo>>,
+    /// Processes started in an in-process subshell that ended before them:
+    /// reaped here without a report (a forked subshell's would go to init).
+    orphans: Vec<i32>,
     /// Close-on-exec copy of the controlling terminal (fd 0), or -1.
     tty_fd: i32,
     /// A forked subshell: no job control of its own (POSIX 2.11).
@@ -244,6 +247,7 @@ impl Default for Shell {
             tstp_caught: false,
             chld_caught: false,
             subshell_undo: None,
+            orphans: Vec::new(),
             tty_fd: -1,
             subshell: false,
             depth: 0,
@@ -1150,6 +1154,12 @@ impl Shell {
         let status = sub.run_exit_trap(status, io);
         let _ = io::stdout().flush();
         self.undo(sub.subshell_undo.take().unwrap_or_default());
+        // Its own jobs are left for this shell to reap silently.
+        for j in sub.jobs.iter().filter(|j| !self.jobs.iter().any(|p| p.id == j.id)) {
+            self.orphans.extend(j.pids());
+        }
+        self.orphans.extend(sub.orphans.iter().filter(|p| !self.orphans.contains(p)).copied().collect::<Vec<_>>());
+        self.reap_orphans();
         if let Some(dir) = cwd {
             let _ = std::env::set_current_dir(dir);
         }
@@ -1743,6 +1753,9 @@ impl Shell {
             self.jobs.push(Job { id, procs, pgid, cmd: text(), pipefail: self.opts.pipefail, changed: false });
             self.report_stopped();
             return vec![128 + SIGTSTP; n];
+        }
+        if !self.orphans.is_empty() {
+            self.reap_orphans();
         }
         procs.iter().map(|p| if let JobState::Done(raw) = p.1 { wait_status(raw) } else { 128 + SIGTSTP }).collect()
     }
@@ -4597,9 +4610,18 @@ impl Shell {
         self.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1
     }
 
+    /// Reap the processes of finished in-process subshells that have ended.
+    fn reap_orphans(&mut self) {
+        let mut raw = 0;
+        self.orphans.retain(|&pid| unsafe { waitpid(pid, &mut raw, WNOHANG) } == 0);
+    }
+
     /// Record job status changes without blocking. A job that stops becomes
     /// the current job. `skip`: the ID of a job being waited for.
     fn reap_jobs(&mut self, skip: Option<usize>) {
+        if !self.orphans.is_empty() {
+            self.reap_orphans();
+        }
         let mut stopped = Vec::new();
         for (k, j) in self.jobs.iter_mut().enumerate() {
             if Some(j.id) == skip {
