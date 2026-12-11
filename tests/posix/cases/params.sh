@@ -17,3 +17,6 @@ set -- 1 2 3 4 5 6 7 8 9 10 11 12; echo "${##} ${###} ${##1} ${###1} ${#:-x}"
 # quotes single quotes quote only in the word of # ## % %%.
 u= v='}' w='a}b'; echo ${u:-'}'} "${v%'}'}x" "${v#'}'}" ${w%'}'*} "${u:-${v#'}'}}"
 echo "${u:-'}'}" "${u:-"}"}"
+# `$*` with an operator is the "$*" join: null with IFS empty and only
+# empty parameters.
+(set -- "" ""; IFS=; echo "[${*:-m}] [${*:+p}] [${*-m}]"; IFS=:; set -- a b; echo "${*%b} [${*:-m}]")

@@ -14,4 +14,6 @@ nounset length
 nounset positional
 } x  a 
 ''} }
+[m] [] []
+a: [a:b]
 status=0

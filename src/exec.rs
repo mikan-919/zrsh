@@ -3223,7 +3223,8 @@ impl Shell {
             .iter()
             .find_map(|op| rest.strip_prefix(op).map(|w| (*op, w)))
             .ok_or_else(bad)?;
-        let value = self.param_value(&name);
+        // Unquoted, `$*` is fields like `$@` (as in bash); "$*" is one string.
+        let value = self.param_value(if name == "*" && !in_dq { "@" } else { &name });
         let use_word = match &value {
             None => true,
             Some(v) => op.starts_with(':') && v.is_empty(),
@@ -3280,7 +3281,10 @@ impl Shell {
     /// Value of a parameter for `${...}` operators; `None` when unset.
     fn param_value(&self, name: &str) -> Option<String> {
         match name {
-            "@" | "*" => (!self.positional.is_empty()).then(|| self.positional.join(" ")),
+            "@" => (!self.positional.is_empty()).then(|| self.positional.join(" ")),
+            // As "$*" joins them: with IFS empty, `set -- "" ""` makes "$*"
+            // null for `"${*:-w}"` (as in dash and bash).
+            "*" => (!self.positional.is_empty()).then(|| self.positional.join(&self.ifs_join_sep())),
             "#" => Some(self.positional.len().to_string()),
             "?" => Some(self.status.to_string()),
             "$" => Some(self.pid.to_string()),
