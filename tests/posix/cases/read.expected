@@ -7,4 +7,8 @@ k=l1 v=a
 k=l2 v=
 3 [a][][b]
 2 [][x]
+st=0 [a]
+st=0 [b]
+st=0 [p]
+bad name 2
 status=0

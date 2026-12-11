@@ -1068,8 +1068,9 @@ impl Shell {
             }
             flow = self.exec_stmt(stmt, io, ctx);
             if let Some(e) = self.pending_error.take() {
-                // ponytail: raised after the statement, so the rest of a
-                // simple command like `ro=1 cmd` still runs; dash stops first.
+                // ponytail: raised after the statement, so a builtin that
+                // assigns (`read ro`, `for ro in`) finishes first; dash stops
+                // at the assignment.
                 return self.expansion_failed(&e, io);
             }
             if let Some(flow) = self.run_pending_traps(io) {
@@ -1755,7 +1756,7 @@ impl Shell {
     /// is a syntax error, status 2 as in dash.
     fn expansion_failed(&mut self, msg: &str, io: &Io) -> Flow {
         self.error(msg, io);
-        let status = if msg.starts_with("bad substitution") { 2 } else { 1 };
+        let status = if msg.starts_with("bad substitution") || msg.starts_with("parse error") { 2 } else { 1 };
         self.status = status;
         if self.strict {
             self.error_status = status;
@@ -1887,6 +1888,11 @@ impl Shell {
         let sequential = raw_assignments.len() > 1;
         for (k, v, quoted) in raw_assignments {
             match self.expand_assignment(&v, quoted, &cmd_io) {
+                // POSIX 2.9.1: a variable assignment error; the command does
+                // not run (`ro=1 cmd`).
+                Ok(_) if self.readonly.contains(&k) => {
+                    return Prepared { flow: self.expansion_failed(&format!("{}: is read only", k), &cmd_io), child: None };
+                }
                 Ok(value) => {
                     if sequential {
                         saved.push((k.clone(), self.var(&k)));
@@ -2769,8 +2775,8 @@ impl Shell {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
                         let end = crate::parser::subst_end(&chars, i).map_or(chars.len(), |e| e - 1);
-                        let src = backquote_source(&chars[i + 1..end]);
-                        pieces.push(Piece::quoted(self.command_substitution(&src, io)));
+                        let src = backquote_source(&chars[i + 1..end], true);
+                        pieces.push(Piece::quoted(self.command_substitution(&src, io)?));
                         i = end + 1;
                     } else {
                         literal.push(c);
@@ -2786,6 +2792,8 @@ impl Shell {
                         quote_start_len = pieces.len();
                         i += 1;
                     }
+                    // A line continuation kept inside `${x-a \<newline>b}`.
+                    '\\' if chars.get(i + 1) == Some(&'\n') => i += 2,
                     '\\' if i + 1 < chars.len() => {
                         // An escaped character is quoted: `\*` must not glob.
                         if !literal.is_empty() {
@@ -2824,8 +2832,8 @@ impl Shell {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
                         let end = crate::parser::subst_end(&chars, i).map_or(chars.len(), |e| e - 1);
-                        let src = backquote_source(&chars[i + 1..end]);
-                        pieces.push(Piece::expansion(self.command_substitution(&src, io)));
+                        let src = backquote_source(&chars[i + 1..end], false);
+                        pieces.push(Piece::expansion(self.command_substitution(&src, io)?));
                         i = end + 1;
                     }
                     _ => {
@@ -2935,7 +2943,7 @@ impl Shell {
                     return Ok((Expansion::Scalar(eval_arith(&expanded, self)?.to_string()), end));
                 }
                 let src: String = chars[start + 1..end - 1].iter().collect();
-                Ok((Expansion::Scalar(self.command_substitution(&src, io)), end))
+                Ok((Expansion::Scalar(self.command_substitution(&src, io)?), end))
             }
             c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
                 Ok((self.expand_parameter(&c.to_string())?, start + 1))
@@ -3090,6 +3098,11 @@ impl Shell {
             shell.expand_pieces(&w, false, io)
         };
         let expand_word = |shell: &mut Self| -> Result<String, String> { Ok(pieces_text(&word_pieces(shell)?)) };
+        // `${@-w}` / `${*:=w}` that keep the value expand like `$@` / `$*`
+        // (fields, IFS joining), not as one space-joined string.
+        if matches!(name.as_str(), "@" | "*") && !use_word && matches!(op.trim_start_matches(':'), "-" | "=" | "?") {
+            return self.expand_parameter(&name);
+        }
         let result = match op.trim_start_matches(':') {
             "-" | "+" if use_word == (op.trim_start_matches(':') == "-") => {
                 let mut pieces = word_pieces(self)?;
@@ -3219,7 +3232,25 @@ impl Shell {
         Ok(exp)
     }
 
-    fn command_substitution(&mut self, src: &str, io: &Io) -> String {
+    /// `$(src)` / `` `src` ``: the captured output without trailing newlines.
+    /// The whole substitution is parsed first with the current aliases, as
+    /// dash parses it with the command around it: a syntax error inside
+    /// runs none of it and fails the expansion with status 2.
+    fn command_substitution(&mut self, src: &str, io: &Io) -> Result<String, String> {
+        let (tokens, lines) = crate::parser::token_lines(src, self.lineno.max(1));
+        if let Some(crate::parser::Tok::Error(msg)) = tokens.iter().find(|t| matches!(t, crate::parser::Tok::Error(_))) {
+            return Err(format!("parse error: {}", msg));
+        }
+        let mut parser = crate::parser::Parser::new(tokens, lines);
+        parser.set_aliases(&self.aliases);
+        let mut stmts = Vec::new();
+        loop {
+            match parser.parse_next_line() {
+                Ok(None) => break,
+                Ok(Some(mut line)) => stmts.append(&mut line),
+                Err(e) => return Err(format!("parse error: {}", e.message)),
+            }
+        }
         let buf: Capture = Rc::new(RefCell::new(Vec::new()));
         // The substitution inherits the current stdin, stderr and fds; only
         // stdout is captured.
@@ -3232,7 +3263,11 @@ impl Shell {
         let ctx = ExecCtx { suppress_errexit: true, in_function: false };
         let flow = self.run_subshell(&io, &ctx, |sub, c| {
             sub.tilde_colon = false;
-            sub.run_source(src, sub.lineno.max(1), &io, c)
+            // `$()` runs no command: status 0, like an empty script.
+            if stmts.is_empty() {
+                sub.status = 0;
+            }
+            sub.exec_list(&stmts, &io, c)
         });
         // An assignment-only command reports the last substitution's status.
         self.last_subst_status = Some(flow.status);
@@ -3245,7 +3280,7 @@ impl Shell {
         while out.ends_with('\n') {
             out.pop();
         }
-        out
+        Ok(out)
     }
 
     // ---------- builtins ----------
@@ -4671,19 +4706,49 @@ impl Shell {
     /// `read [-r] [name...]`: one logical line (backslash-newline joins lines
     /// unless -r), split by IFS; the last name gets the rest of the line.
     /// Status 1 only at end of input.
+    /// `read [-r] [-d delim] [name...]`; `-d ''` reads up to a NUL byte
+    /// (POSIX.1-2024).
     fn builtin_read(&mut self, args: &[String], io: &Io) -> Flow {
         let mut raw = false;
+        let mut delim = b'\n';
         let mut names = args;
         while let Some(opt) = names.first() {
-            match opt.as_str() {
-                "-r" => raw = true,
-                "--" => {
-                    names = &names[1..];
-                    break;
-                }
-                _ => break,
+            if opt == "--" {
+                names = &names[1..];
+                break;
             }
-            names = &names[1..];
+            if !opt.starts_with('-') || opt == "-" {
+                break;
+            }
+            let mut skip = 1;
+            let mut letters = opt[1..].chars();
+            while let Some(c) = letters.next() {
+                match c {
+                    'r' => raw = true,
+                    'd' => {
+                        let attached: String = letters.by_ref().collect();
+                        let value = if !attached.is_empty() {
+                            attached
+                        } else if let Some(next) = names.get(1) {
+                            skip = 2;
+                            next.clone()
+                        } else {
+                            self.error("read: -d: option requires an argument", io);
+                            return Flow::normal(2);
+                        };
+                        delim = encode(&value).first().copied().unwrap_or(0);
+                    }
+                    _ => {
+                        self.error(&format!("read: -{}: invalid option", c), io);
+                        return Flow::normal(2);
+                    }
+                }
+            }
+            names = &names[skip..];
+        }
+        if let Some(bad) = names.iter().find(|n| !valid_name(n)) {
+            self.error(&format!("read: {}: bad variable name", bad), io);
+            return Flow::normal(2);
         }
         let default_name = ["REPLY".to_string()];
         let names = if names.is_empty() { &default_name[..] } else { names };
@@ -4710,19 +4775,19 @@ impl Shell {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Flow::normal(2),
             }
-            if byte[0] == 0 {
-                continue; // shell strings hold no NUL (bash drops it too)
-            }
             if escape {
                 escape = false;
                 if byte[0] == b'\n' {
                     continue; // line continuation
                 }
-                bytes.push((byte[0], true));
+                if byte[0] != 0 {
+                    bytes.push((byte[0], true));
+                }
                 continue;
             }
             match byte[0] {
-                b'\n' => break,
+                b if b == delim => break,
+                0 => continue, // shell strings hold no NUL (bash drops it too)
                 b'\\' if !raw => escape = true,
                 b => bytes.push((b, false)),
             }
@@ -6511,12 +6576,13 @@ fn is_special_builtin(name: &str) -> bool {
 }
 
 /// Inside backquotes, `\$`, `` \` `` and `\\` lose their backslash before
-/// the command is parsed.
-fn backquote_source(chars: &[char]) -> String {
+/// the command is parsed; inside double quotes `\"` does too (POSIX 2.2.3).
+fn backquote_source(chars: &[char], in_dq: bool) -> String {
     let mut out = String::with_capacity(chars.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '\\' && matches!(chars.get(i + 1), Some('$' | '`' | '\\')) {
+        let next = chars.get(i + 1).copied();
+        if chars[i] == '\\' && (matches!(next, Some('$' | '`' | '\\')) || (in_dq && next == Some('"'))) {
             out.push(chars[i + 1]);
             i += 2;
         } else {

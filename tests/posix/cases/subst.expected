@@ -6,4 +6,10 @@ st=1
 [a] [y]
 1
 spaced out
+x hi x "hi"
+syntax error in $( ) 2
+syntax error in backquotes 2
+[a][][a b:c][a b][c]
+a b c d
+empty=0
 status=0

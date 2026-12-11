@@ -744,10 +744,10 @@ impl Parser {
             return Ok(stmt);
         }
         let redirects = self.parse_trailing_redirects()?;
-        // Only redirections may follow a compound command: `(a) b` is an
-        // error, but `(a) fi` closes an enclosing `if`.
+        // Only redirections may follow a compound command: `(a) b` and
+        // `(a) if` are errors, but `(a) fi` closes an enclosing `if`.
         if let Some(Tok::Word(w)) = self.peek() {
-            if !is_reserved(&w.raw) {
+            if !matches!(w.raw.as_str(), "then" | "else" | "elif" | "fi" | "do" | "done" | "esac") {
                 return Err(ParseError::new(format!("syntax error near unexpected word '{}'", w.raw)));
             }
         }
@@ -1057,7 +1057,10 @@ impl Parser {
     fn parse_simple(&mut self) -> Result<Stmt, ParseError> {
         let simple = self.parse_simple_nopipe()?;
         if simple.words.is_empty() && simple.redirects.is_empty() {
-            return Err(ParseError::new("empty command"));
+            return Err(ParseError::new(match self.peek() {
+                Some(Tok::Word(w)) => format!("syntax error near unexpected word '{}'", w.raw),
+                _ => "empty command".to_string(),
+            }));
         }
         // `echo (42)`: a `(` after the words is not a new command.
         if !simple.words.is_empty() && self.peek_op("(") {
@@ -1078,9 +1081,10 @@ impl Parser {
                 continue;
             }
             if let Some(Tok::Word(w)) = self.peek().cloned() {
-                // Reserved words terminate a command only in command
-                // position; after a command name they are ordinary args.
-                if words.is_empty() && is_reserved(w.raw.as_str()) {
+                // Reserved words are recognised only as the first word of a
+                // command; after a name or a redirect (`>f for`) they are
+                // ordinary words (POSIX 2.4).
+                if words.is_empty() && redirects.is_empty() && is_reserved(w.raw.as_str()) {
                     break;
                 }
                 words.push(w);

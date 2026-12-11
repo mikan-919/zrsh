@@ -12,3 +12,6 @@ for i in 1 2; do echo w$i; while break; do echo x; done; done
 echo $(case x in x) echo letter;; esac)
 echo hi 1>&2 2>/dev/null | wc -l | tr -d ' '
 (eval 'foo-bar() { :; }') 2>/dev/null; echo "bad name $?"
+(eval '>/dev/null for i in 1; do echo $i; done') 2>/dev/null; echo "redirect before for $?"
+(eval '{ :; } if true; then :; fi') 2>/dev/null; echo "if after group $?"
+(readonly r=1; r=$(echo side) echo run; echo after) 2>/dev/null; echo "readonly prefix $?"

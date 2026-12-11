@@ -16,4 +16,7 @@ e=1
 letter
 0
 bad name 2
+redirect before for 2
+if after group 2
+readonly prefix 1
 status=0
