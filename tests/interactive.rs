@@ -54,6 +54,14 @@ fn continuation_prompts_and_syntax_errors() {
     assert!(err.contains("parse error"), "{err}");
 }
 
+/// POSIX PS1: `!` is the history number of the next command, `!!` a `!`.
+#[test]
+fn ps1_shows_the_next_history_number() {
+    let (_, out, err) = run(&["-i"], "PS1='<!!!>'\necho x\necho x\n");
+    assert_eq!(out, "x\nx\n");
+    assert!(err.ends_with("<!2><!3><!3>"), "{err}");
+}
+
 #[test]
 fn errors_return_to_the_prompt() {
     // Special builtin and expansion errors abandon the command line only;

@@ -328,6 +328,9 @@ extern "C" {
     fn tcgetpgrp(fd: i32) -> i32;
     fn siginterrupt(sig: i32, flag: i32) -> i32;
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn getuid() -> u32;
+    fn getgid() -> u32;
+    fn getegid() -> u32;
     fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     fn sigsuspend(mask: *const [u64; 16]) -> i32;
     fn __errno_location() -> *mut i32;
@@ -929,7 +932,9 @@ impl Shell {
         let term = self.var("TERM").unwrap_or_default();
         self.line_editor = unsafe { isatty(0) == 1 && isatty(2) == 1 } && !term.is_empty() && term != "dumb";
         self.editor = Some(Rc::new(RefCell::new(crate::editor::Editor::new())));
-        if let Some(env) = self.var("ENV") {
+        // POSIX: ENV is ignored when the real and effective IDs differ.
+        let same_ids = unsafe { getuid() == geteuid() && getgid() == getegid() };
+        if let Some(env) = self.var("ENV").filter(|_| same_ids) {
             let path = self.expand_here_doc(&env, io).unwrap_or(env);
             if std::path::Path::new(&*os(&path)).is_file() {
                 self.builtin(".", &[path], io);
@@ -937,10 +942,26 @@ impl Shell {
         }
     }
 
-    /// A prompt variable after parameter expansion (POSIX `PS1`).
+    /// A prompt variable after parameter expansion (POSIX `PS1`). In PS1,
+    /// a second pass then turns `!` into the history number of the next
+    /// command and `!!` into `!` (POSIX leaves the order open; zsh's).
     fn prompt(&mut self, name: &str) -> String {
         let raw = self.var(name).unwrap_or_default();
-        self.expand_here_doc(&raw, &Io::default()).unwrap_or(raw)
+        let text = self.expand_here_doc(&raw, &Io::default()).unwrap_or(raw);
+        if name != "PS1" || !text.contains('!') {
+            return text;
+        }
+        let next = match self.editor.clone() {
+            Some(ed) => {
+                let mut ed = ed.borrow_mut();
+                ed.open_history(self, self.line_editor);
+                let (base, entries) = ed.history();
+                base + entries.len()
+            }
+            None => 1,
+        };
+        // Values cannot hold NUL, so it can stand for `!!` meanwhile.
+        text.replace("!!", "\0").replace('!', &next.to_string()).replace('\0', "!")
     }
 
     /// Write `prompt` to stderr and read one line from fd 0 (with its
