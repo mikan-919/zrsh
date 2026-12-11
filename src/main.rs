@@ -12,6 +12,7 @@ fn main() {
     let mut parse_only = false;
     let mut command = false;
     let mut monitor_given = false; // `-m` / `+m` / `-o monitor` on the command line
+    let mut edit_given = false; // `-o vi` / `-o emacs` (or `+o`)
     let mut i = 1;
     // POSIX `sh` options: `-e`, `+e`, `-eu`, `-o name`, `-c`, `-s`; `--` or
     // `-` ends them. `-oo a b` takes one name per `o`, in order.
@@ -42,6 +43,13 @@ fn main() {
                             };
                             i += 1;
                             monitor_given |= name == "monitor";
+                            edit_given |= name == "vi" || name == "emacs";
+                            // One editing mode at a time (POSIX `set -o vi`).
+                            match (name.as_str(), enable) {
+                                ("vi", true) => shell.opts.emacs = false,
+                                ("emacs", true) => shell.opts.vi = false,
+                                _ => {}
+                            }
                             let Some(flag) = shell.option_by_name(name) else {
                                 eprintln!("zrsh: {}: invalid option name", name);
                                 exit(2);
@@ -82,6 +90,10 @@ fn main() {
     }
     if shell.opts.interactive && !monitor_given {
         shell.opts.monitor = true;
+    }
+    // Interactive shells edit lines in emacs mode unless told otherwise.
+    if shell.opts.interactive && !edit_given {
+        shell.opts.emacs = true;
     }
 
 

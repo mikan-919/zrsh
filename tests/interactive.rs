@@ -54,6 +54,16 @@ fn continuation_prompts_and_syntax_errors() {
     assert!(err.contains("parse error"), "{err}");
 }
 
+/// `emacs` is on in interactive shells only; `vi` and `emacs` exclude each
+/// other.
+#[test]
+fn editing_mode_options() {
+    let (_, out, _) = run(&["-c", "set -o | grep -E '^(emacs|vi) '"], "");
+    assert_eq!(out, "emacs          off\nvi             off\n");
+    let (_, out, _) = run(&["-i"], "set -o | grep -E '^(emacs|vi) '\nset -o vi; set +o | grep -E 'emacs|vi$'\nset -o emacs; set +o vi; set +o | grep vi\n");
+    assert_eq!(out, "emacs          on\nvi             off\nset +o emacs\nset -o vi\nset +o vi\n");
+}
+
 /// POSIX PS1: `!` is the history number of the next command, `!!` a `!`.
 #[test]
 fn ps1_shows_the_next_history_number() {

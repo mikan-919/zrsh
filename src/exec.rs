@@ -79,6 +79,9 @@ pub struct Options {
     pub nolog: bool,
     /// `set -o vi`: the line editor uses vi-mode editing (POSIX).
     pub vi: bool,
+    /// `set -o emacs`: the default emacs-style editing (on in interactive
+    /// shells); with neither it nor vi, lines are read without editing.
+    pub emacs: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -987,7 +990,7 @@ impl Shell {
     /// input, or when Ctrl-C interrupts (`INTERRUPTED` set).
     /// On a terminal (TERM set and not `dumb`) the line editor reads instead.
     fn read_line(&mut self, prompt: Option<&str>) -> Option<String> {
-        if let Some(ed) = self.editor.clone().filter(|_| self.line_editor) {
+        if let Some(ed) = self.editor.clone().filter(|_| self.line_editor && (self.opts.emacs || self.opts.vi)) {
             if unsafe { isatty(0) == 1 && isatty(2) == 1 } {
                 let read = ed.borrow_mut().read_line(self, prompt.unwrap_or(""));
                 return match read {
@@ -5046,6 +5049,12 @@ impl Shell {
                         return self.fatal(2);
                     };
                     *flag = enable;
+                    // One editing mode at a time (POSIX: vi turns the others off).
+                    match (name.as_str(), enable) {
+                        ("vi", true) => self.opts.emacs = false,
+                        ("emacs", true) => self.opts.vi = false,
+                        _ => {}
+                    }
                     continue;
                 }
                 let Some(flag) = self.option_by_letter(c) else {
@@ -5096,6 +5105,7 @@ impl Shell {
             "ignoreeof" => &mut o.ignoreeof,
             "nolog" => &mut o.nolog,
             "vi" => &mut o.vi,
+            "emacs" => &mut o.emacs,
             _ => return None,
         })
     }
@@ -5103,7 +5113,7 @@ impl Shell {
     /// `set -o` (human-readable) or `set +o` (commands that restore them).
     fn print_options(&mut self, human: bool, io: &Io) {
         let names = [
-            "allexport", "errexit", "hashall", "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset",
+            "allexport", "emacs", "errexit", "hashall", "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset",
             "pipefail", "verbose", "vi", "xtrace",
         ];
         let mut out = String::new();
