@@ -15,6 +15,7 @@ pub(super) type ArithResult = Result<i64, String>;
 
 pub(super) const ARITH_BINARY: &[(&str, u8)] = &[
     ("||", 1), ("&&", 2), ("==", 6), ("!=", 6), ("<=", 7), (">=", 7), ("<<", 8), (">>", 8),
+    ("**", 11),
     ("|", 3), ("^", 4), ("&", 5), ("<", 7), (">", 7), ("+", 9), ("-", 9), ("*", 10), ("/", 10), ("%", 10),
 ];
 
@@ -44,6 +45,15 @@ impl Arith<'_> {
         Some(self.chars[start..self.pos].iter().collect())
     }
 
+    pub(super) fn comma(&mut self) -> ArithResult {
+        let mut v = self.assign()?;
+        while self.at(",") {
+            self.pos += 1;
+            v = self.assign()?;
+        }
+        Ok(v)
+    }
+
     pub(super) fn assign(&mut self) -> ArithResult {
         let start = self.pos;
         if let Some(name) = self.name() {
@@ -69,7 +79,7 @@ impl Arith<'_> {
         self.pos += 1;
         // ponytail: both branches are evaluated, so an assignment in the
         // branch not taken still happens.
-        let a = self.assign()?;
+        let a = self.comma()?;
         if !self.at(":") {
             return Err("expected ':' in arithmetic".into());
         }
@@ -93,13 +103,25 @@ impl Arith<'_> {
                 return Ok(lhs);
             }
             self.pos += op.len();
-            let rhs = self.binary(prec + 1)?;
+            let next_prec = if op == "**" { prec } else { prec + 1 };
+            let rhs = self.binary(next_prec)?;
             lhs = apply_binary(op, lhs, rhs)?;
         }
     }
 
     pub(super) fn unary(&mut self) -> ArithResult {
         self.skip_ws();
+        if self.at("++") || self.at("--") {
+            let delta = if self.at("++") { 1i64 } else { -1i64 };
+            let saved = self.pos;
+            self.pos += 2;
+            if let Some(name) = self.name() {
+                let v = self.var(&name)?.wrapping_add(delta);
+                self.shell.set_var(&name, v.to_string());
+                return Ok(v);
+            }
+            self.pos = saved;
+        }
         match self.chars.get(self.pos) {
             Some('-') => { self.pos += 1; Ok(self.unary()?.wrapping_neg()) }
             Some('+') => { self.pos += 1; self.unary() }
@@ -112,7 +134,7 @@ impl Arith<'_> {
     pub(super) fn primary(&mut self) -> ArithResult {
         if self.at("(") {
             self.pos += 1;
-            let v = self.assign()?;
+            let v = self.comma()?;
             if !self.at(")") {
                 return Err("expected ')' in arithmetic".into());
             }
@@ -120,10 +142,17 @@ impl Arith<'_> {
             return Ok(v);
         }
         if let Some(name) = self.name() {
+            if self.at("++") || self.at("--") {
+                let delta = if self.at("++") { 1i64 } else { -1i64 };
+                self.pos += 2;
+                let old = self.var(&name)?;
+                self.shell.set_var(&name, old.wrapping_add(delta).to_string());
+                return Ok(old);
+            }
             return self.var(&name);
         }
         let start = self.pos;
-        while self.chars.get(self.pos).is_some_and(|c| c.is_ascii_alphanumeric()) {
+        while self.chars.get(self.pos).is_some_and(|&c| c.is_ascii_alphanumeric() || c == '#' || c == '_' || c == '@') {
             self.pos += 1;
         }
         let text: String = self.chars[start..self.pos].iter().collect();
@@ -164,6 +193,42 @@ pub(super) fn parse_arith_number(text: &str) -> Option<i64> {
         Some(b'+') => (false, &text[1..]),
         _ => (false, text),
     };
+    if let Some((base_str, digits)) = t.split_once('#') {
+        if base_str.is_empty()
+            || base_str.starts_with('0')
+            || digits.is_empty()
+            || !base_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let base: u64 = base_str.parse().ok()?;
+        if !(2..=64).contains(&base) {
+            return None;
+        }
+        let mut mag: u64 = 0;
+        for c in digits.chars() {
+            let d: u64 = match c {
+                '0'..='9' => (c as u8 - b'0') as u64,
+                'a'..='z' => (c as u8 - b'a' + 10) as u64,
+                'A'..='Z' => {
+                    if base <= 36 { (c as u8 - b'A' + 10) as u64 } else { (c as u8 - b'A' + 36) as u64 }
+                }
+                '@' => 62,
+                '_' => 63,
+                _ => return None,
+            };
+            if d >= base {
+                return None;
+            }
+            mag = mag.saturating_mul(base).saturating_add(d);
+        }
+        return Some(match (neg, i64::try_from(mag)) {
+            (false, Ok(n)) => n,
+            (false, Err(_)) => i64::MAX,
+            (true, Ok(n)) => -n,
+            (true, Err(_)) => i64::MIN,
+        });
+    }
     let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         (h, 16)
     } else if t.len() > 1 && t.starts_with('0') {
@@ -201,6 +266,24 @@ pub(super) fn apply_binary(op: &str, a: i64, b: i64) -> ArithResult {
         "+" => a.wrapping_add(b),
         "-" => a.wrapping_sub(b),
         "*" => a.wrapping_mul(b),
+        "**" => {
+            if b < 0 {
+                return Err("exponent less than 0".into());
+            }
+            let mut result: i64 = 1;
+            let mut base = a;
+            let mut exp = b as u64;
+            while exp > 0 {
+                if exp & 1 == 1 {
+                    result = result.wrapping_mul(base);
+                }
+                exp >>= 1;
+                if exp > 0 {
+                    base = base.wrapping_mul(base);
+                }
+            }
+            result
+        }
         "/" | "%" if b == 0 => return Err("division by zero".into()),
         "/" | "%" if a == i64::MIN && b == -1 => return Err("division overflow".into()),
         "/" => a.wrapping_div(b),
@@ -215,7 +298,7 @@ pub(super) fn eval_arith(expr: &str, shell: &mut Shell) -> ArithResult {
 
 pub(super) fn eval_arith_nested(expr: &str, shell: &mut Shell, depth: u8) -> ArithResult {
     let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell, depth };
-    let v = a.assign()?;
+    let v = a.comma()?;
     a.skip_ws();
     if a.pos < a.chars.len() {
         return Err(format!("arithmetic syntax error near '{}'", a.chars[a.pos..].iter().collect::<String>()));
