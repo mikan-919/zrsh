@@ -98,6 +98,71 @@ fn is_glob_prefix(s: &str) -> bool {
     !s.contains(['\'', '"', '\\']) && s.contains(['*', '?', '['])
 }
 
+/// True when `raw` starts with an unquoted `name=(` array literal prefix.
+fn is_unquoted_array_open(raw: &str) -> bool {
+    raw.split_once('(').is_some_and(|(lhs, _)| is_array_prefix(lhs))
+}
+
+fn is_unquoted_method_open(raw: &str) -> bool {
+    raw.split_once('(').is_some_and(|(lhs, _)| is_method_prefix(lhs))
+}
+
+/// Validate `name=(...)` word-list mode (spec §3.1.2): must end with `)`,
+/// contain only words and newlines (no operators, redirects or errors), and
+/// contain no nested array literals or method calls.
+fn validate_array_literal(raw: &str) -> Result<(), ParseError> {
+    let Some(body) = raw.strip_suffix(')') else {
+        return Err(ParseError::new(format!("syntax error near unexpected token in '{}'", raw)));
+    };
+    let Some((lhs, inner)) = body.split_once('(') else {
+        return Err(ParseError::new("invalid array literal"));
+    };
+    if !is_array_prefix(lhs) {
+        return Err(ParseError::new("invalid array literal"));
+    }
+    let (toks, _, open, _) = scan(inner, 1);
+    if open {
+        return Err(ParseError::new("unterminated construct in array literal"));
+    }
+    for tok in toks {
+        match tok {
+            Tok::Word(w) => {
+                if is_unquoted_array_open(&w.raw) || is_unquoted_method_open(&w.raw) {
+                    return Err(ParseError::new(format!(
+                        "syntax error near unexpected token in array literal '{}'",
+                        w.raw
+                    )));
+                }
+            }
+            Tok::Nl => {}
+            Tok::Error(msg) => return Err(ParseError::new(msg)),
+            _ => return Err(ParseError::new("syntax error in array literal")),
+        }
+    }
+    Ok(())
+}
+
+/// End (exclusive) of `$'...'` starting at `start` (`chars[start] == '$'`).
+/// `\'` and POSIX.1-2024 `\c'` / `\c\\` do not end the quote.
+fn dollar_quote_end(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start + 2;
+    while j < n {
+        match chars[j] {
+            '\'' => return Some(j + 1),
+            '\\' => {
+                j += if chars.get(j + 1) == Some(&'c') {
+                    if chars.get(j + 2) == Some(&'\\') { 4 } else { 3 }
+                } else {
+                    2
+                };
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Consume a parenthesised group into a single word. Quotes, escapes and
 /// nested `$(...)` are kept verbatim so the executor can parse the contents.
 fn scan_paren_group(chars: &[char], open: usize) -> Option<(usize, String)> {
@@ -108,6 +173,12 @@ fn scan_paren_group(chars: &[char], open: usize) -> Option<(usize, String)> {
     while i < chars.len() {
         let c = chars[i];
         if let Some(q) = quote {
+            if q == '"' && ((c == '$' && matches!(chars.get(i + 1), Some('(' | '{'))) || c == '`') {
+                let end = subst_end(chars, i, true)?;
+                inner.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
             inner.push(c);
             if c == q {
                 quote = None;
@@ -124,15 +195,24 @@ fn scan_paren_group(chars: &[char], open: usize) -> Option<(usize, String)> {
                 inner.push(c);
                 i += 1;
             }
+            '$' if chars.get(i + 1) == Some(&'\'') => {
+                let end = dollar_quote_end(chars, i)?;
+                inner.extend(&chars[i..end]);
+                i = end;
+            }
+            '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
+                let end = subst_end(chars, i, false)?;
+                inner.extend(&chars[i..end]);
+                i = end;
+            }
+            '`' => {
+                let end = subst_end(chars, i, false)?;
+                inner.extend(&chars[i..end]);
+                i = end;
+            }
             '\\' if i + 1 < chars.len() => {
                 inner.push(c);
                 inner.push(chars[i + 1]);
-                i += 2;
-            }
-            '$' if matches!(chars.get(i + 1), Some('(')) => {
-                inner.push(c);
-                inner.push(chars[i + 1]);
-                depth += 1;
                 i += 2;
             }
             '(' => {
@@ -444,18 +524,19 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
                 i += 1;
                 continue;
             }
-            // `$'...'`: `\'` does not end it.
+            // `$'...'`: `\'` and `\c'` do not end it.
             if ch == '$' && chars.get(i + 1) == Some(&'\'') {
-                let mut j = i + 2;
-                while j < n && chars[j] != '\'' {
-                    j += if chars[j] == '\\' { 2 } else { 1 };
+                if let Some(end) = dollar_quote_end(&chars, i) {
+                    raw.extend(&chars[i..end]);
+                    i = end;
+                    mixed = true;
+                    continue;
                 }
-                open |= j >= n;
-                let end = (j + 1).min(n);
-                raw.extend(&chars[i..end]);
-                i = end;
-                mixed = true;
-                continue;
+                open = true;
+                quote = Some(QuoteKind::Single);
+                raw.extend(&chars[i..n]);
+                i = n;
+                break;
             }
             // unquoted mode: substitutions are scanned before delimiters so
             // spaces and operators inside `$(...)` stay part of the word.
@@ -564,16 +645,24 @@ pub struct Parser {
     /// Tokens produced by an alias, as (alias name, end index): the alias is
     /// not expanded again inside its own expansion.
     alias_regions: Vec<(String, usize)>,
-    /// Token index of the word after an alias whose value ends in a blank;
-    /// that word is checked for an alias too.
-    alias_next_at: Option<usize>,
+    /// Token indices immediately following aliases whose values ended in a
+    /// blank (`' '` or `'\t'`); checked for alias expansion when reached.
+    alias_next: Vec<usize>,
     /// The parser looked past the last token (see `needs_more`).
     eof_seen: std::cell::Cell<bool>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Tok>, lines: Vec<u32>) -> Self {
-        Parser { tokens, lines, pos: 0, aliases: HashMap::new(), alias_regions: Vec::new(), alias_next_at: None, eof_seen: Default::default() }
+        Parser {
+            tokens,
+            lines,
+            pos: 0,
+            aliases: HashMap::new(),
+            alias_regions: Vec::new(),
+            alias_next: Vec::new(),
+            eof_seen: Default::default(),
+        }
     }
 
     /// Aliases to substitute from here on (callers update them between lines).
@@ -586,6 +675,7 @@ impl Parser {
     pub fn parse_next_line(&mut self) -> Result<Option<Vec<Stmt>>, ParseError> {
         self.eof_seen.set(false);
         self.skip_nl();
+        self.expand_aliases_at_cmd();
         self.reject_bare_separator()?;
         if self.peek().is_none() {
             return Ok(None);
@@ -596,6 +686,7 @@ impl Parser {
             if self.peek_op(";") {
                 self.next();
             }
+            self.expand_aliases_at_cmd();
             match self.peek() {
                 None => break,
                 Some(Tok::Nl) => {
@@ -633,9 +724,28 @@ impl Parser {
         for (_, end) in &mut self.alias_regions {
             *end = *end + len - 1;
         }
+        for next in &mut self.alias_next {
+            if *next > pos {
+                *next = *next + len - 1;
+            }
+        }
         self.alias_regions.push((name, pos + len));
-        self.alias_next_at = value.ends_with([' ', '\t']).then_some(pos + len);
+        if value.ends_with([' ', '\t']) && !self.alias_next.contains(&(pos + len)) {
+            self.alias_next.push(pos + len);
+        }
         true
+    }
+
+    fn expand_aliases_at_cmd(&mut self) {
+        self.alias_next.retain(|&p| p > self.pos);
+        while self.expand_alias_here() {}
+        self.alias_next.retain(|&p| p > self.pos);
+    }
+
+    fn expand_alias_next(&mut self) {
+        if self.alias_next.contains(&self.pos) {
+            self.expand_aliases_at_cmd();
+        }
     }
 
     /// Line of the token at the cursor (the last line at end of input).
@@ -730,6 +840,7 @@ impl Parser {
         let mut stmts: Vec<Stmt> = Vec::new();
         loop {
             self.skip_nl();
+            self.expand_aliases_at_cmd();
             self.reject_bare_separator()?;
             if self.peek().is_none() {
                 break;
@@ -745,7 +856,7 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
-        while self.expand_alias_here() {}
+        self.expand_aliases_at_cmd();
         let compound = match self.peek() {
             Some(Tok::Op(op)) => op == "{" || op == "(",
             Some(Tok::Word(w)) => matches!(w.raw.as_str(), "if" | "while" | "until" | "for" | "case"),
@@ -756,6 +867,7 @@ impl Parser {
             return Ok(stmt);
         }
         let redirects = self.parse_trailing_redirects()?;
+        self.expand_alias_next();
         // Only redirections may follow a compound command: `(a) b` and
         // `(a) if` are errors, but `(a) fi` closes an enclosing `if`.
         if let Some(Tok::Word(w)) = self.peek() {
@@ -824,6 +936,7 @@ impl Parser {
                     self.next(); // consume '('
                     self.next(); // consume ')'
                     self.skip_nl();
+                    self.expand_alias_next();
                     // The body is any compound command; `{ }` here is a plain
                     // list, not the strict block of spec §7.
                     let mut body = if self.peek_op("{") {
@@ -854,14 +967,17 @@ impl Parser {
         self.next(); // consume '{'
         let body = self.parse_body(&[], &["}"])?;
         self.expect_op("}")?;
+        self.expand_alias_next();
 
         let mut catch = None;
         if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "catch") {
             self.next();
+            self.expand_alias_next();
             let var = match self.peek().cloned() {
                 Some(Tok::Op(op)) if op == "{" => None,
                 Some(Tok::Word(w)) => {
                     self.next();
+                    self.expand_alias_next();
                     Some(w.raw)
                 }
                 other => return Err(ParseError::new(format!("expected catch body, got {:?}", other))),
@@ -869,15 +985,18 @@ impl Parser {
             self.expect_op("{")?;
             let catch_body = self.parse_body(&[], &["}"])?;
             self.expect_op("}")?;
+            self.expand_alias_next();
             catch = Some(CatchClause { var, body: catch_body });
         }
 
         let mut always = None;
         if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "always") {
             self.next();
+            self.expand_alias_next();
             self.expect_op("{")?;
             always = Some(self.parse_body(&[], &["}"])?);
             self.expect_op("}")?;
+            self.expand_alias_next();
         }
         Ok(Stmt::Braced { body, catch, always })
     }
@@ -930,6 +1049,7 @@ impl Parser {
         let mut body: Vec<Stmt> = Vec::new();
         loop {
             self.skip_nl();
+            self.expand_aliases_at_cmd();
             self.reject_bare_separator()?;
             if self.peek().is_none() {
                 break;
@@ -955,14 +1075,17 @@ impl Parser {
         // 'if' already consumed by caller
         let cond = self.parse_body(&["then", "elif", "else", "fi"], &[])?;
         self.consume_terminators();
+        self.expand_alias_next();
         self.expect_word("then")?;
         let then_body = self.parse_body(&["elif", "else", "fi"], &[])?;
         let mut elif: Vec<(Vec<Stmt>, Vec<Stmt>)> = Vec::new();
         let mut else_body: Option<Vec<Stmt>> = None;
         loop {
+            self.expand_alias_next();
             if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "elif") {
                 self.next();
                 let cond2 = self.parse_body(&["then", "elif", "else", "fi"], &[])?;
+                self.expand_alias_next();
                 self.expect_word("then")?;
                 let body2 = self.parse_body(&["elif", "else", "fi"], &[])?;
                 elif.push((cond2, body2));
@@ -975,6 +1098,7 @@ impl Parser {
             }
             break;
         }
+        self.expand_alias_next();
         self.expect_word("fi")?;
         Ok(Stmt::If { cond, then_body, elif, else_body })
     }
@@ -982,8 +1106,10 @@ impl Parser {
     fn parse_while(&mut self, until: bool) -> Result<Stmt, ParseError> {
         let cond = self.parse_body(&["do"], &[])?;
         self.consume_terminators();
+        self.expand_alias_next();
         self.expect_word("do")?;
         let body = self.parse_body(&["done"], &[])?;
+        self.expand_alias_next();
         self.expect_word("done")?;
         Ok(Stmt::While { cond: Some(cond), body, until })
     }
@@ -991,6 +1117,7 @@ impl Parser {
     fn parse_for(&mut self) -> Result<Stmt, ParseError> {
         // 'for' already consumed
         let line = self.line();
+        self.expand_alias_next();
         let var = match self.next() {
             Some(Tok::Word(w)) if valid_name(&w.raw) => w.raw,
             Some(Tok::Word(w)) => return Err(ParseError::new(format!("bad for loop variable '{}'", w.raw))),
@@ -998,25 +1125,44 @@ impl Parser {
         };
         // `in` may come after newlines; the list runs to `;` or a newline,
         // and `do` in it is an ordinary word (POSIX 2.4).
-        let mut k = 0;
-        while matches!(self.peek_at(k), Some(Tok::Nl)) {
-            k += 1;
+        let saved_pos = self.pos;
+        let saved_next = self.alias_next.clone();
+        if self.alias_next.contains(&self.pos) {
+            self.skip_nl();
+            self.expand_aliases_at_cmd();
+        } else {
+            self.skip_nl();
         }
-        let list = if matches!(self.peek_at(k), Some(Tok::Word(w)) if w.raw == "in") {
-            self.pos += k + 1;
+        let list = if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "in") {
+            self.next();
             let mut list_words: Vec<Word> = Vec::new();
-            while let Some(Tok::Word(w)) = self.peek() {
-                list_words.push(w.clone());
+            loop {
+                self.expand_alias_next();
+                let Some(Tok::Word(w)) = self.peek().cloned() else { break };
+                if is_unquoted_array_open(&w.raw) {
+                    return Err(ParseError::new(format!(
+                        "syntax error near unexpected token in '{}'",
+                        w.raw
+                    )));
+                }
+                list_words.push(w);
                 self.next();
             }
             Some(list_words)
         } else {
+            self.pos = saved_pos;
+            self.alias_next = saved_next;
             None
         };
         // the list may be followed by a `;` before `do`
         self.consume_terminators();
+        self.expand_alias_next();
+        if matches!(self.peek(), Some(Tok::Word(w)) if w.raw != "do") {
+            self.expand_aliases_at_cmd();
+        }
         self.expect_word("do")?;
         let body = self.parse_body(&["done"], &[])?;
+        self.expand_alias_next();
         self.expect_word("done")?;
         Ok(Stmt::For { var, list, body, line })
     }
@@ -1024,15 +1170,26 @@ impl Parser {
     fn parse_case(&mut self) -> Result<Stmt, ParseError> {
         // 'case' already consumed
         let line = self.line();
+        self.expand_alias_next();
         let word = match self.next() {
-            Some(Tok::Word(w)) => w,
+            Some(Tok::Word(w)) => {
+                if is_unquoted_array_open(&w.raw) {
+                    return Err(ParseError::new(format!(
+                        "syntax error near unexpected token in '{}'",
+                        w.raw
+                    )));
+                }
+                w
+            }
             _ => return Err(ParseError::new("expected case word")),
         };
         self.skip_nl();
+        self.expand_alias_next();
         self.expect_word("in")?;
         let mut items: Vec<CaseItem> = Vec::new();
         loop {
             self.skip_nl();
+            self.expand_alias_next();
             if matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "esac") {
                 self.next();
                 break;
@@ -1043,12 +1200,20 @@ impl Parser {
             // `(pattern)` is allowed as well as `pattern)`.
             if self.peek_op("(") {
                 self.next();
+                self.expand_alias_next();
             }
             let mut patterns = Vec::new();
             loop {
+                self.expand_alias_next();
                 let Some(Tok::Word(w)) = self.peek().cloned() else {
                     return Err(ParseError::new("expected case pattern"));
                 };
+                if is_unquoted_array_open(&w.raw) {
+                    return Err(ParseError::new(format!(
+                        "syntax error near unexpected token in '{}'",
+                        w.raw
+                    )));
+                }
                 self.next();
                 patterns.push(w);
                 if !self.peek_op("|") {
@@ -1061,8 +1226,11 @@ impl Parser {
             let fallthrough = self.peek_op(";&");
             if fallthrough || self.peek_op(";;") {
                 self.next();
-            } else if !matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "esac") {
-                return Err(ParseError::new("expected ';;' before the next case item"));
+            } else {
+                self.expand_alias_next();
+                if !matches!(self.peek(), Some(Tok::Word(w)) if w.raw == "esac") {
+                    return Err(ParseError::new("expected ';;' before the next case item"));
+                }
             }
             items.push(CaseItem { patterns, body, fallthrough });
         }
@@ -1091,10 +1259,11 @@ impl Parser {
         loop {
             // Alias substitution: the command name (after any assignments), and
             // the word after an alias whose value ends in a blank.
-            let at_name = words.iter().all(|w| looks_like_assignment(&w.raw));
-            if (at_name || self.alias_next_at == Some(self.pos)) && self.expand_alias_here() {
+            let at_name = words.iter().all(|w| looks_like_assignment(&w.raw) && !is_unquoted_array_open(&w.raw));
+            if (at_name || self.alias_next.contains(&self.pos)) && self.expand_alias_here() {
                 continue;
             }
+            self.alias_next.retain(|&p| p > self.pos);
             if let Some(Tok::Word(w)) = self.peek().cloned() {
                 // Reserved words are recognised only as the first word of a
                 // command; after a name or a redirect (`>f for`) they are
@@ -1120,6 +1289,24 @@ impl Parser {
             match self.parse_redirect()? {
                 Some(r) => redirects.push(r),
                 None => break,
+            }
+        }
+        if words.iter().any(|w| is_unquoted_array_open(&w.raw)) {
+            for w in &words {
+                if is_unquoted_array_open(&w.raw) {
+                    validate_array_literal(&w.raw)?;
+                }
+            }
+            let cmd_idx = words
+                .iter()
+                .position(|w| !looks_like_assignment(&w.raw) || is_unquoted_array_open(&w.raw));
+            let ok = match cmd_idx {
+                Some(i) if is_unquoted_array_open(&words[i].raw) => i == 0 && words.len() == 1 && redirects.is_empty(),
+                Some(i) => matches!(words[i].raw.as_str(), "local" | "readonly" | "export"),
+                None => false,
+            };
+            if !ok {
+                return Err(ParseError::new("syntax error near unexpected array literal"));
             }
         }
         Ok(SimpleCommand { words, redirects, line })
@@ -1277,6 +1464,10 @@ pub fn subst_end(chars: &[char], start: usize, in_dq: bool) -> Option<usize> {
             ')' if open == '(' && cases.last() == Some(&depth) => {}
             '\\' => {
                 i += 2;
+                continue;
+            }
+            '$' if chars.get(i + 1) == Some(&'\'') && single_quotes => {
+                i = dollar_quote_end(chars, i)?;
                 continue;
             }
             '\'' if single_quotes => {

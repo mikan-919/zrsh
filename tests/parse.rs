@@ -160,3 +160,14 @@ fn multi_statement_script() {
         vec!["simple", "if", "for", "case", "function-def", "simple", "braced"]
     );
 }
+
+#[test]
+fn dollar_single_quote_control_escapes_and_array_placement_errors() {
+    assert_eq!(stmt_names("echo $'\\c'' $'\\c\\\\' $(echo $'\\c'')"), vec!["simple"]);
+    assert!(parse("a=( inside=() )").is_err());
+    assert!(parse("for x in a=(); do echo $x; done").is_err());
+    assert!(parse("case a=() in *) echo hi ;; esac").is_err());
+    assert!(parse("echo a=(1 2)").is_err());
+    assert_eq!(stmt_names("local a=(1 2); readonly b=(3 4)"), vec!["simple", "simple"]);
+}
+
