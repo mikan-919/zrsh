@@ -180,18 +180,14 @@ impl Shell {
         for (k, v) in assignments {
             self.set_var(k, v.clone());
         }
-        for r in redirects {
-            let fd = r.descriptor.unwrap_or(match r.op {
-                RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn | RedirectOp::ReadWrite => 0,
-                _ => 1,
-            });
+        let mut apply_exec_fd = |fd: u8| -> Result<(), String> {
             self.save_fd(fd as i32);
-            // `exec 3>&-` closes the shell's own fd.
+            // `exec 3>&-` (or `exec 6>&5-`) closes the shell's own fd.
             if fd > 2 && cmd_io.extra.iter().rev().find(|(k, _)| *k == fd).is_some_and(|(_, f)| f.is_none()) {
                 unsafe { close(fd as i32) };
-                continue;
+                return Ok(());
             }
-            let res = fd_of(cmd_io, fd).and_then(|src| {
+            fd_of(cmd_io, fd).and_then(|src| {
                 if src.as_raw_fd() == fd as i32 {
                     // The copy already landed on `fd`: keep it, inheritable.
                     unsafe { fcntl(src.into_raw_fd(), F_SETFD, 0) };
@@ -201,11 +197,42 @@ impl Shell {
                 } else {
                     Ok(())
                 }
-            });
-            if let Err(e) = res {
-                self.error(&format!("exec: fd {}: {}", fd, e), cmd_io);
-                return Flow::normal(1);
+            })
+        };
+        for r in redirects {
+            let fds: &[u8] = match r.op {
+                RedirectOp::OutputBoth | RedirectOp::AppendBoth => &[1, 2],
+                _ => {
+                    let fd = r.descriptor.unwrap_or(match r.op {
+                        RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn | RedirectOp::ReadWrite => 0,
+                        _ => 1,
+                    });
+                    if let Err(e) = apply_exec_fd(fd) {
+                        self.error(&format!("exec: fd {}: {}", fd, e), cmd_io);
+                        return Flow::normal(1);
+                    }
+                    &[]
+                }
+            };
+            for &fd in fds {
+                if let Err(e) = apply_exec_fd(fd) {
+                    self.error(&format!("exec: fd {}: {}", fd, e), cmd_io);
+                    return Flow::normal(1);
+                }
             }
+        }
+        // Close any fd > 2 that was moved-and-closed (e.g. `exec 6>&5-`).
+        let mut closed_extra = Vec::new();
+        for &(k, ref f) in &cmd_io.extra {
+            if k > 2 && f.is_none() && cmd_io.extra.iter().rev().find(|(ek, _)| *ek == k).is_some_and(|(_, ef)| ef.is_none()) {
+                if !closed_extra.contains(&k) {
+                    closed_extra.push(k);
+                }
+            }
+        }
+        for k in closed_extra {
+            self.save_fd(k as i32);
+            unsafe { close(k as i32) };
         }
         Flow::normal(0)
     }

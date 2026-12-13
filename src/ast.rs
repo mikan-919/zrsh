@@ -24,6 +24,8 @@ pub enum RedirectOp {
     DuplicateIn,  // `<&`
     Clobber,      // `>|`: `>` that ignores `set -C`
     ReadWrite,    // `<>`
+    OutputBoth,   // `&>`
+    AppendBoth,   // `&>>`
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -62,7 +62,7 @@ pub(super) fn dup_raw_fd(n: i32) -> Option<OwnedFd> {
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `src>&target` / `src<&target`, including `-` to close.
+/// `src>&target` / `src<&target`, including `-` to close and `N-` to move.
 pub(super) fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
     if target == "-" {
         match src {
@@ -77,6 +77,15 @@ pub(super) fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
             n => io.extra.push((n, None)),
         }
         return Ok(());
+    }
+    if let Some(num_str) = target.strip_suffix('-') {
+        if let Ok(n) = num_str.parse::<u8>() {
+            dup_fd(src, num_str, io)?;
+            if n != src {
+                dup_fd(n, "-", io)?;
+            }
+            return Ok(());
+        }
     }
     let target: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
     match (src, target) {
@@ -215,19 +224,29 @@ impl Shell {
                     return Some(self.expansion_failed(&e, io));
                 }
             };
-            let fd = r.descriptor.unwrap_or(match r.op {
+            let effective_op = if r.op == RedirectOp::DuplicateOut
+                && r.descriptor.is_none()
+                && target != "-"
+                && target.parse::<u8>().is_err()
+                && target.strip_suffix('-').and_then(|s| s.parse::<u8>().ok()).is_none()
+            {
+                RedirectOp::OutputBoth
+            } else {
+                r.op
+            };
+            let fd = r.descriptor.unwrap_or(match effective_op {
                 RedirectOp::Input | RedirectOp::InputHereDoc | RedirectOp::DuplicateIn | RedirectOp::ReadWrite => 0,
                 _ => 1,
             });
-            // `set -C`: `>` must not overwrite an existing regular file.
-            if r.op == RedirectOp::Output
+            // `set -C`: `>` and `&>` must not overwrite an existing regular file.
+            if matches!(effective_op, RedirectOp::Output | RedirectOp::OutputBoth)
                 && self.opts.noclobber
                 && std::fs::metadata(&*os(&target)).is_ok_and(|m| m.is_file())
             {
                 self.error(&format!("{}: cannot overwrite existing file", target), io);
                 return Some(Flow::normal(1));
             }
-            let result = match r.op {
+            let result = match effective_op {
                 RedirectOp::ReadWrite => OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -242,10 +261,23 @@ impl Shell {
                 RedirectOp::Output | RedirectOp::Clobber | RedirectOp::Append => OpenOptions::new()
                     .write(true)
                     .create(true)
-                    .append(r.op == RedirectOp::Append)
-                    .truncate(r.op != RedirectOp::Append)
+                    .append(effective_op == RedirectOp::Append)
+                    .truncate(effective_op != RedirectOp::Append)
                     .open(&*os(&target))
                     .map(|f| set_fd(io, fd, f.into()))
+                    .map_err(|e| format!("cannot open {}: {}", target, e)),
+                RedirectOp::OutputBoth | RedirectOp::AppendBoth => OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .append(effective_op == RedirectOp::AppendBoth)
+                    .truncate(effective_op != RedirectOp::AppendBoth)
+                    .open(&*os(&target))
+                    .and_then(|f| {
+                        let f2 = f.try_clone()?;
+                        set_fd(io, 1, f.into());
+                        set_fd(io, 2, f2.into());
+                        Ok(())
+                    })
                     .map_err(|e| format!("cannot open {}: {}", target, e)),
                 RedirectOp::InputHereDoc if fd == 0 => {
                     io.stdin = InputStream::Bytes(Rc::new(RefCell::new(Cursor::new(encode(&target).into_owned()))));
@@ -323,6 +355,8 @@ pub(super) fn redirect_text(r: &Redirect) -> String {
         RedirectOp::DuplicateIn => "<&",
         RedirectOp::Clobber => ">|",
         RedirectOp::ReadWrite => "<>",
+        RedirectOp::OutputBoth => "&>",
+        RedirectOp::AppendBoth => "&>>",
     };
     let target = match &r.target {
         RedirectTarget::Word(w) => w.raw.as_str(),

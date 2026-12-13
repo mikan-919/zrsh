@@ -71,6 +71,8 @@ fn redirect_op_of(op: &str) -> RedirectOp {
         "<&" => RedirectOp::DuplicateIn,
         ">|" => RedirectOp::Clobber,
         "<>" => RedirectOp::ReadWrite,
+        "&>" => RedirectOp::OutputBoth,
+        "&>>" => RedirectOp::AppendBoth,
         _ => unreachable!("unknown redirect op: {}", op),
     }
 }
@@ -270,6 +272,16 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
         if c == '&' {
             if i + 1 < n && chars[i + 1] == '&' {
                 tokens.push(Tok::Op("&&".into()));
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && chars[i + 1] == '>' && chars[i + 2] == '>' {
+                tokens.push(Tok::Op("&>>".into()));
+                i += 3;
+                continue;
+            }
+            if i + 1 < n && chars[i + 1] == '>' {
+                tokens.push(Tok::Op("&>".into()));
                 i += 2;
                 continue;
             }
@@ -761,7 +773,7 @@ impl Parser {
         match self.peek().cloned() {
             Some(Tok::Op(op)) if op == "{" => self.parse_braced(),
             // Redirects may come before the command name: `>out echo hi`.
-            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<" | ">|" | "<>") => {
+            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<" | ">|" | "<>" | "&>" | "&>>") => {
                 self.parse_simple()
             }
             Some(Tok::Op(op)) if op == "(" => {
@@ -1137,7 +1149,7 @@ impl Parser {
             _ => None,
         };
         let op = match self.peek().cloned() {
-            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<" | ">|" | "<>") => op,
+            Some(Tok::Op(op)) if matches!(op.as_str(), ">" | ">>" | "<" | ">&" | "<&" | "<<" | ">|" | "<>" | "&>" | "&>>") => op,
             _ if descriptor.is_some() => return Err(ParseError::new("redirect requires operator")),
             _ => return Ok(None),
         };
