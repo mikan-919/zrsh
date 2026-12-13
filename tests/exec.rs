@@ -925,3 +925,42 @@ kill -L USR1
     );
 }
 
+#[test]
+fn glob_modifiers_extended_vocabulary_and_subdirs() {
+    let dir = format!("/tmp/zrsh-test-{}-globext", std::process::id());
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(format!("{}/s1", dir)).unwrap();
+    fs::create_dir_all(format!("{}/s2", dir)).unwrap();
+    fs::write(format!("{}/s1/a.rs", dir), "1234").unwrap();
+    fs::write(format!("{}/s2/b.rs", dir), "12345678").unwrap();
+    std::os::unix::fs::symlink("s1/a.rs", format!("{}/good_link", dir)).unwrap();
+    std::os::unix::fs::symlink("missing_target.so", format!("{}/dead_link", dir)).unwrap();
+
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&dir).unwrap());
+    let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(&dir).unwrap());
+    let script = format!(
+        r#"
+cd {dir}
+printf '%s,' */*.rs(file & size >= 4B & size <= 8B & size != 5B)
+echo
+printf '%s\n' *(broken)
+printf '%s\n' *(link & !broken & symlink_target: 's1/*.rs')
+printf '%s\n' *(target: '*.so')
+printf '%s,' */*.rs(owner: {uid} & group: {gid} & readable & writable)
+echo
+printf '<%s>\n' *.nope(nomatch: empty)
+"#
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "s1/a.rs,s2/b.rs,\ndead_link\ngood_link\ndead_link\ns1/a.rs,s2/b.rs,\n<>\n"
+    );
+}
+
+

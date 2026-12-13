@@ -5,6 +5,7 @@ pub(super) enum Cond {
     File,
     Dir,
     Link,
+    Broken,
     Exec,
     Fifo,
     Socket,
@@ -12,6 +13,8 @@ pub(super) enum Cond {
     Readable,
     Writable,
     Owner(String),
+    Group(String),
+    SymlinkTarget(String),
     Compare { kind: CompareKind, op: Op, value: f64 },
 }
 
@@ -28,6 +31,7 @@ pub(super) enum Op {
     Gt,
     Ge,
     Eq,
+    Ne,
 }
 
 #[derive(Clone)]
@@ -47,18 +51,43 @@ impl ModParser {
     pub(super) fn new(src: &str) -> Self {
         let mut toks = Vec::new();
         let mut word = String::new();
-        for c in src.chars() {
+        let chars: Vec<char> = src.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
             if c.is_whitespace() {
                 if !word.is_empty() {
                     toks.push(std::mem::take(&mut word));
                 }
-            } else if "!&|()><".contains(c) {
+                i += 1;
+            } else if matches!(c, '\'' | '"') {
+                let q = c;
+                i += 1;
+                while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\\' && q == '"' && i + 1 < chars.len() {
+                        i += 1;
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            } else if matches!(c, '<' | '>' | '!') && chars.get(i + 1) == Some(&'=') {
+                if !word.is_empty() {
+                    toks.push(std::mem::take(&mut word));
+                }
+                toks.push(format!("{}=", c));
+                i += 2;
+            } else if "!&|()><=".contains(c) {
                 if !word.is_empty() {
                     toks.push(std::mem::take(&mut word));
                 }
                 toks.push(c.to_string());
+                i += 1;
             } else {
                 word.push(c);
+                i += 1;
             }
         }
         if !word.is_empty() {
@@ -122,6 +151,7 @@ impl ModParser {
             "file" => Cond::File,
             "dir" => Cond::Dir,
             "link" => Cond::Link,
+            "broken" => Cond::Broken,
             "exec" => Cond::Exec,
             "fifo" => Cond::Fifo,
             "socket" => Cond::Socket,
@@ -129,6 +159,16 @@ impl ModParser {
             "readable" => Cond::Readable,
             "writable" => Cond::Writable,
             "owner:" => Cond::Owner(self.take().ok_or("owner: needs a name")?),
+            "group:" => Cond::Group(self.take().ok_or("group: needs a name")?),
+            "symlink_target:" | "target:" => {
+                Cond::SymlinkTarget(self.take().ok_or("symlink_target: needs a pattern")?)
+            }
+            s if s.starts_with("owner:") => Cond::Owner(s["owner:".len()..].to_string()),
+            s if s.starts_with("group:") => Cond::Group(s["group:".len()..].to_string()),
+            s if s.starts_with("symlink_target:") => {
+                Cond::SymlinkTarget(s["symlink_target:".len()..].to_string())
+            }
+            s if s.starts_with("target:") => Cond::SymlinkTarget(s["target:".len()..].to_string()),
             "size" | "age" => {
                 let kind = if tok == "size" { CompareKind::Size } else { CompareKind::Age };
                 let op = match self.take().as_deref() {
@@ -137,6 +177,7 @@ impl ModParser {
                     Some(">") => Op::Gt,
                     Some(">=") => Op::Ge,
                     Some("=") => Op::Eq,
+                    Some("!=") => Op::Ne,
                     other => return Err(format!("bad comparison operator {:?}", other)),
                 };
                 let raw = self.take().ok_or("comparison needs a value")?;
@@ -185,19 +226,50 @@ pub(super) fn compare(op: Op, actual: f64, expected: f64) -> bool {
         Op::Gt => actual > expected,
         Op::Ge => actual >= expected,
         Op::Eq => (actual - expected).abs() < f64::EPSILON,
+        Op::Ne => (actual - expected).abs() >= f64::EPSILON,
     }
 }
 
 pub(super) fn uid_of(name: &str) -> Option<u32> {
+    if let Ok(uid) = name.parse::<u32>() {
+        return Some(uid);
+    }
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|line| {
         let mut fields = line.split(':');
         if fields.next() == Some(name) {
+            let _ = fields.next()?; // password placeholder ('x')
             fields.next()?.parse().ok()
         } else {
             None
         }
     })
+}
+
+pub(super) fn gid_of(name: &str) -> Option<u32> {
+    if let Ok(gid) = name.parse::<u32>() {
+        return Some(gid);
+    }
+    let group = std::fs::read_to_string("/etc/group").ok()?;
+    group.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next() == Some(name) {
+            let _ = fields.next()?; // password placeholder ('x')
+            fields.next()?.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn file_access(path: &str, mode: i32) -> bool {
+    let mut bytes = Vec::with_capacity(path.len() + 1);
+    encode_into(path, &mut bytes);
+    if bytes.contains(&0) {
+        return false;
+    }
+    bytes.push(0);
+    unsafe { access(bytes.as_ptr(), mode) == 0 }
 }
 
 pub(super) fn eval_node(node: &Node, path: &str) -> bool {
@@ -212,7 +284,8 @@ pub(super) fn eval_node(node: &Node, path: &str) -> bool {
                 Cond::File => ft.is_file() && !ft.is_symlink(),
                 Cond::Dir => ft.is_dir() && !ft.is_symlink(),
                 Cond::Link => ft.is_symlink(),
-                Cond::Exec => ft.is_file() && meta.permissions().mode() & 0o111 != 0,
+                Cond::Broken => ft.is_symlink() && std::fs::metadata(&*os(path)).is_err(),
+                Cond::Exec => ft.is_file() && meta.permissions().mode() & 0o111 != 0 && file_access(path, 1),
                 Cond::Fifo => ft.is_fifo(),
                 Cond::Socket => ft.is_socket(),
                 Cond::Empty => {
@@ -222,18 +295,26 @@ pub(super) fn eval_node(node: &Node, path: &str) -> bool {
                         meta.len() == 0
                     }
                 }
-                Cond::Readable => meta.permissions().mode() & 0o444 != 0,
-                Cond::Writable => meta.permissions().mode() & 0o222 != 0,
+                Cond::Readable => file_access(path, 4),
+                Cond::Writable => file_access(path, 2),
                 Cond::Owner(name) => uid_of(name).is_some_and(|uid| uid == meta.uid()),
+                Cond::Group(name) => gid_of(name).is_some_and(|gid| gid == meta.gid()),
+                Cond::SymlinkTarget(pat) => {
+                    ft.is_symlink()
+                        && std::fs::read_link(&*os(path))
+                            .ok()
+                            .is_some_and(|t| glob_match(pat, &from_os(t.as_os_str())))
+                }
                 Cond::Compare { kind, op, value } => {
                     let actual = match kind {
                         CompareKind::Size => meta.len() as f64,
                         CompareKind::Age => {
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs() as f64)
+                                .map(|d| d.as_secs_f64())
                                 .unwrap_or(0.0);
-                            now - meta.mtime() as f64
+                            let mtime = meta.mtime() as f64 + (meta.mtime_nsec() as f64) * 1e-9;
+                            (now - mtime).max(0.0)
                         }
                     };
                     compare(*op, actual, *value)
@@ -244,26 +325,59 @@ pub(super) fn eval_node(node: &Node, path: &str) -> bool {
 }
 
 pub(super) fn glob_candidates(pattern: &str, dotfiles: bool) -> Vec<String> {
-    let (dir, base) = match pattern.rfind('/') {
-        Some(i) => (&pattern[..i + 1], &pattern[i + 1..]),
-        None => ("", pattern),
-    };
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&*os(if dir.is_empty() { "." } else { dir })) {
-        for entry in entries.flatten() {
-            let name = from_os(&entry.file_name());
-            if name == "." || name == ".." {
+    let absolute = pattern.starts_with('/');
+    let mut paths = vec![if absolute { "/".to_string() } else { String::new() }];
+    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    for (idx, comp) in components.iter().enumerate() {
+        let last = idx + 1 == components.len();
+        let mut next = Vec::new();
+        for base in &paths {
+            if !contains_glob(comp) {
+                let name = unescape_glob(comp);
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let path = format!("{}{}", base, name);
+                let exists = if last {
+                    std::fs::symlink_metadata(&*os(&path)).is_ok()
+                } else {
+                    std::path::Path::new(&*os(&path)).is_dir()
+                };
+                if exists {
+                    next.push(path);
+                }
                 continue;
             }
-            if name.starts_with('.') && !dotfiles && !base.starts_with('.') {
-                continue;
-            }
-            if glob_match(base, &name) {
-                out.push(format!("{}{}", dir, name));
+            let dir = if base.is_empty() { "." } else { base.as_str() };
+            let Ok(entries) = std::fs::read_dir(&*os(dir)) else { continue };
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| from_os(&e.file_name()))
+                .filter(|n| n != "." && n != "..")
+                .filter(|n| !n.starts_with('.') || dotfiles || comp.starts_with('.') || comp.starts_with("\\."))
+                .filter(|n| glob_match(comp, n))
+                .collect();
+            names.sort();
+            for n in names {
+                let path = format!("{}{}", base, n);
+                if last || std::path::Path::new(&*os(&path)).is_dir() {
+                    next.push(path);
+                }
             }
         }
+        paths = next
+            .into_iter()
+            .map(|p| if idx + 1 < components.len() { format!("{}/", p) } else { p })
+            .collect();
+        if paths.is_empty() {
+            return Vec::new();
+        }
     }
-    out
+    if pattern.ends_with('/') {
+        paths = paths.into_iter().map(|p| format!("{}/", p)).collect();
+    }
+    paths.sort();
+    paths
 }
 
 pub(super) fn glob_modifier_parts(raw: &str, quoted: QuoteKind) -> Option<(&str, &str)> {
@@ -280,9 +394,9 @@ pub(super) fn glob_modifier_parts(raw: &str, quoted: QuoteKind) -> Option<(&str,
 
 pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, String> {
     let segments: Vec<&str> = mods.split(';').collect();
-    let op_keywords = ["dotfiles", "sort", "take", "nomatch"];
+    let is_op_word = |w: &str| matches!(w, "dotfiles" | "sort" | "take" | "nomatch" | "nomatch:") || w.starts_with("nomatch:");
     let (cond_src, op_srcs): (&str, &[&str]) = if segments.first().is_some_and(|s| {
-        s.trim().split_whitespace().next().is_some_and(|w| op_keywords.contains(&w))
+        s.trim().split_whitespace().next().is_some_and(is_op_word)
     }) {
         ("", &segments)
     } else if segments.is_empty() || segments[0].trim().is_empty() {
@@ -300,6 +414,7 @@ pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, St
         match words.next() {
             Some("dotfiles") => dotfiles = true,
             Some("nomatch:") if words.next() == Some("empty") => nomatch_empty = true,
+            Some("nomatch:empty") => nomatch_empty = true,
             Some("sort") => match words.next() {
                 Some(key) => {
                     let (desc, key) = match key.strip_prefix('-') {
@@ -348,18 +463,19 @@ pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, St
             let ord = match key {
                 'n' => a.cmp(b),
                 's' => {
-                    let sa = std::fs::metadata(&*os(a)).map(|m| m.len()).unwrap_or(0);
-                    let sb = std::fs::metadata(&*os(b)).map(|m| m.len()).unwrap_or(0);
+                    let sa = std::fs::symlink_metadata(&*os(a)).map(|m| m.len()).unwrap_or(0);
+                    let sb = std::fs::symlink_metadata(&*os(b)).map(|m| m.len()).unwrap_or(0);
                     sa.cmp(&sb)
                 }
                 _ => {
                     // sort age: newest first; -age: oldest first.
-                    let ma = std::fs::metadata(&*os(a)).and_then(|m| m.modified()).ok();
-                    let mb = std::fs::metadata(&*os(b)).and_then(|m| m.modified()).ok();
+                    let ma = std::fs::symlink_metadata(&*os(a)).map(|m| (m.mtime(), m.mtime_nsec())).ok();
+                    let mb = std::fs::symlink_metadata(&*os(b)).map(|m| (m.mtime(), m.mtime_nsec())).ok();
                     mb.cmp(&ma)
                 }
             };
-            if desc { ord.reverse() } else { ord }
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| a.cmp(b))
         });
     }
     for (lo, hi) in takes {

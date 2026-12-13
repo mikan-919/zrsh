@@ -94,10 +94,15 @@ impl Shell {
 
     /// `name` is a zrsh array or associative array.
     pub(crate) fn is_array(&self, name: &str) -> bool {
-        self.local_arrays.iter().any(|f| f.contains_key(name))
-            || self.arrays.contains_key(name)
-            || self.local_assocs.iter().any(|f| f.contains_key(name))
-            || self.assocs.contains_key(name)
+        self.is_indexed_array(name) || self.is_assoc_array(name)
+    }
+
+    pub(crate) fn is_indexed_array(&self, name: &str) -> bool {
+        self.local_arrays.iter().any(|f| f.contains_key(name)) || self.arrays.contains_key(name)
+    }
+
+    pub(crate) fn is_assoc_array(&self, name: &str) -> bool {
+        self.local_assocs.iter().any(|f| f.contains_key(name)) || self.assocs.contains_key(name)
     }
 
 
