@@ -104,11 +104,11 @@ ls *(sort -size; take 5)
 
 | 区分 | 語彙 | 仕様・単位 |
 | --- | --- | --- |
-| **条件：種類** | `file` `dir` `link` `exec` `fifo` `socket` | ファイル種別（`exec` は実行可能通常ファイル） |
-| **条件：属性** | `empty` `readable` `writable` `owner: <名前>` | サイズ0（または空ディレクトリ）、権限、所有者 |
-| **条件：数値** | `size <op> <値><単位>`<br>`age <op> <値><単位>` | `<op>` は `<`, `<=`, `>`, `>=`, `=`。<br>**サイズ単位**：`B`、`KiB`/`MiB`/`GiB`/`TiB`（1024倍）、`KB`/`MB`/`GB`/`TB`（1000倍）。単位なしの `M` 等はエラー。<br>**時間単位**（最終更新からの経過時間）：`s`, `min`, `h`, `d`, `w`。曖昧な `m` や不定長の月・年はエラー |
-| **操作** | `dotfiles` | ドットファイルを対象に含める（`.` と `..` は除外） |
-| **操作** | `sort <キー>` | `age`（新しい順＝経過時間昇順）、`size`、`name`。先頭に `-` で降順（例：`sort -age` は古い順、`sort -size` は大きい順） |
+| **条件：種類** | `file` `dir` `link` `broken` `exec` `fifo` `socket` | ファイル種別（`broken` はリンク先が存在しないシンボリックリンク、`exec` は実行可能通常ファイル） |
+| **条件：属性** | `empty` `readable` `writable` `owner: <名前\|UID>` `group: <名前\|GID>` `symlink_target: <glob>`（別名 `target: <glob>`） | サイズ0（または空ディレクトリ）、実効権限（`access(2)`）、所有者・グループ、シンボリックリンク先のパターン一致 |
+| **条件：数値** | `size <op> <値><単位>`<br>`age <op> <値><単位>` | `<op>` は `<`, `<=`, `>`, `>=`, `=`, `!=`。<br>**サイズ単位**：`B`、`KiB`/`MiB`/`GiB`/`TiB`（1024倍）、`KB`/`MB`/`GB`/`TB`（1000倍）。単位なしの `M` 等はエラー。<br>**時間単位**（最終更新からのナノ秒精度経過時間）：`s`, `min`, `h`, `d`, `w`。曖昧な `m` や不定長の月・年はエラー |
+| **操作** | `dotfiles` | ドットファイルを対象に含める（`.` と `..` は常に除外） |
+| **操作** | `sort <キー>` | `age`（新しい順＝経過時間昇順）、`size`、`name`。先頭に `-` で降順（例：`sort -age` は古い順、`sort -size` は大きい順）。同値はパス名辞書順で決定論的に整列 |
 | **操作** | `take <N>` / `take <M>..<N>` | 1始まりで先頭 `N` 件または `M`〜`N` 番目を抽出 |
 | **操作** | `nomatch: empty` | 0件一致時にエラーではなく空リストを返す |
 
@@ -223,5 +223,5 @@ deploy()  { cp a b; ssh host run; }
 - [x] **コマンド置換内の失敗捕捉**：`catch` へ飛ばす（§7 に記載）。
 - [x] **`pipefail` と `SIGPIPE` (141)**：パイプライン内の最後以外の要素の `SIGPIPE` のみ例外扱いとする（§7 に記載）。
 - [x] **`{ ... }` 内の `set -u` のスコープ**：動的に波及させる（§7 に記載）。
-- [ ] **修飾子・メソッドの追加語彙の最終精査**：修飾子条件（`symlink_target`、時間・サイズ比較の細部等）や追加メソッドの要否。
-- [ ] **POSIX.1-2024 適合検証基盤の構築**：XCU（Shell Command Language / Built-in Utilities）をベースに、`dash` / `bash --posix` / `busybox` で挙動が割れるテストケースを集め、**Smoosh**、**Oils spec tests**、**yash-rs** 等を参照しながらテストスイートを構築する。リポジトリ内の比較用ケース（`tests/posix`）は作成済み。外部スイートは **Oils spec tests** を `tests/oils/fetch.sh` と `examples/oils_spec.rs` で実行する（初回: 通過 718、dash と同じ逸脱 133、失敗 770）。
+- [x] **修飾子・メソッドの追加語彙の最終精査**：グロブ修飾子に `broken`（リンク切れシンボリックリンク）、`symlink_target: <glob>`（別名 `target:`）、`group: <名前|GID>`、`!=` 比較、ナノ秒精度の `age` 比較および複数ディレクトリ階層ワイルドカード（`*/*.rs(file)`）対応を追加し確定（§4 に記載）。配列・連想配列メソッドは §5 の最小直交セットで固定。
+- [x] **POSIX.1-2024 適合検証基盤の構築**：XCU（Shell Command Language / Built-in Utilities）をベースに、`dash` / `bash --posix` / `busybox` で挙動が割れるテストケース（`tests/posix/cases/*.sh`、`posix2024.sh` を含む 21 スイート）と `tests/posix/compare.sh` を整備。外部スイートは **Oils spec tests** を `tests/oils/fetch.sh` と `examples/oils_spec.rs` で実行（初回: 通過 718 / dash と同じ逸脱 133 / 失敗 770 → 現在: 通過 1267 / dash と同じ逸脱 203 / 失敗 158、残りの大半は bash/YSH 固有構文）。

@@ -1,0 +1,12 @@
+bel=1 fs=1 hex=AB uni=C lit=\z
+pipefail1=1
+pipefail2=0
+hit-b
+hit-c
+read=alpha|beta|gamma
+ifs_count=1
+0111
+test_paren=ok
+arith=0,1,42,x=0
+p;q;
+status=0
