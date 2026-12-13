@@ -4,8 +4,10 @@
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn setsid() -> i32;
@@ -214,40 +216,196 @@ fn eof_with_stopped_jobs_warns_once() {
     assert_eq!(err.matches("停止中のジョブがあります").count(), 1, "{err}");
 }
 
+/// Interactive `zrsh` on a real terminal through util-linux `script`, with a
+/// background reader so inputs synchronize on prompts instead of fixed sleeps.
+struct Pty {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    out: Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+    pos: usize,
+}
+
+impl Pty {
+    fn spawn(cwd: Option<&Path>, histfile: &Path) -> Option<Self> {
+        let probe = Command::new("script")
+            .env_remove("SHELL")
+            .args(["-qec", "true", "/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !probe.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no util-linux script");
+            return None;
+        }
+        let mut cmd = Command::new("script");
+        cmd.args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
+            .env_remove("SHELL")
+            .env_remove("ENV")
+            .env_remove("PS1")
+            .env_remove("PS2")
+            .env_remove("MAIL")
+            .env_remove("MAILPATH")
+            .env("TERM", "xterm")
+            .env("HISTFILE", histfile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let out = Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
+        let out_bg = Arc::clone(&out);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => {
+                        let (lock, cvar) = &*out_bg;
+                        lock.lock().unwrap().1 = true;
+                        cvar.notify_all();
+                        break;
+                    }
+                    Ok(n) => {
+                        let (lock, cvar) = &*out_bg;
+                        lock.lock().unwrap().0.extend_from_slice(&buf[..n]);
+                        cvar.notify_all();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        let (lock, cvar) = &*out_bg;
+                        lock.lock().unwrap().1 = true;
+                        cvar.notify_all();
+                        break;
+                    }
+                }
+            }
+        });
+        let stderr = Some(std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let _ = stderr.read_to_end(&mut err);
+            err
+        }));
+        Some(Pty { child, stdin, out, stderr, pos: 0 })
+    }
+
+    fn send(&mut self, keys: &str) {
+        let stdin = self.stdin.as_mut().expect("pty stdin closed");
+        stdin.write_all(keys.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn wait_for(&mut self, needle: &str) {
+        let nb = needle.as_bytes();
+        if nb.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (lock, cvar) = &*self.out;
+        let mut state = lock.lock().unwrap();
+        loop {
+            if let Some(i) = state.0[self.pos..].windows(nb.len()).position(|w| w == nb) {
+                self.pos += i + nb.len();
+                return;
+            }
+            if state.1 {
+                let unread = String::from_utf8_lossy(&state.0[self.pos..]);
+                let full = String::from_utf8_lossy(&state.0);
+                panic!("EOF waiting for {needle:?}; unread={unread:?}; full={full:?}");
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let unread = String::from_utf8_lossy(&state.0[self.pos..]);
+                let full = String::from_utf8_lossy(&state.0);
+                panic!("timed out waiting for {needle:?}; unread={unread:?}; full={full:?}");
+            }
+            let (next, _) = cvar.wait_timeout(state, deadline - now).unwrap();
+            state = next;
+        }
+    }
+
+    /// Wait for the line editor's fresh prompt (`raw_on()` is active).
+    fn prompt(&mut self) {
+        self.wait_for("\x1b[7m%\x1b[0m");
+        self.wait_for("\r\x1b[2C");
+    }
+
+    fn finish(mut self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        {
+            let (lock, cvar) = &*self.out;
+            let mut state = lock.lock().unwrap();
+            while !state.1 {
+                let now = Instant::now();
+                if now >= deadline {
+                    let full = String::from_utf8_lossy(&state.0);
+                    panic!("timed out waiting for PTY exit; full={full:?}");
+                }
+                let (next, _) = cvar.wait_timeout(state, deadline - now).unwrap();
+                state = next;
+            }
+        }
+        self.stdin.take();
+        let _ = self.child.wait().unwrap();
+        if let Some(h) = self.stderr.take() {
+            let _ = h.join();
+        }
+        let state = self.out.0.lock().unwrap();
+        String::from_utf8_lossy(&state.0).into_owned()
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// A real terminal, through util-linux `script`; skipped without it.
 #[test]
 fn terminal_session() {
-    if Command::new("script").arg("--version").output().is_err() {
-        eprintln!("skipped: no `script`");
+    let Some(mut pty) = Pty::spawn(None, Path::new("")) else {
         return;
-    }
-    let cmd = format!("{} 2>&1", env!("CARGO_BIN_EXE_zrsh"));
-    let mut child = Command::new("script")
-        .args(["-qec", &cmd, "/dev/null"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut send = |text: &str, ms: u64| {
-        stdin.write_all(text.as_bytes()).unwrap();
-        pause(ms);
     };
-    send("", 300);
-    send("echo flags=$-\n", 200);
-    send("sleep 3 | cat\n", 400);
-    send("\x1a", 300); // Ctrl-Z: the job stops
-    send("echo st=$?\n", 200);
-    send("f() { sleep 1; echo fdone; }; f\n", 300);
-    send("\x1a", 1200); // refused: f runs in the shell
-    send("sleep 3\n", 300);
-    send("\x03", 300); // Ctrl-C kills the foreground job only
-    send("echo int=$?; kill %1\n", 300);
-    send("exit\n", 300);
-    drop(stdin);
-    let mut out = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-    child.wait().unwrap();
+    pty.prompt();
+    pty.send("echo flags=$-\r");
+    pty.wait_for("flags=ims\r\n");
+    pty.prompt();
+    pty.send("sleep 3 | cat\r");
+    pty.wait_for("\r\n");
+    pause(150);
+    pty.send("\x1a"); // Ctrl-Z: the job stops
+    pty.wait_for("[1] + Stopped                    sleep 3 | cat");
+    pty.prompt();
+    pty.send("echo st=$?\r");
+    pty.wait_for("st=148\r\n");
+    pty.prompt();
+    pty.send("f() { sleep 1; echo fdone; }; f\r");
+    pty.wait_for("\r\n");
+    pause(150);
+    pty.send("\x1a"); // refused: f runs in the shell
+    pty.wait_for("中断できません");
+    pty.wait_for("fdone\r\n");
+    pty.prompt();
+    pty.send("sleep 3\r");
+    pty.wait_for("\r\n");
+    pause(150);
+    pty.send("\x03"); // Ctrl-C kills the foreground job only
+    pty.prompt();
+    pty.send("echo int=$?; kill %1\r");
+    pty.wait_for("int=130\r\n");
+    pty.prompt();
+    pty.send("exit\r");
+    let out = pty.finish();
     for want in ["flags=ims", "[1] + Stopped                    sleep 3 | cat", "st=148", "中断できません", "fdone", "int=130"] {
         assert!(out.contains(want), "missing {want:?} in {out:?}");
     }
@@ -258,37 +416,28 @@ fn terminal_session() {
 /// completion and an up-arrow history recall.
 #[test]
 fn line_editor_on_a_pty() {
-    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if !probe.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: no util-linux script");
-        return;
-    }
     let dir = std::env::temp_dir().join(format!("zrsh-pty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("uniquefile_abc"), "").unwrap();
     let hist = dir.join("hist");
-    let mut child = Command::new("script")
-        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
-        .current_dir(&dir)
-        .env_remove("SHELL")
-        .env("TERM", "xterm")
-        .env("HISTFILE", &hist)
-        .env_remove("ENV")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
+    let Some(mut pty) = Pty::spawn(Some(&dir), &hist) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    pty.prompt();
     // Left inserts before `z`, End goes back to the end, Tab completes the file.
-    for keys in ["echo xz\x1b[Dy\x1b[F uniq\t\r", "\x1b[A\r", "echo $PWD >/dev/null\r", "exit\r"] {
-        pause(400);
-        stdin.write_all(keys.as_bytes()).unwrap();
-    }
-    pause(400);
-    drop(stdin);
-    let (_, out, _) = finish(child);
+    pty.send("echo xz\x1b[Dy\x1b[F uniq\t\r");
+    pty.wait_for("xyz uniquefile_abc\r\n");
+    pty.prompt();
+    pty.send("\x1b[A\r");
+    pty.wait_for("xyz uniquefile_abc\r\n");
+    pty.prompt();
+    pty.send("echo $PWD >/dev/null\r");
+    pty.wait_for("警告: echo");
+    pty.prompt();
+    pty.send("exit\r");
+    let out = pty.finish();
     assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 2, "{out:?}");
     assert!(out.contains("警告: echo"), "{out:?}");
     let saved = std::fs::read_to_string(&hist).unwrap();
@@ -300,30 +449,24 @@ fn line_editor_on_a_pty() {
 /// which is drawn again and still runs as typed.
 #[test]
 fn notify_at_the_prompt_on_a_pty() {
-    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if !probe.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: no util-linux script");
+    let Some(mut pty) = Pty::spawn(None, Path::new("")) else {
         return;
-    }
-    let mut child = Command::new("script")
-        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
-        .env("TERM", "xterm")
-        .env("HISTFILE", "")
-        .env_remove("ENV")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // The job ends about 0.6 s after `echo hel` is typed and 0.6 s before `lo`.
-    for (keys, ms) in [("set -b\r", 400), ("sleep 1 &\r", 400), ("echo hel", 400), ("lo\r", 1200), ("exit\r", 400)] {
-        pause(ms);
-        stdin.write_all(keys.as_bytes()).unwrap();
-    }
-    pause(400);
-    drop(stdin);
-    let (_, out, _) = finish(child);
+    };
+    pty.prompt();
+    pty.send("set -b\r");
+    pty.prompt();
+    pty.send("sleep 1 &\r");
+    pty.wait_for("[1] ");
+    pty.prompt();
+    pty.send("echo hel");
+    pty.wait_for("hel");
+    pty.wait_for("Done");
+    pty.wait_for("hel");
+    pty.send("lo\r");
+    pty.wait_for("hello\r\n");
+    pty.prompt();
+    pty.send("exit\r");
+    let out = pty.finish();
     let done = out.find("Done").unwrap_or_else(|| panic!("{out:?}"));
     assert!(out[..done].contains("hel") && out[done..].contains("hel") && out[done..].contains("hello\r\n"), "{out:?}");
 }
@@ -332,32 +475,27 @@ fn notify_at_the_prompt_on_a_pty() {
 /// with `k`, and `v` editing the line with `vi` (a function here).
 #[test]
 fn vi_mode_on_a_pty() {
-    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if !probe.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: no util-linux script");
-        return;
-    }
     let hist = std::env::temp_dir().join(format!("zrsh-pty-vi-{}", std::process::id()));
     let _ = std::fs::remove_file(&hist);
-    let mut child = Command::new("script")
-        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
-        .env("TERM", "xterm")
-        .env("HISTFILE", &hist)
-        .env_remove("ENV")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let keys = ["set -o vi\r", "echo hello\x1b0wcwbye\x1b\r", "\x1bkA!\r", "vi() { sed -i s/bye/VI/ \"$1\"; }\r", "echo bye\x1bv", "exit\r"];
-    for k in keys {
-        pause(400);
-        stdin.write_all(k.as_bytes()).unwrap();
-    }
-    pause(400);
-    drop(stdin);
-    let (_, out, _) = finish(child);
+    let Some(mut pty) = Pty::spawn(None, &hist) else {
+        return;
+    };
+    pty.prompt();
+    pty.send("set -o vi\r");
+    pty.prompt();
+    pty.send("echo hello\x1b0wcwbye\x1b\r");
+    pty.wait_for("\r\nbye\r\n");
+    pty.prompt();
+    pty.send("\x1bkA!\r");
+    pty.wait_for("\r\nbye!\r\n");
+    pty.prompt();
+    pty.send("vi() { sed -i s/bye/VI/ \"$1\"; }\r");
+    pty.prompt();
+    pty.send("echo bye\x1bv");
+    pty.wait_for("echo VI\r\nVI\r\n");
+    pty.prompt();
+    pty.send("exit\r");
+    let out = pty.finish();
     for want in ["\r\nbye\r\n", "\r\nbye!\r\n", "echo VI\r\nVI\r\n"] {
         assert!(out.contains(want), "missing {want:?} in {out:?}");
     }
@@ -370,31 +508,24 @@ fn vi_mode_on_a_pty() {
 /// function definitions out of the history file.
 #[test]
 fn ignoreeof_and_nolog_on_a_pty() {
-    let probe = Command::new("script").args(["-qec", "true", "/dev/null"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if !probe.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: no util-linux script");
-        return;
-    }
     let hist = std::env::temp_dir().join(format!("zrsh-pty-nolog-{}", std::process::id()));
     let _ = std::fs::remove_file(&hist);
-    let mut child = Command::new("script")
-        .args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
-        .env("TERM", "xterm")
-        .env("HISTFILE", &hist)
-        .env_remove("ENV")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    for keys in ["set -o ignoreeof -o nolog\r", "\x04", "f() { echo fn; }\r", "f\r", "exit\r"] {
-        pause(400);
-        stdin.write_all(keys.as_bytes()).unwrap();
-    }
-    pause(400);
-    drop(stdin);
-    let (_, out, _) = finish(child);
+    let Some(mut pty) = Pty::spawn(None, &hist) else {
+        return;
+    };
+    pty.prompt();
+    pty.send("set -o ignoreeof -o nolog\r");
+    pty.prompt();
+    pty.send("\x04");
+    pty.wait_for("exit を使って");
+    pty.prompt();
+    pty.send("f() { echo fn; }\r");
+    pty.prompt();
+    pty.send("f\r");
+    pty.wait_for("fn\r\n");
+    pty.prompt();
+    pty.send("exit\r");
+    let out = pty.finish();
     assert!(out.contains("exit を使って"), "{out:?}");
     assert!(out.contains("fn\r\n"), "{out:?}");
     let saved = std::fs::read_to_string(&hist).unwrap();
