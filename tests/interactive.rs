@@ -264,12 +264,14 @@ fn eof_with_stopped_jobs_warns_once() {
     assert_eq!(err.matches("停止中のジョブがあります").count(), 1, "{err}");
 }
 
+type PtyBuf = Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>;
+
 /// Interactive `zrsh` on a real terminal through util-linux `script`, with a
 /// background reader so inputs synchronize on prompts instead of fixed sleeps.
 struct Pty {
     child: Child,
     stdin: Option<ChildStdin>,
-    out: Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>,
+    out: PtyBuf,
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
     pos: usize,
 }
@@ -652,3 +654,18 @@ fn fc_lists_reruns_and_edits_history() {
     assert_eq!(status, 1);
     assert!(err.contains("no command history"), "{err}");
 }
+
+#[test]
+fn precmd_and_preexec_hooks_preserve_status() {
+    let input = "precmd() { echo \"precmd:$?\"; false; }\n\
+                 preexec() { echo \"preexec:$1\"; false; }\n\
+                 (exit 7)\n\
+                 echo \"after:$?\"\n";
+    let (status, out, err) = run(&["-i"], input);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out,
+        "precmd:0\nprecmd:0\npreexec:(exit 7)\nprecmd:7\npreexec:echo \"after:$?\"\nafter:7\nprecmd:0\n"
+    );
+}
+

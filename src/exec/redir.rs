@@ -113,7 +113,7 @@ pub(super) fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
 pub(super) fn bytes_file(data: &RefCell<Cursor<Vec<u8>>>) -> Result<File, String> {
     let mut rest = Vec::new();
     let _ = data.borrow_mut().read_to_end(&mut rest);
-    let fd = unsafe { memfd_create(b"zrsh-stdin\0".as_ptr(), MFD_CLOEXEC) };
+    let fd = unsafe { memfd_create(c"zrsh-stdin".as_ptr().cast(), MFD_CLOEXEC) };
     if fd < 0 {
         return Err(format!("memfd_create: {}", io::Error::last_os_error()));
     }

@@ -209,7 +209,7 @@ impl Shell {
                         self.profile.expansions += 1;
                         return Ok(());
                     }
-                    if !v.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '*' | '?' | '[')) && self.ifs_is_default() {
+                    if !v.contains([' ', '\t', '\n', '*', '?', '[']) && self.ifs_is_default() {
                         out.push(v.to_string());
                         self.profile.expansions += 1;
                         return Ok(());
@@ -385,7 +385,7 @@ impl Shell {
                 match self.var(name) {
                     Some(v) if dq || scalar => return Ok(vec![v]),
                     Some(v) if v.is_empty() => return Ok(Vec::new()),
-                    Some(v) if !v.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '*' | '?' | '[')) && self.ifs_is_default() => {
+                    Some(v) if !v.contains([' ', '\t', '\n', '*', '?', '[']) && self.ifs_is_default() => {
                         return Ok(vec![v]);
                     }
                     None if !self.opts.nounset => return Ok(if dq || scalar { vec![String::new()] } else { Vec::new() }),
@@ -682,7 +682,7 @@ impl Shell {
             Some(l) => l.value.as_deref(),
             None => self.globals.get("IFS").map(String::as_str),
         }
-        .map_or(true, |i| i == " \t\n")
+        .is_none_or(|i| i == " \t\n")
     }
 
 

@@ -1202,8 +1202,8 @@ pub(crate) fn complete(shell: &mut Shell, paths: &PathCache, buf: &[char], pos: 
     let home = shell.var("HOME").unwrap_or_default();
     let (shown_dir, real_dir) = if let Some(rest) = dir.strip_prefix("~/") {
         (format!("~/{}", quote(rest)), format!("{}/{}", home, rest))
-    } else if dir.starts_with('~') {
-        if let Some((user, rest)) = dir[1..].split_once('/') {
+    } else if let Some(stripped) = dir.strip_prefix('~') {
+        if let Some((user, rest)) = stripped.split_once('/') {
             let uhome = passwd_home(user).unwrap_or_default();
             (format!("~{}/{}", user, quote(rest)), format!("{}/{}", uhome, rest))
         } else {
@@ -2516,6 +2516,7 @@ impl Editor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_widget(
         &mut self,
         shell: &mut Shell,
@@ -3308,9 +3309,7 @@ impl Editor {
                         Key::Char(ch) => pat.push(ch),
                         Key::Tab => pat.push('\t'),
                         k if k == Key::Backspace || self.is_cc(&k, VERASE, 0x7f) => {
-                            if pat.pop().is_none() {
-                                return None; // erased the `/`: no search
-                            }
+                            pat.pop()?;
                         }
                         k if self.is_cc(&k, VINTR, 0x03) => return self.vi_key(shell, v, k, prompt),
                         Key::Esc | Key::Eof => return None,

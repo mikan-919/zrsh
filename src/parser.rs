@@ -274,10 +274,12 @@ pub fn needs_more(src: &str, aliases: &HashMap<String, String>) -> bool {
     }
 }
 
+type ScanOutput = (Vec<Tok>, Vec<u32>, bool, Vec<(usize, usize)>);
+
 /// `token_lines`, plus whether the input ended inside a construct
 /// (here-document, substitution, `$'...'`, `\`-newline) and the char
 /// range each token came from.
-fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, usize)>) {
+fn scan(src: &str, first_line: u32) -> ScanOutput {
     let mut open = false;
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
@@ -598,7 +600,7 @@ fn scan(src: &str, first_line: u32) -> (Vec<Tok>, Vec<u32>, bool, Vec<(usize, us
         }
         let quote_count = raw.chars().filter(|c| *c == '"' || *c == '\'').count();
         let q = if chars[start] == '"' { '"' } else { '\'' };
-        let ends_with_quote = full_start && raw.chars().last() == Some(q);
+        let ends_with_quote = full_start && raw.ends_with(q);
         let kind = if full_start && quote_count == 2 && !mixed && ends_with_quote {
             match chars[start] {
                 '"' => QuoteKind::Double,

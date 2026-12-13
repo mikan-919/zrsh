@@ -463,6 +463,7 @@ impl Shell {
                 (true, true) => {
                     self.notify_jobs();
                     self.check_mail();
+                    self.run_hook("precmd", &[], &io);
                     Some(self.prompt("PS1"))
                 }
                 (true, false) => Some(self.prompt("PS2")),
@@ -516,6 +517,10 @@ impl Shell {
                     eprintln!("zrsh: 警告: {}", w);
                 }
             }
+            if interactive && !buf.trim().is_empty() {
+                let cmd_line = buf.trim_end_matches('\n').to_string();
+                self.run_hook("preexec", &[cmd_line], &io);
+            }
             let flow = self.run_source(&buf, first_line, &io, &mut ctx);
             first_line += buf.matches('\n').count() as u32;
             buf.clear();
@@ -532,6 +537,37 @@ impl Shell {
             unsafe { tcsetpgrp(self.tty_fd, saved_pgrp) };
         }
         self.run_exit_trap(status, &io)
+    }
+
+    /// Invoke an optional interactive hook function (`precmd` or `preexec`)
+    /// when defined, preserving `$?`, `"$@"`, and `xtrace`/`errexit` flags.
+    fn run_hook(&mut self, name: &str, args: &[String], io: &Io) {
+        let Some(body) = self.functions.get(name).cloned() else {
+            return;
+        };
+        let saved_status = self.status;
+        let saved_xtrace = self.opts.xtrace;
+        let saved_errexit = self.opts.errexit;
+        let saved_strict = self.strict;
+        let saved_last_subst = self.last_subst_status;
+        let saved_subst_fail = self.subst_failure.clone();
+        let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
+
+        self.opts.xtrace = false;
+        self.opts.errexit = false;
+        self.strict = false;
+        self.push_local_frame();
+        let mut hook_ctx = ExecCtx { suppress_errexit: true, in_function: true };
+        let _ = self.exec_list(&body, io, &mut hook_ctx);
+        self.pop_locals();
+
+        self.positional = saved_positional;
+        self.status = saved_status;
+        self.opts.xtrace = saved_xtrace;
+        self.opts.errexit = saved_errexit;
+        self.strict = saved_strict;
+        self.last_subst_status = saved_last_subst;
+        self.subst_failure = saved_subst_fail;
     }
 
 
@@ -1385,11 +1421,11 @@ impl Shell {
         let mut saved: Vec<(String, Option<String>)> = Vec::new();
         let sequential = raw_assignments.len() > 1;
         for (k, v, quoted) in raw_assignments {
-            match self.expand_assignment(&v, quoted, &cmd_io) {
+            match self.expand_assignment(&v, quoted, cmd_io) {
                 // POSIX 2.9.1: a variable assignment error; the command does
                 // not run (`ro=1 cmd`).
                 Ok(_) if self.readonly.contains(&k) => {
-                    return Prepared { flow: self.expansion_failed(&format!("{}: is read only", k), &cmd_io), child: None };
+                    return Prepared { flow: self.expansion_failed(&format!("{}: is read only", k), cmd_io), child: None };
                 }
                 Ok(value) => {
                     if sequential {
@@ -1398,7 +1434,7 @@ impl Shell {
                     }
                     assignments.push((k, value));
                 }
-                Err(e) => return Prepared { flow: self.expansion_failed(&e, &cmd_io), child: None },
+                Err(e) => return Prepared { flow: self.expansion_failed(&e, cmd_io), child: None },
             }
         }
         if self.opts.xtrace && !(words.is_empty() && assignments.is_empty()) {
@@ -1447,7 +1483,7 @@ impl Shell {
             self.push_local_frame();
             let saved = ctx.in_function;
             ctx.in_function = true;
-            let flow = self.exec_list(&body, &cmd_io, ctx);
+            let flow = self.exec_list(&body, cmd_io, ctx);
             ctx.in_function = saved;
             self.pop_locals();
             if !assignments.is_empty() {
@@ -1491,11 +1527,11 @@ impl Shell {
                 }
             }
             if bad {
-                self.error("command: invalid option", &cmd_io);
+                self.error("command: invalid option", cmd_io);
                 return Prepared::normal(2);
             }
             if query || j >= words.len() {
-                let flow = self.builtin_with("command", &words[first..], assignments, false, &cmd_io);
+                let flow = self.builtin_with("command", &words[first..], assignments, false, cmd_io);
                 return Prepared { flow, child: None };
             }
             let mut target_words = vec![words[j].clone()];
@@ -1504,7 +1540,7 @@ impl Shell {
                 // POSIX: through `command` a special builtin loses its special
                 // properties: assignments last for the command only, and an
                 // error does not end the shell.
-                let mut flow = self.builtin_with(&target_words[0], &target_words[1..], assignments, false, &cmd_io);
+                let mut flow = self.builtin_with(&target_words[0], &target_words[1..], assignments, false, cmd_io);
                 if flow.kind == FlowKind::Exit && self.error_exit {
                     self.error_exit = false;
                     flow = Flow::normal(flow.status);
@@ -1512,28 +1548,28 @@ impl Shell {
                 }
                 return Prepared { flow, child: None };
             }
-            return match self.spawn_external(&target_words, &assignments, &cmd_io, default_path) {
+            return match self.spawn_external(&target_words, &assignments, cmd_io, default_path) {
                 Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
                 Err((e, status)) => {
-                    self.error(&e, &cmd_io);
+                    self.error(&e, cmd_io);
                     Prepared::normal(status)
                 }
             };
         }
         if name == "exec" {
-            return Prepared { flow: self.exec_builtin(args, &assignments, &cmd.redirects, &cmd_io), child: None };
+            return Prepared { flow: self.exec_builtin(args, &assignments, &cmd.redirects, cmd_io), child: None };
         }
-        if is_builtin(&name) {
+        if is_builtin(name) {
             // Assignments before special builtins and `local` persist (spec §2);
             // before regular builtins they last for the command only.
-            let keep = is_special_builtin(&name) || name == "local";
-            let flow = self.builtin_with(&name, args, assignments, keep, &cmd_io);
+            let keep = is_special_builtin(name) || name == "local";
+            let flow = self.builtin_with(name, args, assignments, keep, cmd_io);
             return Prepared { flow, child: None };
         }
-        match self.spawn_external(&words, &assignments, &cmd_io, false) {
+        match self.spawn_external(words, &assignments, cmd_io, false) {
             Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
             Err((e, status)) => {
-                self.error(&e, &cmd_io);
+                self.error(&e, cmd_io);
                 Prepared::normal(status)
             }
         }
@@ -1766,7 +1802,7 @@ impl Shell {
                                     continue;
                                 }
                                 if !ifs_default
-                                    || v.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '*' | '?' | '['))
+                                    || v.contains([' ', '\t', '\n', '*', '?', '['])
                                 {
                                     return None;
                                 }

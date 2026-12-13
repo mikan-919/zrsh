@@ -138,7 +138,7 @@ impl Shell {
     /// the visible value and attributes (as dash does; unset stays unset).
     /// Outside a function it is the global.
     pub(super) fn make_local(&mut self, name: &str) {
-        if self.locals.last().map_or(true, |f| f.contains_key(name)) {
+        if self.locals.last().is_none_or(|f| f.contains_key(name)) {
             return;
         }
         let local = Local {

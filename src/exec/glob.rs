@@ -492,7 +492,7 @@ pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, St
     let segments: Vec<&str> = mods.split(';').collect();
     let is_op_word = |w: &str| matches!(w, "dotfiles" | "sort" | "take" | "nomatch" | "nomatch:") || w.starts_with("nomatch:");
     let (cond_src, op_srcs): (&str, &[&str]) = if segments.first().is_some_and(|s| {
-        s.trim().split_whitespace().next().is_some_and(is_op_word)
+        s.split_whitespace().next().is_some_and(is_op_word)
     }) {
         ("", &segments)
     } else if segments.is_empty() || segments[0].trim().is_empty() {

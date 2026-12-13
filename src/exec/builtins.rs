@@ -227,11 +227,10 @@ impl Shell {
         // Close any fd > 2 that was moved-and-closed (e.g. `exec 6>&5-`).
         let mut closed_extra = Vec::new();
         for &(k, ref f) in &cmd_io.extra {
-            if k > 2 && f.is_none() && cmd_io.extra.iter().rev().find(|(ek, _)| *ek == k).is_some_and(|(_, ef)| ef.is_none()) {
-                if !closed_extra.contains(&k) {
+            if k > 2 && f.is_none() && cmd_io.extra.iter().rev().find(|(ek, _)| *ek == k).is_some_and(|(_, ef)| ef.is_none())
+                && !closed_extra.contains(&k) {
                     closed_extra.push(k);
                 }
-            }
         }
         for k in closed_extra {
             self.save_fd(k as i32);
