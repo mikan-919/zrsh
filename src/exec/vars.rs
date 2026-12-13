@@ -1,22 +1,51 @@
 use super::*;
 
 impl Shell {
-    /// Zero-copy borrow of a scalar variable (`None` for unset or computed `LINENO`).
+    /// Innermost local frame index (`0..self.locals.len()`) that declared `name`.
+    #[inline]
+    pub(super) fn innermost_local_frame(&self, name: &str) -> Option<usize> {
+        (0..self.locals.len()).rev().find(|&d| self.locals[d].contains_key(name))
+    }
+
+    pub(super) fn push_local_frame(&mut self) {
+        self.locals.push(HashMap::default());
+        self.local_arrays.push(HashMap::default());
+        self.local_assocs.push(HashMap::default());
+    }
+
+    /// Zero-copy borrow of a scalar variable (`None` for unset, array/assoc, or computed `LINENO`).
     pub(super) fn var_str(&self, name: &str) -> Option<&str> {
-        for frame in self.locals.iter().rev() {
-            if let Some(l) = frame.get(name) {
-                return l.value.as_deref();
+        if !self.locals.is_empty() {
+            if let Some(d) = self.innermost_local_frame(name) {
+                if self.local_arrays[d].contains_key(name) || self.local_assocs[d].contains_key(name) {
+                    return None;
+                }
+                return self.locals[d].get(name).and_then(|l| l.value.as_deref());
             }
+        }
+        if !self.arrays.is_empty() && self.arrays.contains_key(name) {
+            return None;
+        }
+        if !self.assocs.is_empty() && self.assocs.contains_key(name) {
+            return None;
         }
         self.globals.get(name).map(String::as_str)
     }
 
 
     pub fn var(&self, name: &str) -> Option<String> {
-        for frame in self.locals.iter().rev() {
-            if let Some(l) = frame.get(name) {
-                return l.value.clone();
+        if !self.locals.is_empty() {
+            if let Some(d) = self.innermost_local_frame(name) {
+                if self.local_arrays[d].contains_key(name) || self.local_assocs[d].contains_key(name) {
+                    return None;
+                }
+                return self.locals[d].get(name).and_then(|l| l.value.clone());
             }
+        }
+        if (!self.arrays.is_empty() && self.arrays.contains_key(name))
+            || (!self.assocs.is_empty() && self.assocs.contains_key(name))
+        {
+            return None;
         }
         // `$LINENO` is computed unless the script assigned it.
         self.globals.get(name).cloned().or_else(|| (name == "LINENO").then(|| self.lineno.to_string()))
@@ -33,13 +62,17 @@ impl Shell {
             self.exported.insert(name.to_string());
         }
         if !self.locals.is_empty() {
-            if let Some(l) = self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
-                match &mut l.value {
-                    Some(slot) => {
-                        slot.clear();
-                        slot.push_str(value);
+            if let Some(d) = self.innermost_local_frame(name) {
+                self.local_arrays[d].remove(name);
+                self.local_assocs[d].remove(name);
+                if let Some(l) = self.locals[d].get_mut(name) {
+                    match &mut l.value {
+                        Some(slot) => {
+                            slot.clear();
+                            slot.push_str(value);
+                        }
+                        None => l.value = Some(value.to_string()),
                     }
-                    None => l.value = Some(value.to_string()),
                 }
                 return;
             }
@@ -49,10 +82,10 @@ impl Shell {
             slot.push_str(value);
             return;
         }
-        if !self.arrays.is_empty() && !self.local_arrays.iter().any(|f| f.contains_key(name)) {
+        if !self.arrays.is_empty() {
             self.arrays.remove(name);
         }
-        if !self.assocs.is_empty() && !self.local_assocs.iter().any(|f| f.contains_key(name)) {
+        if !self.assocs.is_empty() {
             self.assocs.remove(name);
         }
         self.globals.insert(name.to_string(), value.to_string());
@@ -71,8 +104,12 @@ impl Shell {
             self.exported.insert(name.to_string());
         }
         if !self.locals.is_empty() {
-            if let Some(l) = self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
-                l.value = Some(value.into());
+            if let Some(d) = self.innermost_local_frame(name) {
+                self.local_arrays[d].remove(name);
+                self.local_assocs[d].remove(name);
+                if let Some(l) = self.locals[d].get_mut(name) {
+                    l.value = Some(value.into());
+                }
                 return;
             }
         }
@@ -80,10 +117,10 @@ impl Shell {
             *slot = value.into();
             return;
         }
-        if !self.arrays.is_empty() && !self.local_arrays.iter().any(|f| f.contains_key(name)) {
+        if !self.arrays.is_empty() {
             self.arrays.remove(name);
         }
-        if !self.assocs.is_empty() && !self.local_assocs.iter().any(|f| f.contains_key(name)) {
+        if !self.assocs.is_empty() {
             self.assocs.remove(name);
         }
         self.globals.insert(name.to_string(), value.into());
@@ -115,6 +152,8 @@ impl Shell {
 
     /// Leave a function frame: outer variables get their attributes back.
     pub(super) fn pop_locals(&mut self) {
+        self.local_arrays.pop();
+        self.local_assocs.pop();
         for (k, l) in self.locals.pop().unwrap_or_default() {
             for (set, on) in [(&mut self.exported, l.exported), (&mut self.readonly, l.readonly)] {
                 if on {
@@ -129,12 +168,25 @@ impl Shell {
 
     pub(super) fn make_local_array(&mut self, name: &str, assoc: bool) {
         self.make_local(name);
+        if let Some(frame) = self.locals.last_mut() {
+            if let Some(l) = frame.get_mut(name) {
+                l.value = None;
+            }
+        }
         if assoc {
+            if let Some(frame) = self.local_arrays.last_mut() {
+                frame.remove(name);
+            }
             if let Some(frame) = self.local_assocs.last_mut() {
                 frame.entry(name.to_string()).or_default();
             }
-        } else if let Some(frame) = self.local_arrays.last_mut() {
-            frame.entry(name.to_string()).or_default();
+        } else {
+            if let Some(frame) = self.local_assocs.last_mut() {
+                frame.remove(name);
+            }
+            if let Some(frame) = self.local_arrays.last_mut() {
+                frame.entry(name.to_string()).or_default();
+            }
         }
     }
 
@@ -145,19 +197,23 @@ impl Shell {
     }
 
     pub(crate) fn is_indexed_array(&self, name: &str) -> bool {
-        self.local_arrays.iter().any(|f| f.contains_key(name)) || self.arrays.contains_key(name)
+        if let Some(d) = self.innermost_local_frame(name) {
+            return self.local_arrays[d].contains_key(name);
+        }
+        self.arrays.contains_key(name)
     }
 
     pub(crate) fn is_assoc_array(&self, name: &str) -> bool {
-        self.local_assocs.iter().any(|f| f.contains_key(name)) || self.assocs.contains_key(name)
+        if let Some(d) = self.innermost_local_frame(name) {
+            return self.local_assocs[d].contains_key(name);
+        }
+        self.assocs.contains_key(name)
     }
 
 
     pub(super) fn array_values(&self, name: &str) -> Option<Vec<String>> {
-        for frame in self.local_arrays.iter().rev() {
-            if let Some(v) = frame.get(name) {
-                return Some(v.clone());
-            }
+        if let Some(d) = self.innermost_local_frame(name) {
+            return self.local_arrays[d].get(name).cloned();
         }
         self.arrays.get(name).cloned()
     }
@@ -168,28 +224,23 @@ impl Shell {
             self.pending_error = Some(format!("{}: is read only", name));
             return;
         }
-        match self.local_arrays.iter_mut().rev().find(|f| f.contains_key(name)) {
-            Some(frame) => {
-                frame.insert(name.to_string(), values);
+        if let Some(d) = self.innermost_local_frame(name) {
+            if let Some(l) = self.locals[d].get_mut(name) {
+                l.value = None;
             }
-            None => {
-                if !self.locals.iter().any(|f| f.contains_key(name)) {
-                    self.globals.remove(name);
-                }
-                if !self.local_assocs.iter().any(|f| f.contains_key(name)) {
-                    self.assocs.remove(name);
-                }
-                self.arrays.insert(name.to_string(), values);
-            }
+            self.local_assocs[d].remove(name);
+            self.local_arrays[d].insert(name.to_string(), values);
+        } else {
+            self.globals.remove(name);
+            self.assocs.remove(name);
+            self.arrays.insert(name.to_string(), values);
         }
     }
 
 
     pub(super) fn assoc_entries(&self, name: &str) -> Option<Vec<(String, String)>> {
-        for frame in self.local_assocs.iter().rev() {
-            if let Some(v) = frame.get(name) {
-                return Some(v.clone());
-            }
+        if let Some(d) = self.innermost_local_frame(name) {
+            return self.local_assocs[d].get(name).cloned();
         }
         self.assocs.get(name).cloned()
     }
@@ -200,19 +251,16 @@ impl Shell {
             self.pending_error = Some(format!("{}: is read only", name));
             return;
         }
-        match self.local_assocs.iter_mut().rev().find(|f| f.contains_key(name)) {
-            Some(frame) => {
-                frame.insert(name.to_string(), entries);
+        if let Some(d) = self.innermost_local_frame(name) {
+            if let Some(l) = self.locals[d].get_mut(name) {
+                l.value = None;
             }
-            None => {
-                if !self.locals.iter().any(|f| f.contains_key(name)) {
-                    self.globals.remove(name);
-                }
-                if !self.local_arrays.iter().any(|f| f.contains_key(name)) {
-                    self.arrays.remove(name);
-                }
-                self.assocs.insert(name.to_string(), entries);
-            }
+            self.local_arrays[d].remove(name);
+            self.local_assocs[d].insert(name.to_string(), entries);
+        } else {
+            self.globals.remove(name);
+            self.arrays.remove(name);
+            self.assocs.insert(name.to_string(), entries);
         }
     }
 

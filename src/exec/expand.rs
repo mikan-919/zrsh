@@ -926,7 +926,13 @@ impl Shell {
                 0 => Some(self.script.clone()),
                 i => self.positional.get(i - 1).cloned(),
             },
-            n => self.var(n).or_else(|| self.array_values(n).map(|v| v.join(" "))),
+            n => self
+                .var(n)
+                .or_else(|| self.array_values(n).map(|v| v.join(" ")))
+                .or_else(|| {
+                    self.assoc_entries(n)
+                        .map(|e| e.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join(" "))
+                }),
         }
     }
 

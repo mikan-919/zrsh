@@ -457,6 +457,22 @@ impl Shell {
                     keys.sort();
                     let mut out = String::new();
                     for k in keys {
+                        if name == "readonly" {
+                            if let Some(vals) = self.array_values(k) {
+                                let body = vals.iter().map(|v| quote_value(v)).collect::<Vec<_>>().join(" ");
+                                out.push_str(&format!("readonly {}=({})\n", k, body));
+                                continue;
+                            }
+                            if let Some(entries) = self.assoc_entries(k) {
+                                let body = entries
+                                    .iter()
+                                    .map(|(ek, ev)| format!("[{}]={}", quote_value(ek), quote_value(ev)))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                out.push_str(&format!("readonly {}=({})\n", k, body));
+                                continue;
+                            }
+                        }
                         match self.var(k) {
                             Some(v) => out.push_str(&format!("{} {}={}\n", name, k, quote_value(&v))),
                             None => out.push_str(&format!("{} {}\n", name, k)),
@@ -544,27 +560,21 @@ impl Shell {
                     }
                     // Remove the innermost binding only (dynamic scope): the
                     // outer variable shows again, with its attributes.
-                    match self.locals.iter_mut().rev().find_map(|f| f.remove(a)) {
-                        Some(l) if l.exported => {
-                            self.exported.insert(a.clone());
+                    if let Some(d) = self.innermost_local_frame(a) {
+                        if let Some(l) = self.locals[d].remove(a) {
+                            if l.exported {
+                                self.exported.insert(a.clone());
+                            } else {
+                                self.exported.remove(a);
+                            }
                         }
-                        Some(_) => {
-                            self.exported.remove(a);
-                        }
-                        None => {
-                            self.globals.remove(a);
-                            self.exported.remove(a);
-                        }
-                    }
-                    if let Some(frame) = self.local_arrays.iter_mut().rev().find(|f| f.contains_key(a)) {
-                        frame.remove(a);
+                        self.local_arrays[d].remove(a);
+                        self.local_assocs[d].remove(a);
                     } else {
+                        self.globals.remove(a);
                         self.arrays.remove(a);
-                    }
-                    if let Some(frame) = self.local_assocs.iter_mut().rev().find(|f| f.contains_key(a)) {
-                        frame.remove(a);
-                    } else {
                         self.assocs.remove(a);
+                        self.exported.remove(a);
                     }
                 }
                 Flow::normal(0)
@@ -1333,12 +1343,34 @@ impl Shell {
     /// after `--`) become the positional parameters.
     pub(super) fn builtin_set(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
-            // Visible values (locals included); only valid names, so the
-            // output reads back through eval.
-            let mut names: Vec<&String> = self.globals.keys().chain(self.locals.iter().flat_map(|f| f.keys())).filter(|k| valid_name(k)).collect();
+            // Visible values (locals and arrays included); only valid names, so
+            // the output reads back through eval.
+            let mut names: Vec<&String> = self
+                .globals
+                .keys()
+                .chain(self.arrays.keys())
+                .chain(self.assocs.keys())
+                .chain(self.locals.iter().flat_map(|f| f.keys()))
+                .filter(|k| valid_name(k))
+                .collect();
             names.sort();
             names.dedup();
-            let out: String = names.iter().filter_map(|k| Some(format!("{}={}\n", k, quote_value(&self.var(k)?)))).collect();
+            let mut out = String::new();
+            for k in names {
+                if let Some(vals) = self.array_values(k) {
+                    let body = vals.iter().map(|v| quote_value(v)).collect::<Vec<_>>().join(" ");
+                    out.push_str(&format!("{}=({})\n", k, body));
+                } else if let Some(entries) = self.assoc_entries(k) {
+                    let body = entries
+                        .iter()
+                        .map(|(ek, ev)| format!("[{}]={}", quote_value(ek), quote_value(ev)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    out.push_str(&format!("{}=({})\n", k, body));
+                } else if let Some(v) = self.var(k) {
+                    out.push_str(&format!("{}={}\n", k, quote_value(&v)));
+                }
+            }
             self.write_str(io, &out);
             return Flow::normal(0);
         }

@@ -1026,6 +1026,46 @@ echo
     );
 }
 
+#[test]
+fn local_array_shadowing_collect_and_set_serialization() {
+    let script = r#"
+arr=(outer1 outer2)
+scalar=outer_s
+e=outer_e
+
+f_shadow() {
+    local arr=inner_scalar
+    local scalar=(s1 's 2')
+    local files
+    printf 'one\0two three\0' | collect files
+    echo "in_f:$arr|${scalar[2]}|${#files}:${files[2]}"
+}
+f_shadow
+echo "after_f:${arr[1]},${arr[2]}|$scalar|${files-unset}"
+
+{
+    false
+} catch e {
+    echo "caught:${e[status]}"
+}
+echo "after_catch:$e"
+
+__zrsh_arr=(1 '2 3')
+__zrsh_map=([k]='v w')
+set | grep '^__zrsh_'
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "in_f:inner_scalar|s 2|2:two three\nafter_f:outer1,outer2|outer_s|unset\ncaught:1\nafter_catch:outer_e\n__zrsh_arr=('1' '2 3')\n__zrsh_map=(['k']='v w')\n"
+    );
+}
+
+
 
 
 
