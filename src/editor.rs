@@ -257,14 +257,18 @@ fn roles(spans: &[(Tok, usize, usize)]) -> (Vec<Role>, bool) {
     let mut redirect = false;
     let mut name_next = false; // after `for` / `case`
     let mut in_next = false; // `in` / `do` may follow
+    let mut after_rbrace = false; // adjacent `} catch` / `} always` (spec §3.2)
+    let mut catch_var = false; // optional `e` after `catch`
     let mut roles = Vec::with_capacity(spans.len());
     for (tok, _, _) in spans {
         let mut role = Role::Arg;
         match tok {
             Tok::Op(op) => {
                 in_next = false;
+                catch_var = false;
+                after_rbrace = op == "}";
                 match op.as_str() {
-                    "<" | ">" | ">>" | "<&" | ">&" | "<>" | ">|" | "<<" => redirect = true,
+                    "<" | ">" | ">>" | "<&" | ">&" | "<>" | ">|" | "<<" | "&>" | "&>>" => redirect = true,
                     "{" | "}" | "!" => {
                         role = Role::Keyword;
                         cmd = true;
@@ -272,11 +276,23 @@ fn roles(spans: &[(Tok, usize, usize)]) -> (Vec<Role>, bool) {
                     _ => cmd = true,
                 }
             }
-            Tok::Nl => cmd = true,
+            Tok::Nl => {
+                after_rbrace = false;
+                catch_var = false;
+                cmd = true;
+            }
             Tok::Word(w) => {
                 let raw = w.raw.as_str();
                 if redirect {
                     redirect = false;
+                    after_rbrace = false;
+                } else if after_rbrace && (raw == "catch" || raw == "always") {
+                    role = Role::Keyword;
+                    after_rbrace = false;
+                    catch_var = raw == "catch";
+                    cmd = false;
+                } else if catch_var {
+                    catch_var = false;
                 } else if in_next && (raw == "in" || raw == "do") {
                     role = Role::Keyword;
                     in_next = false;
@@ -301,8 +317,13 @@ fn roles(spans: &[(Tok, usize, usize)]) -> (Vec<Role>, bool) {
                 } else {
                     in_next = false;
                 }
+                if role != Role::Keyword || (raw != "catch" && raw != "always") {
+                    after_rbrace = false;
+                }
             }
-            Tok::IoNumber(_) | Tok::HereDoc(_) | Tok::Error(_) => {}
+            Tok::IoNumber(_) | Tok::HereDoc(_) | Tok::Error(_) => {
+                after_rbrace = false;
+            }
         }
         roles.push(role);
     }
@@ -368,7 +389,15 @@ fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style]) {
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 let mut j = i + 2;
                 while j < e && chars[j] != '\'' {
-                    j += if chars[j] == '\\' { 2 } else { 1 };
+                    j += if chars[j] == '\\' {
+                        if chars.get(j + 1) == Some(&'c') {
+                            if chars.get(j + 2) == Some(&'\\') { 4 } else { 3 }
+                        } else {
+                            2
+                        }
+                    } else {
+                        1
+                    };
                 }
                 let end = (j + 1).min(e);
                 styles[i..end].fill(Style::Str);
@@ -499,12 +528,83 @@ fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// A command name resolves: builtin, function, alias, or executable.
+/// A command name resolves: builtin, function, alias, array/assoc method, or executable.
 fn resolves(shell: &Shell, paths: &PathCache, name: &str) -> bool {
+    if let Some((recv, rest)) = name.split_once('.') {
+        if let Some((method, args)) = rest.split_once('(') {
+            if args.ends_with(')') {
+                if shell.is_indexed_array(recv) {
+                    return matches!(method, "push" | "pop" | "set" | "insert" | "remove");
+                }
+                if shell.is_assoc_array(recv) {
+                    return matches!(method, "set" | "remove" | "has");
+                }
+            }
+        }
+    }
     if name.contains('/') {
         return is_executable(Path::new(name));
     }
     is_builtin(name) || shell.functions.contains_key(name) || shell.aliases.contains_key(name) || paths.names.contains(name)
+}
+
+const OPTION_NAMES: &[&str] = &[
+    "allexport", "emacs", "errexit", "hashall", "ignoreeof", "monitor", "noclobber", "noexec",
+    "noglob", "nolog", "notify", "nounset", "pipefail", "verbose", "vi", "xtrace",
+];
+
+const SIGNAL_NAMES: &[&str] = &[
+    "ABRT", "ALRM", "BUS", "CHLD", "CONT", "FPE", "HUP", "ILL", "INT", "IO", "KILL", "PIPE",
+    "PROF", "PWR", "QUIT", "SEGV", "STKFLT", "STOP", "SYS", "TERM", "TRAP", "TSTP", "TTIN",
+    "TTOU", "URG", "USR1", "USR2", "VTALRM", "WINCH", "XCPU", "XFSZ",
+];
+
+fn passwd_home(user: &str) -> Option<String> {
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 5 && f[0] == user).then(|| f[5].to_string())
+    })
+}
+
+fn passwd_users(prefix: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    let mut users: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split(':').next())
+        .filter(|u| !u.is_empty() && u.starts_with(prefix))
+        .map(String::from)
+        .collect();
+    users.sort();
+    users.dedup();
+    users
+}
+
+/// Active simple command and its preceding argument words before `word_idx`.
+fn active_cmd_context<'a>(spans: &'a [(Tok, usize, usize)], roles: &[Role], upto: usize) -> Option<(&'a str, Vec<&'a str>)> {
+    let mut cmd_idx = None;
+    for i in (0..upto).rev() {
+        match (&spans[i].0, roles[i]) {
+            (Tok::Op(op), _) if !matches!(op.as_str(), "<" | ">" | ">>" | "<&" | ">&" | "<>" | ">|" | "<<" | "&>" | "&>>") => break,
+            (Tok::Nl, _) => break,
+            (Tok::Word(_), Role::Command) => {
+                cmd_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let ci = cmd_idx?;
+    let Tok::Word(cw) = &spans[ci].0 else { return None };
+    let mut args = Vec::new();
+    for (tok, _, _) in &spans[ci + 1..upto] {
+        if let Tok::Word(w) = tok {
+            args.push(w.raw.as_str());
+        }
+    }
+    Some((cw.raw.as_str(), args))
 }
 
 // ---------------------------------------------------------------- completion
@@ -525,24 +625,42 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
     let src: String = buf[..pos].iter().collect();
     let spans = token_spans(&src);
     let (roles, cmd_after) = roles(&spans);
-    let (start, raw, command) = match spans.last() {
-        Some((Tok::Word(_) | Tok::Error(_), s, e)) if *e == pos => {
-            (*s, buf[*s..pos].iter().collect::<String>(), roles[roles.len() - 1] != Role::Arg)
-        }
-        _ => (pos, String::new(), cmd_after),
+    let (upto, start, raw, command) = match spans.last() {
+        Some((Tok::Word(_) | Tok::Error(_), s, e)) if *e == pos => (
+            spans.len() - 1,
+            *s,
+            buf[*s..pos].iter().collect::<String>(),
+            roles[roles.len() - 1] != Role::Arg,
+        ),
+        _ => (spans.len(), pos, String::new(), cmd_after),
     };
-    // `$NA` / `${NA`: variable names.
+    // `$NA` / `${NA` / `${assoc.keys`: variable names and assoc properties.
     if let Some(d) = raw.rfind('$') {
         let after = &raw[d + 1..];
         let (brace, name) = match after.strip_prefix('{') {
             Some(n) => (true, n),
             None => (false, after),
         };
+        if brace {
+            if let Some((base, prop)) = name.split_once('.') {
+                if shell.is_assoc_array(base) && prop.chars().all(|c| c.is_ascii_alphabetic()) {
+                    let at = start + raw[..d].chars().count() + 2 + base.chars().count() + 1;
+                    let cands = ["keys", "values"]
+                        .into_iter()
+                        .filter(|p| p.starts_with(prop))
+                        .map(|p| Cand { text: p.into(), show: p.into(), end: "}" })
+                        .collect();
+                    return (at, cands);
+                }
+            }
+        }
         if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             let mut names: Vec<String> = shell.globals.keys().cloned().collect();
             names.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
             names.extend(shell.arrays.keys().cloned());
             names.extend(shell.assocs.keys().cloned());
+            names.extend(shell.local_arrays.iter().flat_map(|f| f.keys().cloned()));
+            names.extend(shell.local_assocs.iter().flat_map(|f| f.keys().cloned()));
             names.retain(|n| n.starts_with(name));
             names.sort();
             names.dedup();
@@ -551,8 +669,90 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
             return (at, names.into_iter().map(|n| Cand { show: n.clone(), text: n, end }).collect());
         }
     }
+    // Unclosed glob qualifier (`*.rs(`, `*.rs(fi`, `*(file & br`, `*(file; sort -s`).
+    // Because `(` is still open, `token_spans` splits `pat` and `(` into adjacent tokens.
+    let unclosed_glob_inside = (0..spans.len().saturating_sub(1)).rev().find_map(|k| {
+        let (Tok::Word(pat), _, pe) = &spans[k] else { return None };
+        let (Tok::Op(op), os, oe) = &spans[k + 1] else { return None };
+        if op != "(" || pe != os || !pat.raw.contains(['*', '?', '[']) || pat.raw.contains(['\'', '"', '\\']) {
+            return None;
+        }
+        let mut depth = 1i32;
+        for c in &buf[*oe..pos] {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(*oe)
+    });
+    if let Some(inside_start) = unclosed_glob_inside {
+        let inside: String = buf[inside_start..pos].iter().collect();
+        let (after_semi, seg) = match inside.rfind(';') {
+            Some(idx) => (true, &inside[idx + 1..]),
+            None => (false, inside.as_str()),
+        };
+        let trimmed = seg.trim_start();
+        let seg_offset = inside.chars().count() - seg.chars().count();
+        if let Some(sp) = trimmed.strip_prefix("sort").filter(|r| r.starts_with(char::is_whitespace)) {
+            let key_pref = sp.trim_start();
+            let at = inside_start + inside.chars().count() - key_pref.chars().count();
+            let mut keys = vec!["-age", "-name", "-size", "age", "name", "size"];
+            keys.retain(|k| k.starts_with(key_pref));
+            return (at, keys.into_iter().map(|k| Cand { text: k.into(), show: k.into(), end: "" }).collect());
+        }
+        let tok_start_byte = seg
+            .rfind(|c: char| c.is_whitespace() || "!&|(".contains(c))
+            .map_or(0, |b| b + seg[b..].chars().next().unwrap().len_utf8());
+        let tok_pref = &seg[tok_start_byte..];
+        let at = inside_start + seg_offset + seg[..tok_start_byte].chars().count();
+        let vocab: &[(&str, &'static str)] = if after_semi {
+            &[("dotfiles", ""), ("nomatch: empty", ""), ("sort", " "), ("take", " ")]
+        } else {
+            &[
+                ("age", " "), ("broken", ""), ("dir", ""), ("dotfiles", ""), ("empty", ""),
+                ("exec", ""), ("fifo", ""), ("file", ""), ("group:", " "), ("link", ""),
+                ("nomatch: empty", ""), ("owner:", " "), ("readable", ""), ("size", " "),
+                ("socket", ""), ("sort", " "), ("symlink_target:", " "), ("take", " "),
+                ("target:", " "), ("writable", ""),
+            ]
+        };
+        let cands = vocab
+            .iter()
+            .filter(|(w, _)| w.starts_with(tok_pref))
+            .map(|(w, end)| Cand { text: (*w).into(), show: (*w).into(), end })
+            .collect();
+        return (at, cands);
+    }
     let word = dequote(&raw);
     if command && !word.contains('/') {
+        // `arr.<Tab>` / `map.<Tab>`: zrsh array & associative array methods.
+        if let Some((recv, mpref)) = raw.split_once('.') {
+            if !mpref.contains('(') {
+                let methods: &[(&str, &'static str)] = if shell.is_indexed_array(recv) {
+                    &[("insert(", ""), ("pop()", " "), ("push(", ""), ("remove(", ""), ("set(", "")]
+                } else if shell.is_assoc_array(recv) {
+                    &[("has(", ""), ("remove(", ""), ("set(", "")]
+                } else {
+                    &[]
+                };
+                if !methods.is_empty() {
+                    let at = start + recv.chars().count() + 1;
+                    let cands = methods
+                        .iter()
+                        .filter(|(m, _)| m.starts_with(mpref))
+                        .map(|(m, end)| Cand { text: (*m).into(), show: (*m).into(), end })
+                        .collect();
+                    return (at, cands);
+                }
+            }
+        }
         let mut names: Vec<String> = BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
         names.extend(shell.functions.keys().cloned());
         names.extend(shell.aliases.keys().cloned());
@@ -562,15 +762,78 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
         names.dedup();
         return (start, names.into_iter().map(|n| Cand { text: quote(&n), show: n, end: " " }).collect());
     }
+    // Context-aware builtin argument completion (`set -o`, `kill -s`, `trap`, `builtin`, `cd`).
+    let mut dirs_only = false;
+    if !command {
+        if let Some((cmd_name, prev_args)) = active_cmd_context(&spans, &roles, upto) {
+            match cmd_name {
+                "set" if matches!(prev_args.last(), Some(&"-o" | &"+o")) => {
+                    let cands = OPTION_NAMES
+                        .iter()
+                        .filter(|o| o.starts_with(&word))
+                        .map(|o| Cand { text: (*o).into(), show: (*o).into(), end: " " })
+                        .collect();
+                    return (start, cands);
+                }
+                "kill" if prev_args.last() == Some(&"-s") => {
+                    let cands = SIGNAL_NAMES
+                        .iter()
+                        .filter(|s| s.starts_with(&word.to_ascii_uppercase()))
+                        .map(|s| Cand { text: (*s).into(), show: (*s).into(), end: " " })
+                        .collect();
+                    return (start, cands);
+                }
+                "trap" if !prev_args.is_empty() && !word.starts_with('-') => {
+                    let up = word.to_ascii_uppercase();
+                    let mut sigs = vec!["EXIT"];
+                    sigs.extend_from_slice(SIGNAL_NAMES);
+                    sigs.sort_unstable();
+                    let cands = sigs
+                        .into_iter()
+                        .filter(|s| s.starts_with(&up))
+                        .map(|s| Cand { text: s.into(), show: s.into(), end: " " })
+                        .collect();
+                    return (start, cands);
+                }
+                "builtin" if prev_args.is_empty() => {
+                    let cands = BUILTIN_NAMES
+                        .iter()
+                        .filter(|b| b.starts_with(&word))
+                        .map(|b| Cand { text: quote(b), show: (*b).into(), end: " " })
+                        .collect();
+                    return (start, cands);
+                }
+                "cd" => dirs_only = true,
+                _ => {}
+            }
+        }
+    }
+    // `~user` completion before `/`.
+    if raw.starts_with('~') && !word.contains('/') && word.len() > 1 {
+        let upref = &word[1..];
+        let cands = passwd_users(upref)
+            .into_iter()
+            .map(|u| Cand { text: format!("~{}/", u), show: format!("~{}/", u), end: "" })
+            .collect();
+        return (start, cands);
+    }
     // File names, relative to the directory part of the word.
     let (dir, prefix) = match word.rfind('/') {
         Some(i) => (&word[..=i], &word[i + 1..]),
         None => ("", word.as_str()),
     };
     let home = shell.var("HOME").unwrap_or_default();
-    let (shown_dir, real_dir) = match dir.strip_prefix("~/") {
-        Some(rest) => (format!("~/{}", quote(rest)), format!("{}/{}", home, rest)),
-        None => (quote(dir), if dir.is_empty() { ".".to_string() } else { dir.to_string() }),
+    let (shown_dir, real_dir) = if let Some(rest) = dir.strip_prefix("~/") {
+        (format!("~/{}", quote(rest)), format!("{}/{}", home, rest))
+    } else if dir.starts_with('~') {
+        if let Some((user, rest)) = dir[1..].split_once('/') {
+            let uhome = passwd_home(user).unwrap_or_default();
+            (format!("~{}/{}", user, quote(rest)), format!("{}/{}", uhome, rest))
+        } else {
+            (quote(dir), dir.to_string())
+        }
+    } else {
+        (quote(dir), if dir.is_empty() { ".".to_string() } else { dir.to_string() })
     };
     let mut cands: Vec<Cand> = std::fs::read_dir(&real_dir)
         .into_iter()
@@ -582,6 +845,9 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
                 return None;
             }
             let is_dir = e.path().is_dir();
+            if dirs_only && !is_dir {
+                return None;
+            }
             let slash = if is_dir { "/" } else { "" };
             // A leading `#` / `~` needs its backslash only at the start of the word.
             let quoted = if shown_dir.is_empty() { quote(&name) } else { format!("{}{}", shown_dir, quote_inner(&name)) };
@@ -737,10 +1003,16 @@ fn warn_simple(shell: &Shell, c: &SimpleCommand, cond: bool, out: &mut Vec<Strin
     }) {
         out.push("echo の第1引数が変数展開です。値が -n で始まるときや \\ を含むときに出力が変わるため printf '%s\\n' を使ってください".into());
     }
-    // Spec §6: an empty array makes `[ -n "$a" ]` into `[ -n ]`, which is true.
-    if (name == "[" || name == "test") && args.first() == Some(&"-n") {
+    // Spec §6: an empty array makes `[ -n "$a" ]` into `[ -n ]` (true), while
+    // `[ -z "$a" ]` fails with a syntax error on 2+ elements and is true on `("")`.
+    if (name == "[" || name == "test") && matches!(args.first(), Some(&"-n" | &"-z")) {
+        let flag = args[0];
         if let Some(v) = args.get(1).and_then(|a| var_word(a)).filter(|v| shell.is_array(v)) {
-            out.push(format!("[ -n \"${v}\" ] は配列 {v} が空でも真になります。[ \"${{#{v}}}\" -gt 0 ] を使ってください"));
+            if flag == "-n" {
+                out.push(format!("[ -n \"${v}\" ] は配列 {v} が空でも真になります。[ \"${{#{v}}}\" -gt 0 ] を使ってください"));
+            } else {
+                out.push(format!("[ -z \"${v}\" ] は配列 {v} の要素数が 2 以上だと構文エラーになります。[ \"${{#{v}}}\" -eq 0 ] を使ってください"));
+            }
         }
     }
     // Spec §7: a procedure (several statements) as an `if` condition.
@@ -2318,6 +2590,11 @@ mod tests {
         // Unterminated quote while typing.
         let st = highlight(&chars("echo 'abc"), &found);
         assert_eq!(st[5..], [Style::Str; 4]);
+        // Adjacent `} catch` / `} always` and `$'\c''` highlighting.
+        let src = "{ ls; } catch e { echo $'\\c'' hi; } always { ls; }";
+        let st = highlight(&chars(src), &found);
+        let at = |sub: &str| st[src.find(sub).unwrap()];
+        assert_eq!((at("catch"), at("e {"), at("always"), at("$'\\c''"), at("hi")), (Style::Keyword, Style::Plain, Style::Keyword, Style::Str, Style::Plain));
     }
 
     fn tmpdir(name: &str) -> PathBuf {
@@ -2333,6 +2610,7 @@ mod tests {
         shell.aliases.insert("zzalias".into(), "ls".into());
         shell.globals.insert("ZZVAR_ONE".into(), "1".into());
         shell.globals.insert("ZZVAR_TWO".into(), "2".into());
+        shell.run_script("arr=(1 2); map=([k]=v)", &[]);
         let mut paths = PathCache::default();
         paths.names.insert("zzexe".into());
         let texts = |(start, c): (usize, Vec<Cand>)| (start, c.into_iter().map(|c| c.text + c.end).collect::<Vec<_>>());
@@ -2357,6 +2635,22 @@ mod tests {
         // After a redirection, and in a quoted word being typed.
         assert_eq!(at_end(&format!("echo >{}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
         assert_eq!(at_end(&format!("cat \"{}/sub", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
+        // `cd` completes directories only.
+        assert_eq!(at_end(&format!("cd {}/", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
+        // Array/assoc methods, `${assoc.keys}`, glob qualifiers, and builtin options/signals.
+        assert!(resolves(&shell, &paths, "arr.push(3)"));
+        assert!(resolves(&shell, &paths, "map.has(k)"));
+        assert!(!resolves(&shell, &paths, "arr.has(1)"));
+        assert_eq!(at_end("arr.p"), (4, vec!["pop() ".into(), "push(".into()]));
+        assert_eq!(at_end("map.h"), (4, vec!["has(".into()]));
+        assert_eq!(at_end("echo ${map.k"), (11, vec!["keys}".into()]));
+        assert_eq!(at_end("ls *.rs(br"), (8, vec!["broken".into()]));
+        assert_eq!(at_end("ls *.rs(symlink_t"), (8, vec!["symlink_target: ".into()]));
+        assert_eq!(at_end("ls *(file; sort -s"), (16, vec!["-size".into()]));
+        assert_eq!(at_end("set -o pipe"), (7, vec!["pipefail ".into()]));
+        assert_eq!(at_end("kill -s USR"), (8, vec!["USR1 ".into(), "USR2 ".into()]));
+        assert_eq!(at_end("trap ':' EX"), (9, vec!["EXIT ".into()]));
+        assert_eq!(at_end("builtin ul"), (8, vec!["ulimit ".into()]));
         let (_, c) = complete(&shell, &paths, &chars("zz"), 2);
         assert_eq!(common_prefix(&c), "zz");
         std::fs::remove_dir_all(&d).unwrap();
@@ -2388,7 +2682,9 @@ mod tests {
         assert!(w("echo \"$(date)\"").is_empty());
         assert!(w("printf '%s\\n' \"$x\"").is_empty());
         assert_eq!(w("[ -n \"$arr\" ]").len(), 1);
+        assert_eq!(w("[ -z \"$arr\" ]").len(), 1);
         assert_eq!(w("if test -n \"${arr}\"; then :; fi").len(), 1);
+        assert_eq!(w("if test -z \"${arr}\"; then :; fi").len(), 1);
         assert!(w("[ -n \"$scalar\" ]").is_empty());
         assert_eq!(w("if deploy; then :; fi").len(), 1);
         assert_eq!(w("if ! deploy && true; then :; elif deploy; then :; fi").len(), 2);
