@@ -713,14 +713,14 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
         let tok_pref = &seg[tok_start_byte..];
         let at = inside_start + seg_offset + seg[..tok_start_byte].chars().count();
         let vocab: &[(&str, &'static str)] = if after_semi {
-            &[("dotfiles", ""), ("nomatch: empty", ""), ("sort", " "), ("take", " ")]
+            &[("dotfiles", ""), ("nomatch: empty", ""), ("recursive", ""), ("sort", " "), ("take", " ")]
         } else {
             &[
                 ("age", " "), ("broken", ""), ("dir", ""), ("dotfiles", ""), ("empty", ""),
                 ("exec", ""), ("fifo", ""), ("file", ""), ("group:", " "), ("link", ""),
-                ("nomatch: empty", ""), ("owner:", " "), ("readable", ""), ("size", " "),
-                ("socket", ""), ("sort", " "), ("symlink_target:", " "), ("take", " "),
-                ("target:", " "), ("writable", ""),
+                ("nomatch: empty", ""), ("owner:", " "), ("readable", ""), ("recursive", ""),
+                ("size", " "), ("socket", ""), ("sort", " "), ("symlink_target:", " "),
+                ("take", " "), ("target:", " "), ("writable", ""),
             ]
         };
         let cands = vocab
@@ -1276,6 +1276,8 @@ pub struct Editor {
     color: bool,
     /// Rows from the top of the prompt to the cursor, as last drawn.
     cursor_row: usize,
+    /// Last row occupied on screen (including any trailing ghost suffix).
+    drawn_end_row: usize,
     paste_mode: bool,
     pending: VecDeque<u8>,
     /// `set -o vi`: vi-mode editing for this line.
@@ -1320,6 +1322,7 @@ impl Editor {
             cols: 80,
             color: true,
             cursor_row: 0,
+            drawn_end_row: 0,
             paste_mode: false,
             pending: VecDeque::new(),
             vi: false,
@@ -1574,10 +1577,30 @@ impl Editor {
         Key::Paste(s)
     }
 
+    fn ghost_suffix(&self, buf: &[char], pos: usize) -> String {
+        if !self.color || buf.is_empty() || pos < buf.len() || buf.contains(&'\n') {
+            return String::new();
+        }
+        let typed: String = buf.iter().collect();
+        self.history
+            .iter()
+            .rev()
+            .find_map(|h| {
+                let rest = h.strip_prefix(&typed)?;
+                let line = rest.split('\n').next().unwrap_or("");
+                (!line.is_empty()).then(|| line.to_string())
+            })
+            .unwrap_or_default()
+    }
+
     fn refresh(&mut self, shell: &Shell, prompt: &str, buf: &[char], pos: usize) {
+        self.refresh_ghost(shell, prompt, buf, pos, "");
+    }
+
+    fn refresh_ghost(&mut self, shell: &Shell, prompt: &str, buf: &[char], pos: usize, ghost: &str) {
         let cols = self.cols;
         let p_end = advance((0, 0), visible(prompt).chars(), cols);
-        let end = advance(p_end, buf.iter().copied(), cols);
+        let end = advance(p_end, buf.iter().copied().chain(ghost.chars()), cols);
         let cur = shown(advance(p_end, buf[..pos].iter().copied(), cols), cols);
         let mut s = String::new();
         if self.cursor_row > 0 {
@@ -1608,6 +1631,18 @@ impl Editor {
         if style != Style::Plain {
             s.push_str("\x1b[0m");
         }
+        if !ghost.is_empty() {
+            s.push_str("\x1b[0;90m");
+            for c in ghost.chars() {
+                if (c as u32) < 0x20 || c == '\x7f' {
+                    s.push('^');
+                    s.push(((c as u8) ^ 0x40) as char);
+                } else {
+                    s.push(c);
+                }
+            }
+            s.push_str("\x1b[0m");
+        }
         let mut end_row = end.0;
         if end.1 >= cols {
             s.push_str("\r\n");
@@ -1621,6 +1656,7 @@ impl Editor {
             let _ = write!(s, "\x1b[{}C", cur.1);
         }
         self.cursor_row = cur.0;
+        self.drawn_end_row = end_row;
         out(&s);
     }
 
@@ -1628,13 +1664,15 @@ impl Editor {
     fn below(&mut self, prompt: &str, buf: &[char]) {
         let p_end = advance((0, 0), visible(prompt).chars(), self.cols);
         let end = shown(advance(p_end, buf.iter().copied(), self.cols), self.cols);
+        let bottom = end.0.max(self.drawn_end_row);
         let mut s = String::new();
-        if end.0 > self.cursor_row {
-            let _ = write!(s, "\x1b[{}B", end.0 - self.cursor_row);
+        if bottom > self.cursor_row {
+            let _ = write!(s, "\x1b[{}B", bottom - self.cursor_row);
         }
         s.push_str("\r\n");
         out(&s);
         self.cursor_row = 0;
+        self.drawn_end_row = 0;
     }
 
     fn list(&mut self, prompt: &str, buf: &[char], names: &[&str]) {
@@ -1688,6 +1726,7 @@ impl Editor {
         let mut tabbed = false;
         let mut menu: Option<(usize, usize, Vec<Cand>, Option<usize>)> = None;
         self.cursor_row = 0;
+        self.drawn_end_row = 0;
         let mut prompt = ps.to_string();
         self.refresh(shell, &prompt, &buf, pos);
         loop {
@@ -1798,11 +1837,43 @@ impl Editor {
                     }
                 }
                 Key::Ctrl(0x01) | Key::Home => pos = 0,
-                Key::Ctrl(0x05) | Key::End => pos = buf.len(),
+                Key::Ctrl(0x05) | Key::End => {
+                    if pos < buf.len() {
+                        pos = buf.len();
+                    } else {
+                        let g = self.ghost_suffix(&buf, pos);
+                        if !g.is_empty() {
+                            buf.extend(g.chars());
+                            pos = buf.len();
+                        }
+                    }
+                }
                 Key::Ctrl(0x02) | Key::Left => pos = pos.saturating_sub(1),
-                Key::Ctrl(0x06) | Key::Right => pos = (pos + 1).min(buf.len()),
+                Key::Ctrl(0x06) | Key::Right => {
+                    if pos < buf.len() {
+                        pos += 1;
+                    } else {
+                        let g = self.ghost_suffix(&buf, pos);
+                        if !g.is_empty() {
+                            buf.extend(g.chars());
+                            pos = buf.len();
+                        }
+                    }
+                }
                 Key::Alt('b') | Key::WordLeft => pos = word_left(&buf, pos),
-                Key::Alt('f') | Key::WordRight => pos = word_right(&buf, pos),
+                Key::Alt('f') | Key::WordRight => {
+                    if pos < buf.len() {
+                        pos = word_right(&buf, pos);
+                    } else {
+                        let g = self.ghost_suffix(&buf, pos);
+                        if !g.is_empty() {
+                            let gchars: Vec<char> = g.chars().collect();
+                            let n = word_right(&gchars, 0);
+                            buf.extend(&gchars[..n]);
+                            pos = buf.len();
+                        }
+                    }
+                }
                 Key::Ctrl(0x0b) => self.yank = buf.drain(pos..).collect(),
                 Key::Ctrl(0x15) => {
                     self.yank = buf.drain(..pos).collect();
@@ -1964,7 +2035,8 @@ impl Editor {
                 }
                 _ => {}
             }
-            self.refresh(shell, &prompt, &buf, pos);
+            let ghost = if search.is_none() { self.ghost_suffix(&buf, pos) } else { String::new() };
+            self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
         }
     }
 }
@@ -2972,6 +3044,8 @@ mod tests {
         assert_eq!(at_end("map.h"), (4, vec!["has(".into()]));
         assert_eq!(at_end("echo ${map.k"), (11, vec!["keys}".into()]));
         assert_eq!(at_end("ls *.rs(br"), (8, vec!["broken".into()]));
+        assert_eq!(at_end("ls *.rs(rec"), (8, vec!["recursive".into()]));
+        assert_eq!(at_end("ls *.rs(file; rec"), (14, vec!["recursive".into()]));
         assert_eq!(at_end("ls *.rs(symlink_t"), (8, vec!["symlink_target: ".into()]));
         assert_eq!(at_end("ls *(file; sort -s"), (16, vec!["-size".into()]));
         assert_eq!(at_end("set -o pipe"), (7, vec!["pipefail ".into()]));

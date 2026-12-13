@@ -986,5 +986,46 @@ echo "st=$?"
     assert_eq!(String::from_utf8_lossy(&out.stdout), "65.0|0\nnan|NAN|-inf\n1.5|st=1\n");
 }
 
+#[test]
+fn glob_modifier_recursive_preserves_posix_double_star_and_avoids_symlink_loops() {
+    let dir = format!("/tmp/zrsh-test-{}-globrec", std::process::id());
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(format!("{}/a/b", dir)).unwrap();
+    fs::create_dir_all(format!("{}/.hidden", dir)).unwrap();
+    fs::write(format!("{}/top.rs", dir), "1").unwrap();
+    fs::write(format!("{}/a/mid.rs", dir), "12").unwrap();
+    fs::write(format!("{}/a/b/deep.rs", dir), "123").unwrap();
+    fs::write(format!("{}/.hidden/sec.rs", dir), "1234").unwrap();
+    // Directory symlink cycle must not cause infinite recursion.
+    std::os::unix::fs::symlink("..", format!("{}/a/loop_up", dir)).unwrap();
+
+    let script = format!(
+        r#"
+cd {dir}
+printf '%s,' *.rs(recursive & file)
+echo
+printf '%s,' a/*.rs(recursive & file)
+echo
+printf '%s,' *.rs(file; recursive; dotfiles)
+echo
+# Plain `**` remains standard POSIX single-level wildcard!
+printf '%s,' **.rs
+echo
+(printf '%s' *.rs(!recursive)) 2>/dev/null; echo "neg=$?"
+"#
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a/b/deep.rs,a/mid.rs,top.rs,\na/b/deep.rs,a/mid.rs,\n.hidden/sec.rs,a/b/deep.rs,a/mid.rs,top.rs,\ntop.rs,\nneg=1\n"
+    );
+}
+
+
 
 

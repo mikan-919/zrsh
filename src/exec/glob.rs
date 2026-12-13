@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) enum Cond {
+    Recursive,
     File,
     Dir,
     Link,
@@ -148,6 +149,7 @@ impl ModParser {
     pub(super) fn parse_atom(&mut self) -> Result<Node, String> {
         let tok = self.take().ok_or_else(|| "missing glob condition".to_string())?;
         let cond = match tok.as_str() {
+            "recursive" => Cond::Recursive,
             "file" => Cond::File,
             "dir" => Cond::Dir,
             "link" => Cond::Link,
@@ -272,15 +274,48 @@ pub(super) fn file_access(path: &str, mode: i32) -> bool {
     unsafe { access(bytes.as_ptr(), mode) == 0 }
 }
 
+pub(super) fn has_recursive_atom(node: &Node) -> bool {
+    match node {
+        Node::Atom(Cond::Recursive) => true,
+        Node::Atom(_) => false,
+        Node::Not(inner) => has_recursive_atom(inner),
+        Node::And(a, b) | Node::Or(a, b) => has_recursive_atom(a) || has_recursive_atom(b),
+    }
+}
+
+pub(super) fn extract_recursive(node: &Node) -> Result<bool, String> {
+    match node {
+        Node::Atom(Cond::Recursive) => Ok(true),
+        Node::Atom(_) => Ok(false),
+        Node::And(a, b) => Ok(extract_recursive(a)? || extract_recursive(b)?),
+        Node::Not(inner) => {
+            if has_recursive_atom(inner) {
+                Err("recursive cannot be negated".into())
+            } else {
+                Ok(false)
+            }
+        }
+        Node::Or(a, b) => {
+            if has_recursive_atom(a) || has_recursive_atom(b) {
+                Err("recursive cannot be used with '|'".into())
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 pub(super) fn eval_node(node: &Node, path: &str) -> bool {
     match node {
         Node::Not(inner) => !eval_node(inner, path),
         Node::And(a, b) => eval_node(a, path) && eval_node(b, path),
         Node::Or(a, b) => eval_node(a, path) || eval_node(b, path),
+        Node::Atom(Cond::Recursive) => true,
         Node::Atom(cond) => {
             let Ok(meta) = std::fs::symlink_metadata(&*os(path)) else { return false };
             let ft = meta.file_type();
             match cond {
+                Cond::Recursive => true,
                 Cond::File => ft.is_file() && !ft.is_symlink(),
                 Cond::Dir => ft.is_dir() && !ft.is_symlink(),
                 Cond::Link => ft.is_symlink(),
@@ -380,6 +415,67 @@ pub(super) fn glob_candidates(pattern: &str, dotfiles: bool) -> Vec<String> {
     paths
 }
 
+pub(super) fn glob_candidates_recursive(pattern: &str, dotfiles: bool) -> Vec<String> {
+    let absolute = pattern.starts_with('/');
+    let trailing_slash = pattern.ends_with('/');
+    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    let Some((&leaf, prefix_comps)) = components.split_last() else {
+        return Vec::new();
+    };
+    let bases = if prefix_comps.is_empty() {
+        vec![if absolute { "/".to_string() } else { String::new() }]
+    } else {
+        let prefix_pat = format!("{}{}/", if absolute { "/" } else { "" }, prefix_comps.join("/"));
+        glob_candidates(&prefix_pat, dotfiles)
+            .into_iter()
+            .filter(|p| std::path::Path::new(&*os(p)).is_dir())
+            .collect()
+    };
+    let mut out = Vec::new();
+    for root in bases {
+        let mut stack = vec![root];
+        while let Some(cur_base) = stack.pop() {
+            let dir = if cur_base.is_empty() { "." } else { cur_base.as_str() };
+            let Ok(entries) = std::fs::read_dir(&*os(dir)) else { continue };
+            let mut items: Vec<(String, Option<std::fs::FileType>)> = entries
+                .flatten()
+                .map(|e| (from_os(&e.file_name()), e.file_type().ok()))
+                .filter(|(n, _)| n != "." && n != "..")
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut subdirs = Vec::new();
+            for (name, ft) in items {
+                let is_dot = name.starts_with('.');
+                let full = format!("{}{}", cur_base, name);
+                let allow_match = !is_dot || dotfiles || leaf.starts_with('.') || leaf.starts_with("\\.");
+                let matched = if contains_glob(leaf) {
+                    allow_match && glob_match(leaf, &name)
+                } else {
+                    allow_match && name == unescape_glob(leaf)
+                };
+                if matched {
+                    if trailing_slash {
+                        if std::path::Path::new(&*os(&full)).is_dir() {
+                            out.push(format!("{}/", full));
+                        }
+                    } else {
+                        out.push(full.clone());
+                    }
+                }
+                if ft.is_some_and(|t| t.is_dir()) && (!is_dot || dotfiles) {
+                    subdirs.push(format!("{}/", full));
+                }
+            }
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(super) fn glob_modifier_parts(raw: &str, quoted: QuoteKind) -> Option<(&str, &str)> {
     if quoted == QuoteKind::Single || quoted == QuoteKind::Double || !raw.ends_with(')') {
         return None;
@@ -406,6 +502,7 @@ pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, St
     };
 
     let mut dotfiles = false;
+    let mut recursive = false;
     let mut nomatch_empty = false;
     let mut sorts: Vec<(char, bool)> = Vec::new(); // ('a'|'s'|'n', descending)
     let mut takes: Vec<(usize, usize)> = Vec::new();
@@ -413,6 +510,7 @@ pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, St
         let mut words = op.split_whitespace();
         match words.next() {
             Some("dotfiles") => dotfiles = true,
+            Some("recursive") => recursive = true,
             Some("nomatch:") if words.next() == Some("empty") => nomatch_empty = true,
             Some("nomatch:empty") => nomatch_empty = true,
             Some("sort") => match words.next() {
@@ -449,14 +547,25 @@ pub(super) fn glob_modified(pattern: &str, mods: &str) -> Result<Vec<String>, St
         }
     }
 
-    let mut paths = glob_candidates(pattern, dotfiles);
-    if !cond_src.trim().is_empty() {
+    let parsed_node = if !cond_src.trim().is_empty() {
         let mut parser = ModParser::new(cond_src);
         let node = parser.parse_or()?;
         if parser.pos != parser.toks.len() {
             return Err(format!("unexpected token '{}' in glob condition", parser.toks[parser.pos]));
         }
-        paths.retain(|p| eval_node(&node, p));
+        recursive |= extract_recursive(&node)?;
+        Some(node)
+    } else {
+        None
+    };
+
+    let mut paths = if recursive {
+        glob_candidates_recursive(pattern, dotfiles)
+    } else {
+        glob_candidates(pattern, dotfiles)
+    };
+    if let Some(node) = &parsed_node {
+        paths.retain(|p| eval_node(node, p));
     }
     for (key, desc) in sorts {
         paths.sort_by(|a, b| {

@@ -15,7 +15,11 @@ extern "C" {
 
 fn zrsh(args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_zrsh"));
-    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .env("ENV", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     unsafe {
         cmd.pre_exec(|| {
             setsid();
@@ -86,12 +90,56 @@ fn errors_return_to_the_prompt() {
 
 #[test]
 fn env_file_is_sourced() {
-    let env = format!("/tmp/zrsh-test-{}-env", std::process::id());
+    let dir = std::env::temp_dir().join(format!("zrsh-test-{}-rc", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("xdg/zrsh")).unwrap();
+    let env = dir.join("custom_env");
     std::fs::write(&env, "alias hi='echo from-env'\n").unwrap();
-    let mut child
- = zrsh(&["-i"]).env("ENV", "${ENVFILE}").env("ENVFILE", &env).spawn().unwrap();
+    std::fs::write(dir.join(".zrshrc"), "alias hi='echo from-zrshrc'\n").unwrap();
+    std::fs::write(dir.join("xdg/zrsh/rc"), "alias hi='echo from-xdg'\n").unwrap();
+
+    // 1. Explicit `$ENV` wins over `~/.zrshrc`.
+    let mut child = zrsh(&["-i"])
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("ENV", "${ENVFILE}")
+        .env("ENVFILE", &env)
+        .spawn()
+        .unwrap();
     child.stdin.take().unwrap().write_all(b"hi\n").unwrap();
     assert_eq!(finish(child).1, "from-env\n");
+
+    // 2. When `ENV` is unset, `~/.zrshrc` is sourced in interactive mode.
+    let mut child = zrsh(&["-i"])
+        .env_remove("ENV")
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hi\n").unwrap();
+    assert_eq!(finish(child).1, "from-zrshrc\n");
+
+    // 3. When `~/.zrshrc` is absent and `ENV` is unset, `$XDG_CONFIG_HOME/zrsh/rc` is sourced.
+    std::fs::remove_file(dir.join(".zrshrc")).unwrap();
+    let mut child = zrsh(&["-i"])
+        .env_remove("ENV")
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hi\n").unwrap();
+    assert_eq!(finish(child).1, "from-xdg\n");
+
+    // 4. Non-interactive scripts never read `~/.zrshrc` or `$XDG_CONFIG_HOME/zrsh/rc`.
+    let mut child = zrsh(&["-c", "alias"])
+        .env_remove("ENV")
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .spawn()
+        .unwrap();
+    child.stdin.take();
+    assert_eq!(finish(child).1, "");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -242,7 +290,7 @@ impl Pty {
         let mut cmd = Command::new("script");
         cmd.args(["-qec", env!("CARGO_BIN_EXE_zrsh"), "/dev/null"])
             .env_remove("SHELL")
-            .env_remove("ENV")
+            .env("ENV", "")
             .env_remove("PS1")
             .env_remove("PS2")
             .env_remove("MAIL")
@@ -460,10 +508,22 @@ fn line_editor_on_a_pty() {
     pty.send("printf '%s\\n' \"${arr[0]}\"\r");
     pty.wait_for("警告: zrsh の配列は 1 始まりです");
     pty.prompt();
+    // History ghost autosuggestion: typing `echo la` shows dim ghost `st=uniquefile_abc`,
+    // and pressing Right arrow (`\x1b[C`) accepts the suggestion.
+    pty.send("echo la");
+    pty.wait_for("\x1b[0;90mst=uniquefile_abc\x1b[0m");
+    pty.send("\x1b[C\r");
+    pty.wait_for("last=uniquefile_abc\r\n");
+    pty.prompt();
+    // Alt-F (`\x1bf`) at EOL accepts one word of the ghost suggestion (`echo xy` -> `echo xyz`).
+    pty.send("echo xy\x1bf\r");
+    pty.wait_for("xyz\r\n");
+    pty.prompt();
     pty.send("exit\r");
     let out = pty.finish();
     assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 3, "{out:?}");
-    assert!(out.contains("last=uniquefile_abc\r\n"), "{out:?}");
+    assert_eq!(out.matches("last=uniquefile_abc\r\n").count(), 2, "{out:?}");
+    assert!(out.contains("xyz\r\n"), "{out:?}");
     assert!(out.contains("m=cycle_a\r\n"), "{out:?}");
     assert!(out.contains("paste_1\r\npaste_2\r\n"), "{out:?}");
     assert!(out.contains("警告: echo"), "{out:?}");
@@ -471,7 +531,7 @@ fn line_editor_on_a_pty() {
     let saved = std::fs::read_to_string(&hist).unwrap();
     assert_eq!(
         saved,
-        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\nexit\n"
+        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\necho last=uniquefile_abc\necho xyz\nexit\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

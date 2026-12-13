@@ -578,11 +578,31 @@ impl Shell {
         self.line_editor = unsafe { isatty(0) == 1 && isatty(2) == 1 } && !term.is_empty() && term != "dumb";
         self.editor = Some(Rc::new(RefCell::new(crate::editor::Editor::new())));
         // POSIX: ENV is ignored when the real and effective IDs differ.
+        // When ENV is unset, fall back to `~/.zrshrc` or `$XDG_CONFIG_HOME/zrsh/rc`
+        // (`~/.config/zrsh/rc` when XDG_CONFIG_HOME is unset/empty) in interactive mode.
         let same_ids = unsafe { getuid() == geteuid() && getgid() == getegid() };
-        if let Some(env) = self.var("ENV").filter(|_| same_ids) {
-            let path = self.expand_here_doc(&env, io).unwrap_or(env);
-            if std::path::Path::new(&*os(&path)).is_file() {
-                self.builtin(".", &[path], io);
+        if same_ids {
+            if let Some(env) = self.var("ENV") {
+                if !env.is_empty() {
+                    let path = self.expand_here_doc(&env, io).unwrap_or(env);
+                    if std::path::Path::new(&*os(&path)).is_file() {
+                        self.builtin(".", &[path], io);
+                    }
+                }
+            } else {
+                let mut candidates = Vec::new();
+                let home = self.var("HOME").filter(|h| !h.is_empty());
+                if let Some(h) = &home {
+                    candidates.push(format!("{}/.zrshrc", h.trim_end_matches('/')));
+                }
+                if let Some(xdg) = self.var("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+                    candidates.push(format!("{}/zrsh/rc", xdg.trim_end_matches('/')));
+                } else if let Some(h) = &home {
+                    candidates.push(format!("{}/.config/zrsh/rc", h.trim_end_matches('/')));
+                }
+                if let Some(rc) = candidates.into_iter().find(|p| std::path::Path::new(&*os(p)).is_file()) {
+                    self.builtin(".", &[rc], io);
+                }
             }
         }
     }

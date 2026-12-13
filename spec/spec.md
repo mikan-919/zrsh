@@ -46,6 +46,7 @@ zrsh は単体のシェルであり OS 全体の UNIX 商標認定を狙うわ�
 | **オプション** | POSIX `set`（`-e`, `-u`, `-f`, `-x`, `-o pipefail` 等）は必須 | POSIX 標準の `set` のみ規定どおりサポートする。zsh の `setopt` のような **言語の意味論を変える独自オプションは一切持たない**（設定できるのは対話層の見た目・補完のみ） |
 | **宣言コマンドと `local`** | `export`, `readonly`, `command` が Declaration Utility。`local` は仕様外 | `export`, `readonly`, `command` に加え、`local` を Declaration Utility としてパース時に認識する。`local` は `dash`/`bash`/`zsh` と同じく **動的スコープ**。`local` なしの代入はグローバル |
 | **配列の添字** | `"$@"` 以外の配列はない | **1始まりに固定**（`$1` や `take 2..5` と統一、切り替えなし）。要素アクセスは `${a[1]}` のみ（`$a[1]` は POSIX のグロブなので不可） |
+| **対話起動ファイル** | `$ENV` を展開して `.` で読む（実 ID と実効 ID が異なる場合は無視） | `$ENV` が設定されていれば POSIX どおりそれを読む（空文字なら読まない）。**`$ENV` 未設定時のフォールバックとして、対話モード起動時のみ `~/.zrshrc`、なければ `$XDG_CONFIG_HOME/zrsh/rc`（未設定時は `~/.config/zrsh/rc`）を読む**（非対話シェルおよび実・実効 ID 不一致時は一切読まない） |
 
 ---
 
@@ -83,6 +84,7 @@ zsh の `*(.om[1,3])` と同等の表現力を、初見でも読める構文で�
 
 ```sh
 ls *(file & size > 10MiB; sort age; take 3)
+ls *.rs(recursive & file)
 rm *.log(file & age > 30d; nomatch: empty)
 ls *(dir | link; dotfiles)
 ls *(sort -size; take 5)
@@ -107,7 +109,8 @@ ls *(sort -size; take 5)
 | **条件：種類** | `file` `dir` `link` `broken` `exec` `fifo` `socket` | ファイル種別（`broken` はリンク先が存在しないシンボリックリンク、`exec` は実行可能通常ファイル） |
 | **条件：属性** | `empty` `readable` `writable` `owner: <名前\|UID>` `group: <名前\|GID>` `symlink_target: <glob>`（別名 `target: <glob>`） | サイズ0（または空ディレクトリ）、実効権限（`access(2)`）、所有者・グループ、シンボリックリンク先のパターン一致 |
 | **条件：数値** | `size <op> <値><単位>`<br>`age <op> <値><単位>` | `<op>` は `<`, `<=`, `>`, `>=`, `=`, `!=`。<br>**サイズ単位**：`B`、`KiB`/`MiB`/`GiB`/`TiB`（1024倍）、`KB`/`MB`/`GB`/`TB`（1000倍）。単位なしの `M` 等はエラー。<br>**時間単位**（最終更新からのナノ秒精度経過時間）：`s`, `min`, `h`, `d`, `w`。曖昧な `m` や不定長の月・年はエラー |
-| **操作** | `dotfiles` | ドットファイルを対象に含める（`.` と `..` は常に除外） |
+| **操作・走査** | `recursive` | サブディレクトリを再帰的に走査する（`*.rs(recursive & file)` のように条件部にも、`*.rs(file; recursive)` のように操作部にも記述可。POSIX の `**` の意味は変えず、シンボリックリンクディレクトリは辿らないため循環リンクで無限ループしない） |
+| **操作** | `dotfiles` | ドットファイルを対象に含める（`recursive` 時はドットディレクトリにも降りる。`.` と `..` は常に除外） |
 | **操作** | `sort <キー>` | `age`（新しい順＝経過時間昇順）、`size`、`name`。先頭に `-` で降順（例：`sort -age` は古い順、`sort -size` は大きい順）。同値はパス名辞書順で決定論的に整列 |
 | **操作** | `take <N>` / `take <M>..<N>` | 1始まりで先頭 `N` 件または `M`〜`N` 番目を抽出 |
 | **操作** | `nomatch: empty` | 0件一致時にエラーではなく空リストを返す |
