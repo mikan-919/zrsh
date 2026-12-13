@@ -698,9 +698,97 @@ fn open_command_or_arith_subst(chars: &[char]) -> Option<(bool, usize)> {
     None
 }
 
+fn resolve_completion_target(
+    shell: &Shell,
+    cmd_name: &str,
+    prev_args: &[&str],
+    full_word: &str,
+) -> (Option<String>, Vec<String>) {
+    let cmd_clean = dequote(cmd_name);
+    let base = cmd_clean.rsplit('/').next().unwrap_or(&cmd_clean);
+    let direct = shell
+        .completions
+        .get(&cmd_clean)
+        .or_else(|| shell.completions.get(base))
+        .cloned();
+    if let Some(func) = direct {
+        let mut words = Vec::with_capacity(prev_args.len() + 2);
+        words.push(cmd_clean);
+        words.extend(prev_args.iter().map(|a| dequote(a)));
+        words.push(full_word.to_string());
+        return (Some(func), words);
+    }
+    if !cmd_clean.contains('/') {
+        if let Some(alias_val) = shell.aliases.get(&cmd_clean) {
+            let alias_spans = token_spans(alias_val);
+            let alias_words: Vec<String> = alias_spans
+                .into_iter()
+                .filter_map(|(t, _, _)| match t {
+                    Tok::Word(w) => Some(dequote(&w.raw)),
+                    _ => None,
+                })
+                .collect();
+            if let Some(first) = alias_words.first() {
+                let abase = first.rsplit('/').next().unwrap_or(first);
+                if let Some(func) = shell.completions.get(first).or_else(|| shell.completions.get(abase)).cloned() {
+                    let mut words = alias_words;
+                    words.extend(prev_args.iter().map(|a| dequote(a)));
+                    words.push(full_word.to_string());
+                    return (Some(func), words);
+                }
+            }
+        }
+    }
+    let mut words = Vec::with_capacity(prev_args.len() + 2);
+    words.push(cmd_clean);
+    words.extend(prev_args.iter().map(|a| dequote(a)));
+    words.push(full_word.to_string());
+    (None, words)
+}
+
+fn build_reply_cands(
+    items: Vec<String>,
+    full_start: usize,
+    full_word: &str,
+    rhs_start: usize,
+    rhs_word: &str,
+    after_eq: bool,
+) -> (usize, Vec<Cand>) {
+    let make_cand = |item: String| -> Cand {
+        let no_space = item.ends_with('/') || item.ends_with('=');
+        let text = if let Some(dir) = item.strip_suffix('/') {
+            format!("{}/", quote(dir))
+        } else if let Some(lhs) = item.strip_suffix('=') {
+            format!("{}=", quote(lhs))
+        } else {
+            quote(&item)
+        };
+        Cand { text, show: item, end: if no_space { "" } else { " " } }
+    };
+    if after_eq && !items.iter().any(|it| it.starts_with(full_word)) {
+        let mut cands: Vec<Cand> = items
+            .into_iter()
+            .filter(|it| it.starts_with(rhs_word))
+            .map(make_cand)
+            .collect();
+        cands.sort_by(|a, b| a.show.cmp(&b.show));
+        cands.dedup_by(|a, b| a.text == b.text);
+        (rhs_start, cands)
+    } else {
+        let mut cands: Vec<Cand> = items
+            .into_iter()
+            .filter(|it| it.starts_with(full_word))
+            .map(make_cand)
+            .collect();
+        cands.sort_by(|a, b| a.show.cmp(&b.show));
+        cands.dedup_by(|a, b| a.text == b.text);
+        (full_start, cands)
+    }
+}
+
 /// Completions for the word ending at `pos`: (where the replaced text
 /// starts, candidates sorted by name).
-pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usize) -> (usize, Vec<Cand>) {
+pub(crate) fn complete(shell: &mut Shell, paths: &PathCache, buf: &[char], pos: usize) -> (usize, Vec<Cand>) {
     if let Some((is_arith, inner_start)) = open_command_or_arith_subst(&buf[..pos]) {
         if !is_arith {
             let (sub_at, cands) = complete(shell, paths, &buf[inner_start..pos], pos - inner_start);
@@ -834,6 +922,10 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
             .collect();
         return (at, cands);
     }
+    let full_start = start;
+    let full_raw = raw.clone();
+    let full_word = dequote(&full_raw);
+    let command_before_eq = command;
     let (mut start, mut raw, mut command) = (start, raw, command);
     let mut after_eq = false;
     if !command || is_assignment(&raw) {
@@ -876,12 +968,66 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
         names.dedup();
         return (start, names.into_iter().map(|n| Cand { text: quote(&n), show: n, end: " " }).collect());
     }
-    // Context-aware builtin argument completion (`set -o`, `kill -s`, `trap`, `builtin`, `cd`, `.`).
+    // Explicit programmable completion (`complete <cmd> <func>`, including aliases).
+    let cmd_ctx = if !command_before_eq {
+        active_cmd_context(&spans, &roles, upto)
+    } else {
+        None
+    };
+    let mut default_comp_words: Option<Vec<String>> = None;
+    if let Some((cmd_name, ref prev_args)) = cmd_ctx {
+        let (explicit_func, comp_words) = resolve_completion_target(shell, cmd_name, prev_args, &full_word);
+        if let Some(func) = explicit_func {
+            if let Some(items) = shell.run_completion_func(&func, &comp_words) {
+                return build_reply_cands(items, full_start, &full_word, start, &word, after_eq);
+            }
+        } else {
+            default_comp_words = Some(comp_words);
+        }
+    }
+    // Context-aware builtin argument completion (`set -o`, `kill -s`, `trap`, `builtin`, `cd`, `.`, `complete`, `bindkey`).
     let mut dirs_only = false;
     let mut dot_path_files = false;
     if !command && !after_eq {
-        if let Some((cmd_name, prev_args)) = active_cmd_context(&spans, &roles, upto) {
+        if let Some((cmd_name, prev_args)) = cmd_ctx {
             match cmd_name {
+                "complete" if !word.starts_with('-') => {
+                    let has_remove = prev_args.iter().any(|a| a.starts_with('-') && a.contains('r'));
+                    let has_default = prev_args.iter().any(|a| a.starts_with('-') && a.contains('D'));
+                    let non_opt_prev = prev_args.iter().filter(|a| !a.starts_with('-')).count();
+                    if has_remove {
+                        let mut cmds: Vec<String> = shell.completions.keys().cloned().collect();
+                        cmds.retain(|c| c.starts_with(&word));
+                        cmds.sort();
+                        return (start, cmds.into_iter().map(|c| Cand { text: quote(&c), show: c, end: " " }).collect());
+                    }
+                    if has_default || non_opt_prev >= 1 {
+                        let mut funcs: Vec<String> = shell.functions.keys().cloned().collect();
+                        funcs.retain(|f| f.starts_with(&word));
+                        funcs.sort();
+                        if !funcs.is_empty() || has_default {
+                            return (start, funcs.into_iter().map(|f| Cand { text: f.clone(), show: f, end: " " }).collect());
+                        }
+                    }
+                    let mut names: Vec<String> = BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+                    names.extend(shell.functions.keys().cloned());
+                    names.extend(shell.aliases.keys().cloned());
+                    names.extend(paths.names.iter().cloned());
+                    names.retain(|n| n.starts_with(&word));
+                    names.sort();
+                    names.dedup();
+                    return (start, names.into_iter().map(|n| Cand { text: quote(&n), show: n, end: " " }).collect());
+                }
+                "bindkey" if !word.starts_with('-') => {
+                    let non_opt_prev = prev_args.iter().filter(|a| !a.starts_with('-')).count();
+                    let has_remove = prev_args.iter().any(|a| a.starts_with('-') && a.contains('r'));
+                    if !has_remove && non_opt_prev == 1 {
+                        let mut funcs: Vec<String> = shell.functions.keys().cloned().collect();
+                        funcs.retain(|f| f.starts_with(&word));
+                        funcs.sort();
+                        return (start, funcs.into_iter().map(|f| Cand { text: f.clone(), show: f, end: " " }).collect());
+                    }
+                }
                 "set" if matches!(prev_args.last(), Some(&"-o" | &"+o")) => {
                     let cands = OPTION_NAMES
                         .iter()
@@ -1009,6 +1155,8 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
                         "umask" => &["-S"],
                         "hash" => &["-r"],
                         "unalias" => &["-a"],
+                        "complete" => &["-D", "-r"],
+                        "bindkey" => &["-r"],
                         _ => &[],
                     };
                     let cands: Vec<Cand> = flags
@@ -1029,6 +1177,12 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
                 }
                 _ => {}
             }
+        }
+    }
+    // Default fallback programmable completion (`complete -D <func>`).
+    if let (Some(df), Some(comp_words)) = (shell.default_completion.clone(), default_comp_words) {
+        if let Some(items) = shell.run_completion_func(&df, &comp_words) {
+            return build_reply_cands(items, full_start, &full_word, start, &word, after_eq);
         }
     }
     // `~user` completion before `/`.
@@ -1981,27 +2135,56 @@ impl Editor {
             if std::mem::take(&mut ctrl_x) {
                 tabbed = false;
                 menu = None;
-                match key {
-                    Key::Ctrl(0x05) | Key::Char('e' | 'E') => {
-                        self.refresh(shell, &prompt, &buf, buf.len());
-                        self.end_line();
-                        return Read::VisualEdit(buf.into_iter().collect());
+                let chord = key_to_spec(&key)
+                    .map(|s| format!("^X{}", s))
+                    .or_else(|| match key {
+                        Key::Char(c) if c.is_ascii_graphic() => Some(format!("^X{}", c.to_ascii_lowercase())),
+                        _ => None,
+                    });
+                if let Some(func) = chord
+                    .as_deref()
+                    .and_then(|sp| shell.keybindings.iter().find(|(k, _)| k == sp).map(|(_, f)| f.clone()))
+                {
+                    if let Some(read) = self.apply_widget(shell, &func, &prompt, &mut buf, &mut pos, &mut undo, prev_state) {
+                        return read;
                     }
-                    Key::Ctrl(0x15 | 0x1f) | Key::Char('u' | 'U') => {
-                        is_undo = true;
-                        if let Some((ub, up)) = undo.pop() {
-                            buf = ub;
-                            pos = up;
-                        } else {
-                            out("\x07");
+                } else {
+                    match key {
+                        Key::Ctrl(0x05) | Key::Char('e' | 'E') => {
+                            self.refresh(shell, &prompt, &buf, buf.len());
+                            self.end_line();
+                            return Read::VisualEdit(buf.into_iter().collect());
                         }
+                        Key::Ctrl(0x15 | 0x1f) | Key::Char('u' | 'U') => {
+                            is_undo = true;
+                            if let Some((ub, up)) = undo.pop() {
+                                buf = ub;
+                                pos = up;
+                            } else {
+                                out("\x07");
+                            }
+                        }
+                        _ => out("\x07"),
                     }
-                    _ => out("\x07"),
                 }
                 let ghost = self.ghost_suffix(&buf, pos);
                 self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
                 let _ = is_undo;
                 continue;
+            }
+            if key != Key::Ctrl(0x18) || shell.keybindings.iter().any(|(k, _)| k == "^X") {
+                if let Some(func) = key_to_spec(&key)
+                    .and_then(|sp| shell.keybindings.iter().find(|(k, _)| *k == sp).map(|(_, f)| f.clone()))
+                {
+                    tabbed = false;
+                    menu = None;
+                    if let Some(read) = self.apply_widget(shell, &func, &prompt, &mut buf, &mut pos, &mut undo, prev_state) {
+                        return read;
+                    }
+                    let ghost = self.ghost_suffix(&buf, pos);
+                    self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
+                    continue;
+                }
             }
             let is_tab_key = matches!(key, Key::Tab | Key::BackTab);
             if !is_tab_key {
@@ -2331,6 +2514,63 @@ impl Editor {
             let ghost = if search.is_none() { self.ghost_suffix(&buf, pos) } else { String::new() };
             self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
         }
+    }
+
+    fn apply_widget(
+        &mut self,
+        shell: &mut Shell,
+        func: &str,
+        prompt: &str,
+        buf: &mut Vec<char>,
+        pos: &mut usize,
+        undo: &mut Vec<(Vec<char>, usize)>,
+        prev_state: (Vec<char>, usize),
+    ) -> Option<Read> {
+        self.raw_off();
+        let outcome = shell.run_widget(func, buf, *pos);
+        self.raw_on();
+        self.cols = term_cols();
+        if let Some(w) = outcome {
+            if w.forked && !cfg!(test) {
+                self.cursor_row = 0;
+                self.drawn_end_row = 0;
+                out(&format!("\x1b[7m%\x1b[0m{}\r\x1b[K", " ".repeat(self.cols.saturating_sub(1))));
+            }
+            *buf = w.buf;
+            *pos = w.pos;
+            if *buf != prev_state.0 {
+                if undo.len() >= 128 {
+                    undo.remove(0);
+                }
+                undo.push(prev_state);
+            }
+            if w.accept {
+                *pos = buf.len();
+                self.refresh(shell, prompt, buf, *pos);
+                self.end_line();
+                let mut line: String = buf.iter().collect();
+                line.push('\n');
+                return Some(Read::Line(line));
+            }
+        }
+        None
+    }
+}
+
+fn key_to_spec(k: &Key) -> Option<String> {
+    match k {
+        Key::Ctrl(0) => Some("^@".into()),
+        Key::Ctrl(b @ 1..=26) => Some(format!("^{}", (b + b'@') as char)),
+        Key::Ctrl(27) | Key::Esc => Some("^[".into()),
+        Key::Ctrl(28) => Some("^\\".into()),
+        Key::Ctrl(29) => Some("^]".into()),
+        Key::Ctrl(30) => Some("^^".into()),
+        Key::Ctrl(31) => Some("^_".into()),
+        Key::Tab => Some("^I".into()),
+        Key::Enter => Some("^M".into()),
+        Key::Backspace => Some("^?".into()),
+        Key::Alt(c) => Some(format!("^[{}", c.to_ascii_lowercase())),
+        _ => None,
     }
 }
 
@@ -3311,73 +3551,94 @@ mod tests {
         let mut paths = PathCache::default();
         paths.names.insert("zzexe".into());
         let texts = |(start, c): (usize, Vec<Cand>)| (start, c.into_iter().map(|c| c.text + c.end).collect::<Vec<_>>());
-        let at_end = |s: &str| {
+        let at_end = |shell: &mut Shell, s: &str| {
             let b = chars(s);
-            texts(complete(&shell, &paths, &b, b.len()))
+            texts(complete(shell, &paths, &b, b.len()))
         };
-        assert_eq!(at_end("zz"), (0, vec!["zzalias ".to_string(), "zzexe ".to_string(), "zzfunc ".to_string()]));
-        assert_eq!(at_end("echo a; zze"), (8, vec!["zzexe ".to_string()]));
-        assert_eq!(at_end("echo $ZZVAR_O"), (6, vec!["ZZVAR_ONE".to_string()]));
-        assert_eq!(at_end("echo \"${ZZVAR_T"), (8, vec!["ZZVAR_TWO}".to_string()]));
+        assert_eq!(at_end(&mut shell, "zz"), (0, vec!["zzalias ".to_string(), "zzexe ".to_string(), "zzfunc ".to_string()]));
+        assert_eq!(at_end(&mut shell, "echo a; zze"), (8, vec!["zzexe ".to_string()]));
+        assert_eq!(at_end(&mut shell, "echo $ZZVAR_O"), (6, vec!["ZZVAR_ONE".to_string()]));
+        assert_eq!(at_end(&mut shell, "echo \"${ZZVAR_T"), (8, vec!["ZZVAR_TWO}".to_string()]));
         // Files: quoted, `/` after directories, dotfiles only when asked.
         let d = tmpdir("complete");
         std::fs::create_dir(d.join("sub dir")).unwrap();
         std::fs::write(d.join("a&b"), "").unwrap();
         std::fs::write(d.join(".hidden"), "").unwrap();
         let ds = d.to_str().unwrap();
-        assert_eq!(at_end(&format!("cat {}/s", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
-        assert_eq!(at_end(&format!("cat {}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
-        assert_eq!(at_end(&format!("cat {}/", ds)).1.len(), 2);
-        assert_eq!(at_end(&format!("cat {}/.h", ds)).1, vec![format!("{}/.hidden ", ds)]);
+        assert_eq!(at_end(&mut shell, &format!("cat {}/s", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
+        assert_eq!(at_end(&mut shell, &format!("cat {}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
+        assert_eq!(at_end(&mut shell, &format!("cat {}/", ds)).1.len(), 2);
+        assert_eq!(at_end(&mut shell, &format!("cat {}/.h", ds)).1, vec![format!("{}/.hidden ", ds)]);
         // After a redirection, and in a quoted word being typed.
-        assert_eq!(at_end(&format!("echo >{}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
-        assert_eq!(at_end(&format!("cat \"{}/sub", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
+        assert_eq!(at_end(&mut shell, &format!("echo >{}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
+        assert_eq!(at_end(&mut shell, &format!("cat \"{}/sub", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
         // `cd` completes directories only; `VAR=path` and `--opt=path` complete after `=`.
-        assert_eq!(at_end(&format!("cd {}/", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
-        assert_eq!(at_end(&format!("OUT={}/s", ds)), (4, vec![format!("{}/sub\\ dir/", ds)]));
-        assert_eq!(at_end(&format!("export OUT={}/s", ds)), (11, vec![format!("{}/sub\\ dir/", ds)]));
-        assert_eq!(at_end(&format!("cmd --out={}/a", ds)), (10, vec![format!("{}/a\\&b ", ds)]));
+        assert_eq!(at_end(&mut shell, &format!("cd {}/", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
+        assert_eq!(at_end(&mut shell, &format!("OUT={}/s", ds)), (4, vec![format!("{}/sub\\ dir/", ds)]));
+        assert_eq!(at_end(&mut shell, &format!("export OUT={}/s", ds)), (11, vec![format!("{}/sub\\ dir/", ds)]));
+        assert_eq!(at_end(&mut shell, &format!("cmd --out={}/a", ds)), (10, vec![format!("{}/a\\&b ", ds)]));
         // Array/assoc methods, `${assoc.keys}`, glob qualifiers, and builtin options/signals.
         assert!(resolves(&shell, &paths, "arr.push(3)"));
         assert!(resolves(&shell, &paths, "map.has(k)"));
         assert!(!resolves(&shell, &paths, "arr.has(1)"));
-        assert_eq!(at_end("arr.p"), (4, vec!["pop() ".into(), "push(".into()]));
-        assert_eq!(at_end("map.h"), (4, vec!["has(".into()]));
-        assert_eq!(at_end("echo ${map.k"), (11, vec!["keys}".into()]));
-        assert_eq!(at_end("ls *.rs(br"), (8, vec!["broken".into()]));
-        assert_eq!(at_end("ls *.rs(rec"), (8, vec!["recursive".into()]));
-        assert_eq!(at_end("ls *.rs(file; rec"), (14, vec!["recursive".into()]));
-        assert_eq!(at_end("ls *.rs(symlink_t"), (8, vec!["symlink_target: ".into()]));
-        assert_eq!(at_end("ls *(file; sort -s"), (16, vec!["-size".into()]));
-        assert_eq!(at_end("set -o pipe"), (7, vec!["pipefail ".into()]));
-        assert_eq!(at_end("kill -s USR"), (8, vec!["USR1 ".into(), "USR2 ".into()]));
-        assert_eq!(at_end("trap ':' EX"), (9, vec!["EXIT ".into()]));
-        assert_eq!(at_end("builtin ul"), (8, vec!["ulimit ".into()]));
-        assert_eq!(at_end("type zzf"), (5, vec!["zzfunc ".into()]));
-        assert_eq!(at_end("command -v zze"), (11, vec!["zzexe ".into()]));
-        assert_eq!(at_end("export ZZVAR_O"), (7, vec!["ZZVAR_ONE ".into()]));
-        assert_eq!(at_end("unset -f zz"), (9, vec!["zzfunc ".into()]));
-        assert_eq!(at_end("unalias zza"), (8, vec!["zzalias ".into()]));
+        assert_eq!(at_end(&mut shell, "arr.p"), (4, vec!["pop() ".into(), "push(".into()]));
+        assert_eq!(at_end(&mut shell, "map.h"), (4, vec!["has(".into()]));
+        assert_eq!(at_end(&mut shell, "echo ${map.k"), (11, vec!["keys}".into()]));
+        assert_eq!(at_end(&mut shell, "ls *.rs(br"), (8, vec!["broken".into()]));
+        assert_eq!(at_end(&mut shell, "ls *.rs(rec"), (8, vec!["recursive".into()]));
+        assert_eq!(at_end(&mut shell, "ls *.rs(file; rec"), (14, vec!["recursive".into()]));
+        assert_eq!(at_end(&mut shell, "ls *.rs(symlink_t"), (8, vec!["symlink_target: ".into()]));
+        assert_eq!(at_end(&mut shell, "ls *(file; sort -s"), (16, vec!["-size".into()]));
+        assert_eq!(at_end(&mut shell, "set -o pipe"), (7, vec!["pipefail ".into()]));
+        assert_eq!(at_end(&mut shell, "kill -s USR"), (8, vec!["USR1 ".into(), "USR2 ".into()]));
+        assert_eq!(at_end(&mut shell, "trap ':' EX"), (9, vec!["EXIT ".into()]));
+        assert_eq!(at_end(&mut shell, "builtin ul"), (8, vec!["ulimit ".into()]));
+        assert_eq!(at_end(&mut shell, "type zzf"), (5, vec!["zzfunc ".into()]));
+        assert_eq!(at_end(&mut shell, "command -v zze"), (11, vec!["zzexe ".into()]));
+        assert_eq!(at_end(&mut shell, "export ZZVAR_O"), (7, vec!["ZZVAR_ONE ".into()]));
+        assert_eq!(at_end(&mut shell, "unset -f zz"), (9, vec!["zzfunc ".into()]));
+        assert_eq!(at_end(&mut shell, "unalias zza"), (8, vec!["zzalias ".into()]));
         // Recursive completion inside unclosed `$(...)` and `$((...` arithmetic.
-        assert_eq!(at_end("x=$(zze"), (4, vec!["zzexe ".into()]));
-        assert_eq!(at_end("echo \"$(ls *.rs(rec"), (16, vec!["recursive".into()]));
-        assert_eq!(at_end("x=$(echo $(zze"), (11, vec!["zzexe ".into()]));
-        assert_eq!(at_end("echo $((1 + ZZVAR_O"), (12, vec!["ZZVAR_ONE".into()]));
-        assert_eq!(at_end("zrsh --ver"), (5, vec!["--version ".into()]));
-        assert_eq!(at_end("ulimit -H"), (7, vec!["-H ".into()]));
-        assert_eq!(at_end("fc -"), (3, vec!["-e ".into(), "-l ".into(), "-n ".into(), "-r ".into(), "-s ".into()]));
-        let (_, c) = complete(&shell, &paths, &chars("zz"), 2);
+        assert_eq!(at_end(&mut shell, "x=$(zze"), (4, vec!["zzexe ".into()]));
+        assert_eq!(at_end(&mut shell, "echo \"$(ls *.rs(rec"), (16, vec!["recursive".into()]));
+        assert_eq!(at_end(&mut shell, "x=$(echo $(zze"), (11, vec!["zzexe ".into()]));
+        assert_eq!(at_end(&mut shell, "echo $((1 + ZZVAR_O"), (12, vec!["ZZVAR_ONE".into()]));
+        assert_eq!(at_end(&mut shell, "zrsh --ver"), (5, vec!["--version ".into()]));
+        assert_eq!(at_end(&mut shell, "ulimit -H"), (7, vec!["-H ".into()]));
+        assert_eq!(at_end(&mut shell, "fc -"), (3, vec!["-e ".into(), "-l ".into(), "-n ".into(), "-r ".into(), "-s ".into()]));
+        // Programmable completion (`complete`), alias forwarding, `return 1` file fallback, and `-D`.
+        shell.run_script(
+            "_git() {\n\
+               case $# in\n\
+                 2) reply=(checkout commit --author=) ;;\n\
+                 3) [ \"$2\" = checkout ] && reply=(main dev) || return 1 ;;\n\
+                 *) return 1 ;;\n\
+               esac\n\
+             }\n\
+             alias g='git'\n\
+             alias gco='git checkout'\n\
+             complete git _git\n",
+            &[],
+        );
+        assert_eq!(at_end(&mut shell, "git ch"), (4, vec!["checkout ".into()]));
+        assert_eq!(at_end(&mut shell, "git --au"), (4, vec!["--author=".into()]));
+        assert_eq!(at_end(&mut shell, "g co"), (2, vec!["commit ".into()]));
+        assert_eq!(at_end(&mut shell, "gco m"), (4, vec!["main ".into()]));
+        assert_eq!(at_end(&mut shell, &format!("git commit {}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
+        assert_eq!(at_end(&mut shell, "complete git zzf"), (13, vec!["zzfunc ".into()]));
+        assert_eq!(at_end(&mut shell, "bindkey '^G' zzf"), (13, vec!["zzfunc ".into()]));
+        let (_, c) = complete(&mut shell, &paths, &chars("zz"), 2);
         assert_eq!(common_prefix(&c), "zz");
         std::fs::create_dir(d.join("cdpath_proj")).unwrap();
         std::fs::write(d.join("path_helper.sh"), ":").unwrap();
         shell.globals.insert("CDPATH".into(), ds.into());
         shell.globals.insert("PATH".into(), ds.into());
         assert_eq!(
-            texts(complete(&shell, &paths, &chars("cd cdpath_p"), 11)),
+            texts(complete(&mut shell, &paths, &chars("cd cdpath_p"), 11)),
             (3, vec!["cdpath_proj/".to_string()])
         );
         assert_eq!(
-            texts(complete(&shell, &paths, &chars(". path_help"), 11)),
+            texts(complete(&mut shell, &paths, &chars(". path_help"), 11)),
             (2, vec!["path_helper.sh ".to_string()])
         );
         std::fs::remove_dir_all(&d).unwrap();
@@ -3580,6 +3841,26 @@ mod tests {
         assert_eq!(
             run_emacs(&mut shell, "echo draft\x18\x05"),
             Read::VisualEdit("echo draft".into())
+        );
+        // `bindkey` widget (`Alt-S` toggles `sudo `, undoable with `Ctrl-_`, and `^X^G` sets ACCEPT=1).
+        shell.run_script(
+            "_sudo() { BUFFER=\"sudo $BUFFER\"; }\n\
+             _run_now() { BUFFER=\"echo $BUFFER:$CURSOR\"; ACCEPT=1; }\n\
+             bindkey Alt-s _sudo\n\
+             bindkey '^X^G' _run_now\n",
+            &[],
+        );
+        assert_eq!(
+            run_emacs(&mut shell, "ls -l\x1bs\r"),
+            Read::Line("sudo ls -l\n".into())
+        );
+        assert_eq!(
+            run_emacs(&mut shell, "ls -l\x1bs\x1f\r"),
+            Read::Line("ls -l\n".into())
+        );
+        assert_eq!(
+            run_emacs(&mut shell, "abc\x02\x18\x07"),
+            Read::Line("echo abc:2\n".into())
         );
     }
 }

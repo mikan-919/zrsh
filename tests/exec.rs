@@ -1065,6 +1065,48 @@ set | grep '^__zrsh_'
     );
 }
 
+#[test]
+fn extensible_core_complete_bindkey_and_examples_zrshrc() {
+    let dir = format!("/tmp/zrsh-test-{}-zrshrc", std::process::id());
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(format!("{}/d1", dir)).unwrap();
+    fs::create_dir_all(format!("{}/d2", dir)).unwrap();
+    let rc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/zrshrc");
+
+    let script = format!(
+        r#"
+HOME="{dir}"
+cd "{dir}"
+. "{rc}"
+pushd d1
+pushd ../d2
+pushd
+popd
+popd
+complete
+bindkey
+complete -r git
+complete -D _complete_cargo
+complete
+bindkey -r Alt-s
+bindkey
+"#,
+        dir = dir,
+        rc = rc_path.display()
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "~/d1 ~\n~/d2 ~/d1 ~\n~/d1 ~/d2 ~\n~/d2 ~\n~\ncomplete cargo _complete_cargo\ncomplete git _complete_git\nbindkey '^T' _fzf_insert_file\nbindkey '^[s' _toggle_sudo\ncomplete -D _complete_cargo\ncomplete cargo _complete_cargo\nbindkey '^T' _fzf_insert_file\n"
+    );
+}
+
+
 
 
 

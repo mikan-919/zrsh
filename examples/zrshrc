@@ -1,0 +1,153 @@
+# examples/zrshrc — zrsh 最小コアを拡張する設定サンプル
+# ~/.zrshrc（または ~/.config/zrsh/rc）に置いて利用します。
+
+# ------------------------------------------------------------------
+# 1. ディレクトリスタック (pushd / popd / dirs) — 1始まり配列 + command cd
+# ------------------------------------------------------------------
+DIRSTACK=()
+
+pushd() {
+    local old="$PWD"
+    if [ "$#" -eq 0 ]; then
+        if [ "${#DIRSTACK}" -eq 0 ]; then
+            printf 'pushd: no other directory\n' >&2
+            return 1
+        fi
+        local top="${DIRSTACK[${#DIRSTACK}]}"
+        command cd "$top" || return 1
+        DIRSTACK.set("${#DIRSTACK}" "$old")
+    else
+        command cd "$1" || return 1
+        DIRSTACK.push("$old")
+    fi
+    dirs
+}
+
+popd() {
+    if [ "${#DIRSTACK}" -eq 0 ]; then
+        printf 'popd: directory stack empty\n' >&2
+        return 1
+    fi
+    local target="${DIRSTACK[${#DIRSTACK}]}"
+    DIRSTACK.pop()
+    command cd "$target" || return 1
+    dirs
+}
+
+dirs() {
+    case "$PWD" in
+        "$HOME") printf '~' ;;
+        "$HOME"/*) printf '~/%s' "${PWD#"$HOME"/}" ;;
+        *) printf '%s' "$PWD" ;;
+    esac
+    local i="${#DIRSTACK}"
+    while [ "$i" -ge 1 ]; do
+        local d="${DIRSTACK[$i]}"
+        case "$d" in
+            "$HOME") printf ' ~' ;;
+            "$HOME"/*) printf ' ~/%s' "${d#"$HOME"/}" ;;
+            *) printf ' %s' "$d" ;;
+        esac
+        i=$((i - 1))
+    done
+    printf '\n'
+}
+
+# ------------------------------------------------------------------
+# 2. プロンプト (PS1) — POSIX 標準のコマンド置換のみ（$? は自動保持）
+# ------------------------------------------------------------------
+_zrsh_prompt() {
+    local st=$?
+    local dir="$PWD"
+    case "$dir" in
+        "$HOME") dir="~" ;;
+        "$HOME"/*) dir="~/${dir#"$HOME"/}" ;;
+    esac
+    local branch=""
+    if command -v git >/dev/null 2>&1; then
+        local b
+        b=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
+        [ -n "$b" ] && branch=" ($b)"
+    fi
+    if [ "$st" -ne 0 ]; then
+        printf '[%d] %s%s $ ' "$st" "$dir" "$branch"
+    else
+        printf '%s%s $ ' "$dir" "$branch"
+    fi
+}
+PS1='$(_zrsh_prompt)'
+
+# ------------------------------------------------------------------
+# 3. プログラマブル補完 (complete <cmd> <func>)
+#    "$1"=コマンド名, "$2..$#"=カーソルまでの引数（最終引数が入力中プレフィックス）
+#    reply=(...) に候補を格納して 0 で終了、return 1 で通常のファイル補完へ委譲
+# ------------------------------------------------------------------
+_complete_git() {
+    case $# in
+        2)
+            reply=(
+                add bisect branch checkout cherry-pick clean clone commit
+                diff fetch grep init log merge mv pull push rebase
+                reset restore revert rm show stash status switch tag worktree
+            )
+            ;;
+        3)
+            case "$2" in
+                checkout|switch|merge|rebase)
+                    git for-each-ref --format='%(refname:short)' refs/heads refs/tags 2>/dev/null \
+                        | tr '\n' '\0' | collect reply
+                    [ "${#reply}" -gt 0 ] || return 1
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+complete git _complete_git
+
+_complete_cargo() {
+    local args=("$@")
+    case $# in
+        2)
+            reply=(add bench build check clean clippy doc fetch fix fmt init install new publish remove run rustc search test tree uninstall update)
+            ;;
+        *)
+            case "${args[${#args}]}" in
+                -*)
+                    reply=(--all-features --all-targets --bins --examples --features= --lib --locked --no-default-features --package= --profile= --quiet --release --target= --tests --verbose)
+                    ;;
+                *)
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+}
+complete cargo _complete_cargo
+
+# ------------------------------------------------------------------
+# 4. 行エディタ拡張ウィジェット (bindkey <key> <func>)
+#    BUFFER（編集中の行）, CURSOR（文字位置）, ACCEPT（1 で即時実行）
+# ------------------------------------------------------------------
+# Alt-S: 行頭の `sudo ` をトグル
+_toggle_sudo() {
+    case "$BUFFER" in
+        "sudo "*) BUFFER="${BUFFER#sudo }" ;;
+        *) BUFFER="sudo $BUFFER" ;;
+    esac
+}
+bindkey 'Alt-s' _toggle_sudo
+
+# Ctrl-T: fzf があればファイルを選択してカーソル末尾へ追記
+_fzf_insert_file() {
+    command -v fzf >/dev/null 2>&1 || return 0
+    local picked
+    picked=$(fzf --height=40% --reverse </dev/tty) || return 0
+    [ -n "$picked" ] && BUFFER="${BUFFER}${picked}"
+}
+bindkey '^T' _fzf_insert_file

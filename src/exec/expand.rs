@@ -697,11 +697,23 @@ impl Shell {
 
 
     pub(super) fn resolve_key(&self, s: &str) -> String {
-        if let Some(rest) = s.strip_prefix('$') {
-            self.var(rest.trim_start_matches('{').trim_end_matches('}')).unwrap_or_default()
-        } else {
-            s.to_string()
+        if let Some(expr) = s.strip_prefix("$((").and_then(|r| r.strip_suffix("))")) {
+            let mut tmp = self.clone();
+            return eval_arith(expr, &mut tmp).map(|n| n.to_string()).unwrap_or_default();
         }
+        if let Some(inner) = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+            return match self.expand_parameter(inner, true) {
+                Ok(Expansion::Scalar(v)) => v,
+                _ => String::new(),
+            };
+        }
+        if let Some(rest) = s.strip_prefix('$') {
+            return match self.expand_parameter(rest, true) {
+                Ok(Expansion::Scalar(v)) => v,
+                _ => String::new(),
+            };
+        }
+        s.to_string()
     }
 
 
@@ -804,7 +816,18 @@ impl Shell {
                 }
                 if e < chars.len() && chars[e] == '[' {
                     let mut close = e + 1;
-                    while close < chars.len() && chars[close] != ']' {
+                    let mut depth = 1usize;
+                    while close < chars.len() {
+                        match chars[close] {
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
                         close += 1;
                     }
                     if close >= chars.len() {

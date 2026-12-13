@@ -523,12 +523,19 @@ fn line_editor_on_a_pty() {
     pty.send("echo one two\x17\x1f\x1bt\r");
     pty.wait_for("two one\r\n");
     pty.prompt();
+    // Programmable `complete` + `bindkey` widget on a real PTY:
+    pty.send("_c() { reply=(deploy destroy); }; complete mytool _c; _w() { BUFFER=\"echo [$BUFFER]\"; }; bindkey '^G' _w\r");
+    pty.prompt();
+    pty.send("mytool dep\t\x07\r");
+    pty.wait_for("[mytool deploy ]\r\n");
+    pty.prompt();
     pty.send("exit\r");
     let out = pty.finish();
     assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 3, "{out:?}");
     assert_eq!(out.matches("last=uniquefile_abc\r\n").count(), 2, "{out:?}");
     assert!(out.contains("xyz\r\n"), "{out:?}");
     assert!(out.contains("two one\r\n"), "{out:?}");
+    assert!(out.contains("[mytool deploy ]\r\n"), "{out:?}");
     assert!(out.contains("m=cycle_a\r\n"), "{out:?}");
     assert!(out.contains("paste_1\r\npaste_2\r\n"), "{out:?}");
     assert!(out.contains("警告: echo"), "{out:?}");
@@ -536,7 +543,7 @@ fn line_editor_on_a_pty() {
     let saved = std::fs::read_to_string(&hist).unwrap();
     assert_eq!(
         saved,
-        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\necho last=uniquefile_abc\necho xyz\necho two one\nexit\n"
+        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\necho last=uniquefile_abc\necho xyz\necho two one\n_c() { reply=(deploy destroy); }; complete mytool _c; _w() { BUFFER=\"echo [$BUFFER]\"; }; bindkey '^G' _w\necho [mytool deploy ]\nexit\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

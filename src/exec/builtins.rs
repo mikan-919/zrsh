@@ -5,7 +5,8 @@ use super::*;
 pub(crate) const BUILTIN_NAMES: &[&str] = &[
     ":", ".", "break", "cd", "continue", "eval", "exec", "exit", "export", "false", "local", "printf", "pwd", "read",
     "readonly", "return", "set", "shift", "test", "[", "times", "trap", "true", "type", "ulimit", "umask", "unset",
-    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg", "hash", "fc",
+    "wait", "echo", "command", "collect", "getopts", "alias", "unalias", "kill", "builtin", "jobs", "fg", "bg", "hash",
+    "fc", "complete", "bindkey",
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
@@ -14,7 +15,9 @@ pub(crate) fn is_builtin(name: &str) -> bool {
         ":" | "." | "break" | "cd" | "continue" | "eval" | "exec" | "exit" | "export"
             | "false" | "local" | "printf" | "pwd" | "read" | "readonly" | "return"
             | "set" | "shift" | "test" | "[" | "times" | "trap" | "true" | "type"
-            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect" | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg" | "bg" | "hash" | "fc"
+            | "ulimit" | "umask" | "unset" | "wait" | "echo" | "command" | "collect"
+            | "getopts" | "alias" | "unalias" | "kill" | "builtin" | "jobs" | "fg"
+            | "bg" | "hash" | "fc" | "complete" | "bindkey"
     )
 }
 
@@ -581,6 +584,8 @@ impl Shell {
             }
             "read" => self.builtin_read(args, io),
             "collect" => self.builtin_collect(args, io),
+            "complete" => self.builtin_complete(args, io),
+            "bindkey" => self.builtin_bindkey(args, io),
             "test" | "[" => {
                 let a = match (name, args.split_last()) {
                     ("[", Some((last, rest))) if last == "]" => rest,
@@ -1692,4 +1697,335 @@ impl Shell {
         Flow::normal(if eof { 1 } else { 0 })
     }
 
+    /// `complete [-D func | -r [-D] [cmd...] | cmd... func]`
+    pub(super) fn builtin_complete(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.is_empty() {
+            let mut out = String::new();
+            if let Some(df) = &self.default_completion {
+                out.push_str(&format!("complete -D {}\n", df));
+            }
+            let mut pairs: Vec<(&String, &String)> = self.completions.iter().collect();
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            for (cmd, func) in pairs {
+                out.push_str(&format!("complete {} {}\n", trace_quote(cmd), func));
+            }
+            self.write_str(io, &out);
+            return Flow::normal(0);
+        }
+        let mut remove = false;
+        let mut default_flag = false;
+        let mut i = 0;
+        while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+            i += 1;
+            if a == "--" {
+                break;
+            }
+            for c in a[1..].chars() {
+                match c {
+                    'r' => remove = true,
+                    'D' => default_flag = true,
+                    _ => {
+                        self.error(&format!("complete: -{}: invalid option", c), io);
+                        return Flow::normal(2);
+                    }
+                }
+            }
+        }
+        let rest = &args[i..];
+        if remove {
+            if !default_flag && rest.is_empty() {
+                self.error("complete: -r requires a command name or -D", io);
+                return Flow::normal(2);
+            }
+            if default_flag {
+                self.default_completion = None;
+            }
+            for cmd in rest {
+                self.completions.remove(cmd);
+            }
+            return Flow::normal(0);
+        }
+        if default_flag {
+            if rest.len() != 1 || !valid_name(&rest[0]) {
+                self.error("complete: -D requires a valid function name", io);
+                return Flow::normal(2);
+            }
+            self.default_completion = Some(rest[0].clone());
+            return Flow::normal(0);
+        }
+        if rest.len() < 2 {
+            self.error("complete: usage: complete [-D func | -r [-D] [cmd...] | cmd... func]", io);
+            return Flow::normal(2);
+        }
+        let (func, cmds) = rest.split_last().unwrap();
+        if !valid_name(func) {
+            self.error(&format!("complete: {}: invalid function name", func), io);
+            return Flow::normal(2);
+        }
+        if cmds.iter().any(|c| c.is_empty()) {
+            self.error("complete: empty command name", io);
+            return Flow::normal(2);
+        }
+        for cmd in cmds {
+            self.completions.insert(cmd.clone(), func.clone());
+        }
+        Flow::normal(0)
+    }
+
+    /// `bindkey [-r key... | key func]`
+    pub(super) fn builtin_bindkey(&mut self, args: &[String], io: &Io) -> Flow {
+        if args.is_empty() {
+            let mut pairs = self.keybindings.clone();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = String::new();
+            for (k, f) in pairs {
+                out.push_str(&format!("bindkey {} {}\n", single_quote(&k), f));
+            }
+            self.write_str(io, &out);
+            return Flow::normal(0);
+        }
+        let mut remove = false;
+        let mut i = 0;
+        while let Some(a) = args.get(i).filter(|a| a.starts_with('-') && a.len() > 1) {
+            i += 1;
+            if a == "--" {
+                break;
+            }
+            for c in a[1..].chars() {
+                match c {
+                    'r' => remove = true,
+                    _ => {
+                        self.error(&format!("bindkey: -{}: invalid option", c), io);
+                        return Flow::normal(2);
+                    }
+                }
+            }
+        }
+        let rest = &args[i..];
+        if remove {
+            if rest.is_empty() {
+                self.error("bindkey: -r requires a key specification", io);
+                return Flow::normal(2);
+            }
+            for raw in rest {
+                let norm = match normalize_keyspec(raw) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.error(&format!("bindkey: {}", e), io);
+                        return Flow::normal(2);
+                    }
+                };
+                self.keybindings.retain(|(k, _)| k != &norm);
+            }
+            return Flow::normal(0);
+        }
+        if rest.len() != 2 {
+            self.error("bindkey: usage: bindkey [-r key... | key func]", io);
+            return Flow::normal(2);
+        }
+        let norm = match normalize_keyspec(&rest[0]) {
+            Ok(k) => k,
+            Err(e) => {
+                self.error(&format!("bindkey: {}", e), io);
+                return Flow::normal(2);
+            }
+        };
+        let func = &rest[1];
+        if !valid_name(func) {
+            self.error(&format!("bindkey: {}: invalid function name", func), io);
+            return Flow::normal(2);
+        }
+        if let Some(existing) = self.keybindings.iter_mut().find(|(k, _)| k == &norm) {
+            existing.1 = func.clone();
+        } else {
+            self.keybindings.push((norm, func.clone()));
+        }
+        Flow::normal(0)
+    }
+
+    /// Execute a completion function in an isolated in-process subshell with
+    /// `"$@"` set to `words` and local `reply=()`. Returns `None` on non-zero
+    /// status (signaling fallback to default path completion).
+    pub(crate) fn run_completion_func(&mut self, func_name: &str, words: &[String]) -> Option<Vec<String>> {
+        let body = self.functions.get(func_name)?.clone();
+        let sink: Capture = Rc::new(RefCell::new(Vec::new()));
+        let io = Io {
+            stdin: InputStream::Bytes(Rc::new(RefCell::new(io::Cursor::new(Vec::new())))),
+            stdout: OutputStream::Capture(sink.clone()),
+            stderr: OutputStream::Capture(sink),
+            extra: Vec::new(),
+        };
+        let out_cell: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
+        let out_ref = out_cell.clone();
+        let ctx = ExecCtx { suppress_errexit: true, in_function: true };
+        let saved_last_subst = self.last_subst_status;
+        let saved_subst_fail = self.subst_failure.clone();
+        self.run_subshell(&io, &ctx, |sub, c| {
+            sub.opts.xtrace = false;
+            sub.opts.errexit = false;
+            sub.strict = false;
+            sub.set_positional_params(words.to_vec());
+            sub.push_local_frame();
+            sub.make_local_array("reply", false);
+            let flow = sub.exec_list(&body, &io, c);
+            let status = if matches!(flow.kind, FlowKind::Return | FlowKind::Normal) {
+                flow.status
+            } else {
+                1
+            };
+            if status == 0 {
+                *out_ref.borrow_mut() = Some(sub.array_values("reply").unwrap_or_default());
+            }
+            Flow::normal(status)
+        });
+        self.last_subst_status = saved_last_subst;
+        self.subst_failure = saved_subst_fail;
+        let res = out_cell.borrow_mut().take();
+        res
+    }
+
+    /// Execute a `bindkey` widget function in the live shell with local
+    /// `BUFFER`, `CURSOR`, and `ACCEPT` bindings while preserving `$?` and `"$@"`.
+    pub(crate) fn run_widget(&mut self, func_name: &str, buf: &[char], pos: usize) -> Option<WidgetOutcome> {
+        let body = self.functions.get(func_name)?.clone();
+        let saved_status = self.status;
+        let saved_xtrace = self.opts.xtrace;
+        let saved_errexit = self.opts.errexit;
+        let saved_strict = self.strict;
+        let saved_last_subst = self.last_subst_status;
+        let saved_subst_fail = self.subst_failure.clone();
+        let saved_positional = self.positional.clone();
+        let forks_before = self.profile.forks;
+
+        self.opts.xtrace = false;
+        self.opts.errexit = false;
+        self.strict = false;
+        let old_buf: String = buf.iter().collect();
+        let old_cur = pos.to_string();
+        self.push_local_frame();
+        self.make_local("BUFFER");
+        self.set_var("BUFFER", old_buf.clone());
+        self.make_local("CURSOR");
+        self.set_var("CURSOR", old_cur.clone());
+        self.make_local("ACCEPT");
+        self.set_var("ACCEPT", "0");
+
+        let mut ctx = ExecCtx { suppress_errexit: true, in_function: true };
+        let _ = self.exec_list(&body, &Io::default(), &mut ctx);
+
+        let new_buf_str = self.var("BUFFER").unwrap_or_default();
+        let new_cur_str = self.var("CURSOR").unwrap_or_default();
+        let accept = self.var("ACCEPT").as_deref() == Some("1");
+        self.pop_locals();
+
+        self.positional = saved_positional;
+        self.status = saved_status;
+        self.opts.xtrace = saved_xtrace;
+        self.opts.errexit = saved_errexit;
+        self.strict = saved_strict;
+        self.last_subst_status = saved_last_subst;
+        self.subst_failure = saved_subst_fail;
+
+        let new_buf: Vec<char> = new_buf_str.chars().collect();
+        let new_pos = if new_cur_str != old_cur {
+            new_cur_str.trim().parse::<usize>().unwrap_or(new_buf.len()).min(new_buf.len())
+        } else if new_buf_str != old_buf {
+            new_buf.len()
+        } else {
+            pos.min(new_buf.len())
+        };
+        Some(WidgetOutcome {
+            buf: new_buf,
+            pos: new_pos,
+            accept,
+            forked: self.profile.forks > forks_before,
+        })
+    }
 }
+
+pub(crate) struct WidgetOutcome {
+    pub buf: Vec<char>,
+    pub pos: usize,
+    pub accept: bool,
+    pub forked: bool,
+}
+
+fn parse_one_key(s: &str) -> Option<(String, &str)> {
+    let lower_ctrl = s
+        .strip_prefix("Ctrl-")
+        .or_else(|| s.strip_prefix("ctrl-"))
+        .or_else(|| s.strip_prefix("C-"))
+        .or_else(|| s.strip_prefix("c-"));
+    if let Some(rest) = lower_ctrl {
+        let mut it = rest.chars();
+        let c = it.next()?;
+        let up = c.to_ascii_uppercase();
+        if c == '?' {
+            return Some(("^?".into(), it.as_str()));
+        }
+        if matches!(up, '@'..='_') {
+            return Some((format!("^{}", up), it.as_str()));
+        }
+        return None;
+    }
+    let lower_alt = s
+        .strip_prefix("Alt-")
+        .or_else(|| s.strip_prefix("alt-"))
+        .or_else(|| s.strip_prefix("M-"))
+        .or_else(|| s.strip_prefix("m-"));
+    if let Some(rest) = lower_alt {
+        let mut it = rest.chars();
+        let c = it.next()?;
+        if c.is_ascii_graphic() {
+            return Some((format!("^[{}", c.to_ascii_lowercase()), it.as_str()));
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("^[") {
+        let mut it = rest.chars();
+        if let Some(c) = it.next() {
+            if c.is_ascii_graphic() {
+                return Some((format!("^[{}", c.to_ascii_lowercase()), it.as_str()));
+            }
+        } else {
+            return Some(("^[".into(), ""));
+        }
+    }
+    if let Some(rest) = s.strip_prefix('^') {
+        let mut it = rest.chars();
+        let c = it.next()?;
+        let up = c.to_ascii_uppercase();
+        if c == '?' {
+            return Some(("^?".into(), it.as_str()));
+        }
+        if matches!(up, '@'..='_') {
+            return Some((format!("^{}", up), it.as_str()));
+        }
+    }
+    None
+}
+
+pub(crate) fn normalize_keyspec(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if let Some((k1, rest)) = parse_one_key(s) {
+        if rest.is_empty() {
+            return Ok(k1);
+        }
+        if k1 == "^X" {
+            let r = rest.trim_start();
+            if let Some((k2, tail)) = parse_one_key(r) {
+                if tail.is_empty() {
+                    return Ok(format!("^X{}", k2));
+                }
+            }
+            let mut it = r.chars();
+            if let (Some(c), None) = (it.next(), it.next()) {
+                if c.is_ascii_graphic() {
+                    return Ok(format!("^X{}", c.to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+    Err(format!("{}: invalid key specification", raw))
+}
+

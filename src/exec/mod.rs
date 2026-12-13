@@ -139,6 +139,12 @@ pub struct Shell {
     pending_error: Option<String>,
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
     pub aliases: std::collections::HashMap<String, String>,
+    /// Programmable completions registered via `complete <cmd> <func>`.
+    pub completions: HashMap<String, String>,
+    /// Default fallback completion function registered via `complete -D <func>`.
+    pub default_completion: Option<String>,
+    /// Custom Emacs line-editor widgets registered via `bindkey <key> <func>`.
+    pub keybindings: Vec<(String, String)>,
     /// Asynchronous lists not yet waited for or reported, oldest first; a
     /// job that stops moves to the end (it becomes the current job).
     jobs: Vec<Job>,
@@ -245,6 +251,9 @@ impl Default for Shell {
             pending_error: None,
             functions: HashMap::default(),
             aliases: std::collections::HashMap::new(),
+            completions: HashMap::default(),
+            default_completion: None,
+            keybindings: Vec::new(),
             jobs: Vec::new(),
             job_sigs: false,
             tstp_caught: false,
@@ -630,7 +639,14 @@ impl Shell {
     /// command and `!!` into `!` (POSIX leaves the order open; zsh's).
     fn prompt(&mut self, name: &str) -> String {
         let raw = self.var(name).unwrap_or_default();
+        let saved_xtrace = self.opts.xtrace;
+        let saved_last_subst = self.last_subst_status;
+        let saved_subst_fail = self.subst_failure.clone();
+        self.opts.xtrace = false;
         let text = self.expand_here_doc(&raw, &Io::default()).unwrap_or(raw);
+        self.opts.xtrace = saved_xtrace;
+        self.last_subst_status = saved_last_subst;
+        self.subst_failure = saved_subst_fail;
         if name != "PS1" || !text.contains('!') {
             return text;
         }
