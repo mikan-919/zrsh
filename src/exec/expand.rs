@@ -169,6 +169,132 @@ impl Shell {
         self.expand_text(&word.raw, word.quoted, false, io)
     }
 
+    /// Push expanded fields of `word` directly into `out`, avoiding temporary
+    /// per-word `Vec<String>` allocations on common plain, `$var`, and `$((...))` words.
+    pub(super) fn expand_word_into(&mut self, word: &Word, out: &mut Vec<String>, io: &Io) -> Result<(), String> {
+        let raw = word.raw.as_str();
+        let quoted = word.quoted;
+        if quoted == QuoteKind::Unquoted
+            && !raw.contains(['$', '`', '\'', '"', '\\', '~', '*', '?', '[', '('])
+        {
+            self.profile.expansions += 1;
+            out.push(raw.to_string());
+            return Ok(());
+        }
+        if quoted == QuoteKind::Unquoted {
+            if let Some(expr) = raw.strip_prefix("$((").and_then(|r| r.strip_suffix("))")) {
+                if !expr.contains(['$', '`', '\'', '"', '\\', '(', ')']) {
+                    self.profile.expansions += 1;
+                    let n = eval_arith(expr, self)?;
+                    let mut buf = [0u8; 24];
+                    out.push(fmt_i64(n, &mut buf).to_string());
+                    return Ok(());
+                }
+            }
+        }
+        let (inner, dq) = match quoted {
+            QuoteKind::Double => (raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(""), true),
+            QuoteKind::Unquoted => (raw, false),
+            _ => ("", false),
+        };
+        if let Some(name) = inner.strip_prefix('$').filter(|n| *n != "LINENO" && valid_name(n)) {
+            if !self.is_array(name) {
+                if let Some(v) = self.var_str(name) {
+                    if dq {
+                        out.push(v.to_string());
+                        self.profile.expansions += 1;
+                        return Ok(());
+                    }
+                    if v.is_empty() {
+                        self.profile.expansions += 1;
+                        return Ok(());
+                    }
+                    if !v.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '*' | '?' | '[')) && self.ifs_is_default() {
+                        out.push(v.to_string());
+                        self.profile.expansions += 1;
+                        return Ok(());
+                    }
+                } else if !self.opts.nounset {
+                    self.profile.expansions += 1;
+                    if dq {
+                        out.push(String::new());
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        out.extend(self.expand_text(raw, quoted, false, io)?);
+        Ok(())
+    }
+
+    /// Zero-allocation fast path for bare `key=literal`, `key=$var`, and `key=$((expr))`.
+    pub(super) fn try_fast_scalar_assign(
+        &mut self,
+        key: &str,
+        val: &str,
+        quoted: QuoteKind,
+    ) -> Option<Result<(), String>> {
+        if quoted == QuoteKind::Unquoted && !val.contains(['$', '`', '\'', '"', '\\', '~']) {
+            self.profile.expansions += 1;
+            if self.readonly.contains(key) {
+                return Some(Err(format!("{}: is read only", key)));
+            }
+            self.set_var_str(key, val);
+            return Some(Ok(()));
+        }
+        if matches!(quoted, QuoteKind::Unquoted | QuoteKind::Mixed) {
+            if let Some(expr) = val.strip_prefix("$((").and_then(|r| r.strip_suffix("))")) {
+                if !expr.contains(['$', '`', '\'', '"', '\\', '(', ')']) {
+                    self.profile.expansions += 1;
+                    let n = match eval_arith(expr, self) {
+                        Ok(n) => n,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if self.readonly.contains(key) {
+                        return Some(Err(format!("{}: is read only", key)));
+                    }
+                    let mut buf = [0u8; 24];
+                    self.set_var_str(key, fmt_i64(n, &mut buf));
+                    return Some(Ok(()));
+                }
+            }
+        }
+        let inner = match quoted {
+            QuoteKind::Double | QuoteKind::Mixed => {
+                val.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or("")
+            }
+            QuoteKind::Unquoted => val,
+            QuoteKind::Single => return None,
+        };
+        if let Some(name) = inner.strip_prefix('$').filter(|n| *n != "LINENO" && valid_name(n)) {
+            if !self.is_array(name) {
+                let mut stack = [0u8; 64];
+                let len = match self.var_str(name) {
+                    Some(v) if v.len() <= stack.len() => {
+                        stack[..v.len()].copy_from_slice(v.as_bytes());
+                        Some(v.len())
+                    }
+                    Some(_) => return None,
+                    None if self.opts.nounset => {
+                        self.profile.expansions += 1;
+                        return Some(Err(format!("{}: unbound variable", name)));
+                    }
+                    None => Some(0),
+                };
+                if let Some(n) = len {
+                    self.profile.expansions += 1;
+                    if self.readonly.contains(key) {
+                        return Some(Err(format!("{}: is read only", key)));
+                    }
+                    let s = unsafe { std::str::from_utf8_unchecked(&stack[..n]) };
+                    self.set_var_str(key, s);
+                    return Some(Ok(()));
+                }
+            }
+        }
+        None
+    }
+
 
     /// Unquoted here-doc bodies expand `$`, `` ` `` and `\` like double quotes,
     /// except that `"` is an ordinary character (`\"` stays `\"`).

@@ -1212,14 +1212,35 @@ impl Shell {
             self.error_line = cmd.line;
         }
         if cmd.words.len() == 1 {
-            if let Some((name, assoc, items)) = array_literal_parts(&cmd.words[0].raw) {
-                self.profile.commands += 1;
-                let mut cmd_io = io.clone();
-                if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
-                    return Prepared { flow, child: None };
+            let w = &cmd.words[0];
+            if w.raw.contains('(') {
+                if let Some((name, assoc, items)) = array_literal_parts(&w.raw) {
+                    self.profile.commands += 1;
+                    let mut cmd_io = io.clone();
+                    if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
+                        return Prepared { flow, child: None };
+                    }
+                    self.set_underscore("");
+                    return self.assign_array(&name, assoc, &items, io);
                 }
-                self.set_underscore("");
-                return self.assign_array(&name, assoc, &items, io);
+            } else if cmd.redirects.is_empty() && !self.opts.xtrace && is_assignment_word(w) {
+                if let Some((k, v)) = w.raw.split_once('=').filter(|(k, _)| valid_name(k)) {
+                    if let Some(res) = self.try_fast_scalar_assign(k, v, w.quoted) {
+                        self.profile.commands += 1;
+                        return match res {
+                            Ok(()) => {
+                                self.set_underscore("");
+                                Prepared::normal(0)
+                            }
+                            Err(e) => Prepared { flow: self.expansion_failed(&e, io), child: None },
+                        };
+                    }
+                }
+            }
+        }
+        if cmd.redirects.is_empty() && !self.opts.xtrace && (2..=5).contains(&cmd.words.len()) {
+            if let Some(prep) = self.try_fast_test(cmd) {
+                return prep;
             }
         }
         if let Some(cmd_idx) = cmd.words.iter().position(|w| !is_assignment_word(w)) {
@@ -1238,18 +1259,20 @@ impl Shell {
                 }
             }
         }
-        if let Some((var, method, args)) = cmd.words.first().and_then(|w| method_parts(&w.raw)) {
-            self.profile.commands += 1;
-            let mut cmd_io = io.clone();
-            if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
-                return Prepared { flow, child: None };
+        if cmd.words.first().is_some_and(|w| w.raw.contains('(')) {
+            if let Some((var, method, args)) = cmd.words.first().and_then(|w| method_parts(&w.raw)) {
+                self.profile.commands += 1;
+                let mut cmd_io = io.clone();
+                if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
+                    return Prepared { flow, child: None };
+                }
+                return self.run_method(&var, &method, &args, &cmd_io);
             }
-            return self.run_method(&var, &method, &args, &cmd_io);
         }
         // POSIX 2.9.1 order: command words, then redirects, then assignment
         // values (so `x=$(cmd) 2>/dev/null` silences cmd).
         let mut raw_assignments: Vec<(String, String, QuoteKind)> = Vec::new();
-        let mut words: Vec<String> = Vec::new();
+        let mut words: Vec<String> = Vec::with_capacity(cmd.words.len());
         let mut declaration = false;
         let mut saw_command = false;
         // Words so far are all `command`/`builtin`: `command export x=$y` is still a
@@ -1283,11 +1306,8 @@ impl Shell {
                 }
             }
             saw_command = true;
-            match self.expand_word(w, io) {
-                Ok(mut v) => words.append(&mut v),
-                Err(e) => {
-                    return Prepared { flow: self.expansion_failed(&e, io), child: None };
-                }
+            if let Err(e) = self.expand_word_into(w, &mut words, io) {
+                return Prepared { flow: self.expansion_failed(&e, io), child: None };
             }
         }
         self.profile.commands += 1;
@@ -1352,13 +1372,12 @@ impl Shell {
             return Prepared::normal(self.last_subst_status.unwrap_or(0));
         }
         if let Some(last) = words.last() {
-            self.set_underscore(last.clone());
+            self.set_underscore(last);
         }
-        let name = words[0].clone();
-        let args = &words[1..];
         // POSIX: special builtins are found before functions.
-        let function = if is_special_builtin(&name) { None } else { self.functions.get(&name).cloned() };
+        let function = if is_special_builtin(&words[0]) { None } else { self.functions.get(&words[0]).cloned() };
         if let Some(body) = function {
+            let args = &words[1..];
             let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
             // `x=1 f`: temp bindings occupy their own frame outside `f`'s
             // `local` frame so `local x=...; unset x` reveals the temp binding.
@@ -1606,6 +1625,166 @@ impl Shell {
         Some(Flow::normal(0))
     }
 
+
+    /// Zero-allocation fast path for `[ ... ]` / `test ...` string and integer
+    /// comparisons inside tight shell loops. Falls back (`None`) on any case
+    /// requiring splitting, globbing, filesystem stat, or error diagnostics.
+    fn try_fast_test(&mut self, cmd: &SimpleCommand) -> Option<Prepared> {
+        let w0 = &cmd.words[0];
+        if w0.quoted != QuoteKind::Unquoted || !matches!(w0.raw.as_str(), "[" | "test") {
+            return None;
+        }
+        let is_bracket = w0.raw == "[";
+        if self.functions.contains_key(w0.raw.as_str()) {
+            return None;
+        }
+        let inner = if is_bracket {
+            let last = cmd.words.last()?;
+            if last.quoted != QuoteKind::Unquoted || last.raw != "]" {
+                return None;
+            }
+            &cmd.words[1..cmd.words.len() - 1]
+        } else {
+            &cmd.words[1..]
+        };
+        if inner.len() > 3 {
+            return None;
+        }
+        let ifs_default = self.ifs_is_default();
+        let nounset = self.opts.nounset;
+        let mut bufs = [[0u8; 64]; 3];
+        let mut lens = [0usize; 3];
+        let mut present = [false; 3];
+        let mut count = 0usize;
+        let mut exp_count = if is_bracket { 2u64 } else { 1u64 };
+        for w in inner {
+            let raw = w.raw.as_str();
+            match w.quoted {
+                QuoteKind::Unquoted
+                    if !raw.contains(['$', '`', '\'', '"', '\\', '~', '*', '?', '[', '(']) =>
+                {
+                    if raw.len() > 64 {
+                        return None;
+                    }
+                    bufs[count][..raw.len()].copy_from_slice(raw.as_bytes());
+                    lens[count] = raw.len();
+                    present[count] = true;
+                    count += 1;
+                    exp_count += 1;
+                }
+                QuoteKind::Single
+                    if raw.len() >= 2
+                        && raw.starts_with('\'')
+                        && raw.ends_with('\'')
+                        && !raw[1..raw.len() - 1].contains('\'') =>
+                {
+                    let s = &raw[1..raw.len() - 1];
+                    if s.len() > 64 {
+                        return None;
+                    }
+                    bufs[count][..s.len()].copy_from_slice(s.as_bytes());
+                    lens[count] = s.len();
+                    present[count] = true;
+                    count += 1;
+                    exp_count += 1;
+                }
+                QuoteKind::Unquoted | QuoteKind::Double => {
+                    let (inner_s, dq) = if w.quoted == QuoteKind::Double {
+                        (raw.strip_prefix('"')?.strip_suffix('"')?, true)
+                    } else {
+                        (raw, false)
+                    };
+                    let name = inner_s.strip_prefix('$')?;
+                    if name == "LINENO" || !valid_name(name) || self.is_array(name) {
+                        return None;
+                    }
+                    match self.var_str(name) {
+                        None if nounset => return None,
+                        None => {
+                            exp_count += 1;
+                            if dq {
+                                lens[count] = 0;
+                                present[count] = true;
+                                count += 1;
+                            }
+                        }
+                        Some(v) => {
+                            if !dq {
+                                if v.is_empty() {
+                                    exp_count += 1;
+                                    continue;
+                                }
+                                if !ifs_default
+                                    || v.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '*' | '?' | '['))
+                                {
+                                    return None;
+                                }
+                            }
+                            if v.len() > 64 {
+                                return None;
+                            }
+                            bufs[count][..v.len()].copy_from_slice(v.as_bytes());
+                            lens[count] = v.len();
+                            present[count] = true;
+                            count += 1;
+                            exp_count += 1;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let arg = |i: usize| -> &str {
+            unsafe { std::str::from_utf8_unchecked(&bufs[i][..lens[i]]) }
+        };
+        let ok = match count {
+            0 => false,
+            1 => !arg(0).is_empty(),
+            2 => match arg(0) {
+                "!" | "-z" => arg(1).is_empty(),
+                "-n" => !arg(1).is_empty(),
+                _ => return None,
+            },
+            3 => {
+                let (a, op, b) = (arg(0), arg(1), arg(2));
+                match op {
+                    "=" | "==" => a == b,
+                    "!=" => a != b,
+                    "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+                        let na: i64 = a.trim().parse().ok()?;
+                        let nb: i64 = b.trim().parse().ok()?;
+                        match op {
+                            "-eq" => na == nb,
+                            "-ne" => na != nb,
+                            "-lt" => na < nb,
+                            "-le" => na <= nb,
+                            "-gt" => na > nb,
+                            _ => na >= nb,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let _ = present;
+        self.profile.expansions += exp_count;
+        self.profile.commands += 1;
+        self.profile.builtins += 1;
+        if is_bracket {
+            self.set_underscore("]");
+        } else if count > 0 {
+            let mut last = [0u8; 64];
+            let l = lens[count - 1];
+            last[..l].copy_from_slice(&bufs[count - 1][..l]);
+            self.set_underscore(unsafe { std::str::from_utf8_unchecked(&last[..l]) });
+        } else {
+            self.set_underscore("test");
+        }
+        let status = if ok { 0 } else { 1 };
+        self.status = status;
+        Some(Prepared::normal(status))
+    }
 
     fn assign_array(&mut self, name: &str, assoc: bool, items: &[Word], io: &Io) -> Prepared {
         if assoc {

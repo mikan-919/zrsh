@@ -1,8 +1,14 @@
 use super::*;
 
 impl Shell {
-    pub(super) fn env_vars(&self) -> Vec<(String, String)> {
-        self.exported.iter().filter_map(|k| self.var(k).map(|v| (k.clone(), v))).collect()
+    /// Zero-copy borrow of a scalar variable (`None` for unset or computed `LINENO`).
+    pub(super) fn var_str(&self, name: &str) -> Option<&str> {
+        for frame in self.locals.iter().rev() {
+            if let Some(l) = frame.get(name) {
+                return l.value.as_deref();
+            }
+        }
+        self.globals.get(name).map(String::as_str)
     }
 
 
@@ -17,6 +23,42 @@ impl Shell {
     }
 
 
+    /// Zero-allocation in-place scalar variable update when `name` already exists.
+    pub(super) fn set_var_str(&mut self, name: &str, value: &str) {
+        if self.readonly.contains(name) {
+            self.pending_error = Some(format!("{}: is read only", name));
+            return;
+        }
+        if self.opts.allexport && !self.exported.contains(name) {
+            self.exported.insert(name.to_string());
+        }
+        if !self.locals.is_empty() {
+            if let Some(l) = self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
+                match &mut l.value {
+                    Some(slot) => {
+                        slot.clear();
+                        slot.push_str(value);
+                    }
+                    None => l.value = Some(value.to_string()),
+                }
+                return;
+            }
+        }
+        if let Some(slot) = self.globals.get_mut(name) {
+            slot.clear();
+            slot.push_str(value);
+            return;
+        }
+        if !self.arrays.is_empty() && !self.local_arrays.iter().any(|f| f.contains_key(name)) {
+            self.arrays.remove(name);
+        }
+        if !self.assocs.is_empty() && !self.local_assocs.iter().any(|f| f.contains_key(name)) {
+            self.assocs.remove(name);
+        }
+        self.globals.insert(name.to_string(), value.to_string());
+    }
+
+
     /// Assign with dynamic scope: the innermost function frame that declared
     /// `name` with `local`, otherwise the global. Readonly names are left
     /// alone and reported through `pending_error`.
@@ -25,27 +67,32 @@ impl Shell {
             self.pending_error = Some(format!("{}: is read only", name));
             return;
         }
-        if self.opts.allexport {
+        if self.opts.allexport && !self.exported.contains(name) {
             self.exported.insert(name.to_string());
         }
-        match self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
-            Some(l) => l.value = Some(value.into()),
-            None => {
-                if !self.local_arrays.iter().any(|f| f.contains_key(name)) {
-                    self.arrays.remove(name);
-                }
-                if !self.local_assocs.iter().any(|f| f.contains_key(name)) {
-                    self.assocs.remove(name);
-                }
-                self.globals.insert(name.to_string(), value.into());
+        if !self.locals.is_empty() {
+            if let Some(l) = self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
+                l.value = Some(value.into());
+                return;
             }
         }
+        if let Some(slot) = self.globals.get_mut(name) {
+            *slot = value.into();
+            return;
+        }
+        if !self.arrays.is_empty() && !self.local_arrays.iter().any(|f| f.contains_key(name)) {
+            self.arrays.remove(name);
+        }
+        if !self.assocs.is_empty() && !self.local_assocs.iter().any(|f| f.contains_key(name)) {
+            self.assocs.remove(name);
+        }
+        self.globals.insert(name.to_string(), value.into());
     }
 
 
-    pub(super) fn set_underscore(&mut self, value: impl Into<String>) {
+    pub(super) fn set_underscore(&mut self, value: &str) {
         if !self.readonly.contains("_") {
-            self.set_var("_", value);
+            self.set_var_str("_", value);
         }
     }
 

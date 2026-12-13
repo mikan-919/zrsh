@@ -438,14 +438,19 @@ impl Shell {
             cmd.env("PATH", DEFAULT_COMMAND_PATH);
         }
         cmd.args(words[1..].iter().map(|w| os(w)));
-        for (k, v) in self.env_vars() {
+        for k in &self.exported {
             if default_path && k == "PATH" {
                 continue;
             }
-            cmd.env(&*os(&k), &*os(&v));
+            if let Some(v) = self.var_str(k) {
+                cmd.env(&*os(k), &*os(v));
+            } else if k == "LINENO" {
+                let ln = self.lineno.to_string();
+                cmd.env("LINENO", &ln);
+            }
         }
         for (k, v) in assignments {
-            cmd.env(&*os(&k), &*os(&v));
+            cmd.env(&*os(k), &*os(v));
         }
         match &io.stdin {
             InputStream::Inherit => cmd.stdin(Stdio::inherit()),

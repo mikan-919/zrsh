@@ -1,12 +1,34 @@
 use super::*;
 
+/// Format an `i64` into a 24-byte stack buffer without heap allocation.
+pub(super) fn fmt_i64(mut n: i64, buf: &mut [u8; 24]) -> &str {
+    if n == 0 {
+        buf[23] = b'0';
+        return "0";
+    }
+    let neg = n < 0;
+    let mut mag: u64 = if neg { (n as u64).wrapping_neg() } else { n as u64 };
+    let mut i = 24;
+    while mag > 0 {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    let _ = &mut n;
+    unsafe { std::str::from_utf8_unchecked(&buf[i..24]) }
+}
+
 /// POSIX arithmetic: C integer operators by precedence, assignment
-/// operators, `?:`, decimal/octal/hex constants. The text has already been
-/// through parameter expansion and command substitution.
-pub(super) struct Arith<'a> {
-    pub(super) chars: Vec<char>,
+/// operators, `?:`, decimal/octal/hex/base#digits constants. Operates
+/// directly on `&str` byte slices with zero heap allocations.
+pub(super) struct Arith<'a, 's> {
+    pub(super) src: &'a str,
     pub(super) pos: usize,
-    pub(super) shell: &'a mut Shell,
+    pub(super) shell: &'s mut Shell,
     /// Nesting of variable values evaluated as expressions.
     pub(super) depth: u8,
     /// Parse only (short-circuited `&&`, `||`, or untaken `?:` branch).
@@ -27,28 +49,44 @@ pub(super) fn is_arith_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n')
 }
 
-impl Arith<'_> {
+#[inline]
+fn is_arith_ws_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n')
+}
+
+impl<'a> Arith<'a, '_> {
+    #[inline]
     pub(super) fn skip_ws(&mut self) {
-        while self.chars.get(self.pos).is_some_and(|&c| is_arith_ws(c)) {
+        let b = self.src.as_bytes();
+        while self.pos < b.len() && is_arith_ws_byte(b[self.pos]) {
             self.pos += 1;
         }
     }
 
+    #[inline]
     pub(super) fn at(&mut self, s: &str) -> bool {
         self.skip_ws();
-        s.chars().enumerate().all(|(k, c)| self.chars.get(self.pos + k) == Some(&c))
+        self.src.as_bytes()[self.pos..].starts_with(s.as_bytes())
     }
 
-    pub(super) fn name(&mut self) -> Option<String> {
+    #[inline]
+    pub(super) fn name(&mut self) -> Option<&'a str> {
         self.skip_ws();
-        if !self.chars.get(self.pos).is_some_and(|&c| is_name_start(c)) {
+        let b = self.src.as_bytes();
+        let first = *b.get(self.pos)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
             return None;
         }
         let start = self.pos;
-        while self.chars.get(self.pos).is_some_and(|&c| is_name_char(c)) {
-            self.pos += 1;
+        self.pos += 1;
+        while let Some(&c) = b.get(self.pos) {
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
-        Some(self.chars[start..self.pos].iter().collect())
+        Some(&self.src[start..self.pos])
     }
 
     pub(super) fn set_var(&mut self, name: &str, v: i64) -> ArithResult {
@@ -58,7 +96,8 @@ impl Arith<'_> {
         if self.shell.readonly.contains(name) {
             return Err(format!("{}: is read only", name));
         }
-        self.shell.set_var(name, v.to_string());
+        let mut buf = [0u8; 24];
+        self.shell.set_var_str(name, fmt_i64(v, &mut buf));
         Ok(v)
     }
 
@@ -75,15 +114,18 @@ impl Arith<'_> {
         let start = self.pos;
         if let Some(name) = self.name() {
             self.skip_ws();
-            let maybe_op = self.chars.get(self.pos).is_some_and(|c| "=+-*/%<>&^|".contains(*c));
-            if let Some(op) = ARITH_ASSIGN.iter().filter(|_| maybe_op).find(|op| self.at(op) && !(**op == "=" && self.at("=="))) {
-                self.pos += op.len();
-                let rhs = self.assign()?;
-                if self.no_eval {
-                    return Ok(0);
+            let b = self.src.as_bytes();
+            let maybe_op = b.get(self.pos).is_some_and(|c| b"=+-*/%<>&^|".contains(c));
+            if maybe_op {
+                if let Some(op) = ARITH_ASSIGN.iter().find(|op| self.at(op) && !(**op == "=" && self.at("=="))) {
+                    self.pos += op.len();
+                    let rhs = self.assign()?;
+                    if self.no_eval {
+                        return Ok(0);
+                    }
+                    let v = if *op == "=" { rhs } else { apply_binary(&op[..op.len() - 1], self.var(name)?, rhs)? };
+                    return self.set_var(name, v);
                 }
-                let v = if *op == "=" { rhs } else { apply_binary(&op[..op.len() - 1], self.var(&name)?, rhs)? };
-                return self.set_var(&name, v);
             }
         }
         self.pos = start;
@@ -113,14 +155,18 @@ impl Arith<'_> {
         let mut lhs = self.unary()?;
         loop {
             self.skip_ws();
-            if !self.chars.get(self.pos).is_some_and(|c| "|&=!<>^+-*/%".contains(*c)) {
+            let b = self.src.as_bytes();
+            let Some(&ch) = b.get(self.pos) else {
+                return Ok(lhs);
+            };
+            if !b"|&=!<>^+-*/%".contains(&ch) {
                 return Ok(lhs);
             }
-            let Some(&(op, prec)) = ARITH_BINARY.iter().find(|(op, _)| self.at(op)) else {
+            let Some(&(op, prec)) = ARITH_BINARY.iter().find(|(op, _)| self.src.as_bytes()[self.pos..].starts_with(op.as_bytes())) else {
                 return Ok(lhs);
-            } ;
+            };
             // `a += 1` style operators belong to assign(), not here.
-            if prec < min_prec || (op.len() == 1 && self.chars.get(self.pos + 1) == Some(&'=') && op != "<" && op != ">") {
+            if prec < min_prec || (op.len() == 1 && b.get(self.pos + 1) == Some(&b'=') && op != "<" && op != ">") {
                 return Ok(lhs);
             }
             self.pos += op.len();
@@ -138,21 +184,22 @@ impl Arith<'_> {
 
     pub(super) fn unary(&mut self) -> ArithResult {
         self.skip_ws();
-        if self.at("++") || self.at("--") {
-            let delta = if self.at("++") { 1i64 } else { -1i64 };
+        let b = self.src.as_bytes();
+        if b[self.pos..].starts_with(b"++") || b[self.pos..].starts_with(b"--") {
+            let delta = if b[self.pos] == b'+' { 1i64 } else { -1i64 };
             let saved = self.pos;
             self.pos += 2;
             if let Some(name) = self.name() {
-                let v = self.var(&name)?.wrapping_add(delta);
-                return self.set_var(&name, v);
+                let v = self.var(name)?.wrapping_add(delta);
+                return self.set_var(name, v);
             }
             self.pos = saved;
         }
-        match self.chars.get(self.pos) {
-            Some('-') => { self.pos += 1; Ok(self.unary()?.wrapping_neg()) }
-            Some('+') => { self.pos += 1; self.unary() }
-            Some('!') => { self.pos += 1; Ok((self.unary()? == 0) as i64) }
-            Some('~') => { self.pos += 1; Ok(!self.unary()?) }
+        match self.src.as_bytes().get(self.pos) {
+            Some(b'-') => { self.pos += 1; Ok(self.unary()?.wrapping_neg()) }
+            Some(b'+') => { self.pos += 1; self.unary() }
+            Some(b'!') => { self.pos += 1; Ok((self.unary()? == 0) as i64) }
+            Some(b'~') => { self.pos += 1; Ok(!self.unary()?) }
             _ => self.primary(),
         }
     }
@@ -168,21 +215,28 @@ impl Arith<'_> {
             return Ok(v);
         }
         if let Some(name) = self.name() {
-            if self.at("++") || self.at("--") {
-                let delta = if self.at("++") { 1i64 } else { -1i64 };
+            self.skip_ws();
+            let b = self.src.as_bytes();
+            if b[self.pos..].starts_with(b"++") || b[self.pos..].starts_with(b"--") {
+                let delta = if b[self.pos] == b'+' { 1i64 } else { -1i64 };
                 self.pos += 2;
-                let old = self.var(&name)?;
-                self.set_var(&name, old.wrapping_add(delta))?;
+                let old = self.var(name)?;
+                self.set_var(name, old.wrapping_add(delta))?;
                 return Ok(old);
             }
-            return self.var(&name);
+            return self.var(name);
         }
         let start = self.pos;
-        while self.chars.get(self.pos).is_some_and(|&c| c.is_ascii_alphanumeric() || c == '#' || c == '_' || c == '@') {
-            self.pos += 1;
+        let b = self.src.as_bytes();
+        while let Some(&c) = b.get(self.pos) {
+            if c.is_ascii_alphanumeric() || c == b'#' || c == b'_' || c == b'@' {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
-        parse_arith_number(&text).ok_or_else(|| {
+        let text = &self.src[start..self.pos];
+        parse_arith_number(text).ok_or_else(|| {
             if text.is_empty() { "arithmetic syntax error".to_string() } else { format!("{}: invalid number", text) }
         })
     }
@@ -191,8 +245,18 @@ impl Arith<'_> {
         if self.no_eval {
             return Ok(0);
         }
+        if let Some(v) = self.shell.var_str(name) {
+            let t = v.trim_matches(is_arith_ws);
+            if t.is_empty() {
+                return Ok(0);
+            }
+            if let Some(n) = parse_arith_number(t) {
+                return Ok(n);
+            }
+        } else if name != "LINENO" {
+            return if self.shell.opts.nounset { Err(format!("{}: unbound variable", name)) } else { Ok(0) };
+        }
         let Some(v) = self.shell.var(name) else {
-            // POSIX `set -u` covers names in arithmetic too (dash differs).
             return if self.shell.opts.nounset { Err(format!("{}: unbound variable", name)) } else { Ok(0) };
         };
         let t = v.trim_matches(is_arith_ws);
@@ -235,15 +299,15 @@ pub(super) fn parse_arith_number(text: &str) -> Option<i64> {
             return None;
         }
         let mut mag: u64 = 0;
-        for c in digits.chars() {
+        for c in digits.bytes() {
             let d: u64 = match c {
-                '0'..='9' => (c as u8 - b'0') as u64,
-                'a'..='z' => (c as u8 - b'a' + 10) as u64,
-                'A'..='Z' => {
-                    if base <= 36 { (c as u8 - b'A' + 10) as u64 } else { (c as u8 - b'A' + 36) as u64 }
+                b'0'..=b'9' => (c - b'0') as u64,
+                b'a'..=b'z' => (c - b'a' + 10) as u64,
+                b'A'..=b'Z' => {
+                    if base <= 36 { (c - b'A' + 10) as u64 } else { (c - b'A' + 36) as u64 }
                 }
-                '@' => 62,
-                '_' => 63,
+                b'@' => 62,
+                b'_' => 63,
                 _ => return None,
             };
             if d >= base {
@@ -265,7 +329,15 @@ pub(super) fn parse_arith_number(text: &str) -> Option<i64> {
     } else {
         (t, 10)
     };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+    if digits.is_empty() {
+        return None;
+    }
+    let ok = match radix {
+        10 => digits.bytes().all(|b| b.is_ascii_digit()),
+        16 => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        _ => digits.bytes().all(|b| matches!(b, b'0'..=b'7')),
+    };
+    if !ok {
         return None;
     }
     let mag = u64::from_str_radix(digits, radix).unwrap_or(u64::MAX);
@@ -326,11 +398,11 @@ pub(super) fn eval_arith(expr: &str, shell: &mut Shell) -> ArithResult {
 }
 
 pub(super) fn eval_arith_nested(expr: &str, shell: &mut Shell, depth: u8) -> ArithResult {
-    let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell, depth, no_eval: false };
+    let mut a = Arith { src: expr, pos: 0, shell, depth, no_eval: false };
     let v = a.comma()?;
     a.skip_ws();
-    if a.pos < a.chars.len() {
-        return Err(format!("arithmetic syntax error near '{}'", a.chars[a.pos..].iter().collect::<String>()));
+    if a.pos < a.src.len() {
+        return Err(format!("arithmetic syntax error near '{}'", &a.src[a.pos..]));
     }
     Ok(v)
 }
