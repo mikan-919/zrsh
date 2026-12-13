@@ -963,4 +963,28 @@ printf '<%s>\n' *.nope(nomatch: empty)
     );
 }
 
+#[test]
+fn printf_float_validation_and_cli_version() {
+    let ver = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver.stdout), format!("zrsh {}\n", env!("CARGO_PKG_VERSION")));
+
+    let script = r#"
+printf '%.1f|%s\n' "'A" "$?"
+printf '%f|%F|%f\n' nan nan -inf
+printf '%.1f|' 1.5xyz 2>/dev/null
+echo "st=$?"
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "65.0|0\nnan|NAN|-inf\n1.5|st=1\n");
+}
+
+
 

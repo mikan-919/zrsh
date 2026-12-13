@@ -237,10 +237,29 @@ pub(super) fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<Stri
                     .into_bytes()
                 }
                 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
-                    let v: f64 = arg.trim().parse().unwrap_or(0.0);
-                    let s = printf_float(v.abs(), conv, precision.unwrap_or(6), flags.contains('#'));
-                    let sign = if v.is_sign_negative() && v != 0.0 { "-" } else if flags.contains('+') { "+" } else if flags.contains(' ') { " " } else { "" };
-                    format!("{}{}", sign, s).into_bytes()
+                    let (v, ok) = printf_float_arg(arg);
+                    if !ok {
+                        error.get_or_insert(format!("{}: invalid number", arg));
+                    }
+                    if v.is_nan() {
+                        (if conv.is_ascii_uppercase() { "NAN" } else { "nan" }).as_bytes().to_vec()
+                    } else if v.is_infinite() {
+                        let sign = if v.is_sign_negative() { "-" } else if flags.contains('+') { "+" } else if flags.contains(' ') { " " } else { "" };
+                        let word = if conv.is_ascii_uppercase() { "INF" } else { "inf" };
+                        format!("{}{}", sign, word).into_bytes()
+                    } else {
+                        let s = printf_float(v.abs(), conv, precision.unwrap_or(6), flags.contains('#'));
+                        let sign = if v.is_sign_negative() && (v != 0.0 || arg.trim_start().starts_with('-')) {
+                            "-"
+                        } else if flags.contains('+') {
+                            "+"
+                        } else if flags.contains(' ') {
+                            " "
+                        } else {
+                            ""
+                        };
+                        format!("{}{}", sign, s).into_bytes()
+                    }
                 }
                 other => {
                     error = Some(format!("%{}: invalid conversion", other));
@@ -281,18 +300,19 @@ pub(super) fn printf_arg<'a>(args: &'a [String], base: usize, n: Option<usize>, 
 /// the character code (0 with no character). The magnitude saturates just
 /// above u64::MAX so callers can detect overflow.
 pub(super) fn printf_int(arg: &str) -> (i128, bool) {
-    let a = arg.trim_start();
-    if a.is_empty() {
+    if arg.is_empty() {
         return (0, true);
     }
-    if let Some(r) = a.strip_prefix(['\'', '"']) {
-        return (
-            r.chars().next().map_or(0, |c| match char_byte(c) {
-                Some(b) => b as i128,
-                None => c as i128,
-            }),
-            true,
-        );
+    if let Some(r) = arg.strip_prefix(['\'', '"']) {
+        let val = r.chars().next().map_or(0, |c| match char_byte(c) {
+            Some(b) => b as i128,
+            None => c as i128,
+        });
+        return (val, true);
+    }
+    let a = arg.trim_start();
+    if a.is_empty() {
+        return (0, false);
     }
     let (neg, rest) = match a.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -309,6 +329,61 @@ pub(super) fn printf_int(arg: &str) -> (i128, bool) {
     let v = if n == 0 { 0 } else { u64::from_str_radix(&body[..n], radix).map_or(u64::MAX as i128 + 1, i128::from) };
     let ok = n == body.len() && (n > 0 || radix == 8);
     (if neg { -v } else { v }, ok)
+}
+
+pub(super) fn printf_float_arg(arg: &str) -> (f64, bool) {
+    if arg.is_empty() {
+        return (0.0, true);
+    }
+    if let Some(r) = arg.strip_prefix(['\'', '"']) {
+        let val = r.chars().next().map_or(0.0, |c| match char_byte(c) {
+            Some(b) => b as f64,
+            None => c as u32 as f64,
+        });
+        return (val, true);
+    }
+    let a = arg.trim_start();
+    if a.is_empty() {
+        return (0.0, false);
+    }
+    if let Ok(v) = a.parse::<f64>() {
+        return (v, true);
+    }
+    // Parse longest leading decimal floating-point prefix (`strtod`-style).
+    let bytes = a.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let d0 = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut has_digits = i > d0;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let d1 = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        has_digits |= i > d1;
+    }
+    let mut prefix_end = if has_digits { i } else { 0 };
+    if has_digits && i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            prefix_end = j;
+        }
+    }
+    let val = if prefix_end > 0 { a[..prefix_end].parse::<f64>().unwrap_or(0.0) } else { 0.0 };
+    (val, false)
 }
 
 pub(super) fn zero_extend(digits: String, precision: Option<usize>) -> String {

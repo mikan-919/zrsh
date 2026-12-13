@@ -3,7 +3,7 @@ use std::process::exit;
 use std::time::Instant;
 use zrsh::{parse, Shell};
 
-const USAGE: &str = "usage: zrsh [--profile] [--parse-only] [-aCefimnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
+const USAGE: &str = "usage: zrsh [--version] [--profile] [--parse-only] [-aCefimnuvx] [-o option] [-c SCRIPT [NAME [ARG...]] | -s [ARG...] | FILE [ARG...]]";
 
 fn main() {
     let args: Vec<String> = std::env::args_os().map(zrsh::bytes::from_os_string).collect();
@@ -22,6 +22,10 @@ fn main() {
         match arg {
             "--profile" => profile = true,
             "--parse-only" => parse_only = true,
+            "--version" => {
+                println!("zrsh {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--help" | "-h" => {
                 println!("{}", USAGE);
                 return;
