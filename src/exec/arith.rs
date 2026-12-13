@@ -9,6 +9,8 @@ pub(super) struct Arith<'a> {
     pub(super) shell: &'a mut Shell,
     /// Nesting of variable values evaluated as expressions.
     pub(super) depth: u8,
+    /// Parse only (short-circuited `&&`, `||`, or untaken `?:` branch).
+    pub(super) no_eval: bool,
 }
 
 pub(super) type ArithResult = Result<i64, String>;
@@ -21,9 +23,13 @@ pub(super) const ARITH_BINARY: &[(&str, u8)] = &[
 
 pub(super) const ARITH_ASSIGN: &[&str] = &["<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "="];
 
+pub(super) fn is_arith_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n')
+}
+
 impl Arith<'_> {
     pub(super) fn skip_ws(&mut self) {
-        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
+        while self.chars.get(self.pos).is_some_and(|&c| is_arith_ws(c)) {
             self.pos += 1;
         }
     }
@@ -45,6 +51,17 @@ impl Arith<'_> {
         Some(self.chars[start..self.pos].iter().collect())
     }
 
+    pub(super) fn set_var(&mut self, name: &str, v: i64) -> ArithResult {
+        if self.no_eval {
+            return Ok(v);
+        }
+        if self.shell.readonly.contains(name) {
+            return Err(format!("{}: is read only", name));
+        }
+        self.shell.set_var(name, v.to_string());
+        Ok(v)
+    }
+
     pub(super) fn comma(&mut self) -> ArithResult {
         let mut v = self.assign()?;
         while self.at(",") {
@@ -62,9 +79,11 @@ impl Arith<'_> {
             if let Some(op) = ARITH_ASSIGN.iter().filter(|_| maybe_op).find(|op| self.at(op) && !(**op == "=" && self.at("=="))) {
                 self.pos += op.len();
                 let rhs = self.assign()?;
+                if self.no_eval {
+                    return Ok(0);
+                }
                 let v = if *op == "=" { rhs } else { apply_binary(&op[..op.len() - 1], self.var(&name)?, rhs)? };
-                self.shell.set_var(&name, v.to_string());
-                return Ok(v);
+                return self.set_var(&name, v);
             }
         }
         self.pos = start;
@@ -77,14 +96,16 @@ impl Arith<'_> {
             return Ok(cond);
         }
         self.pos += 1;
-        // ponytail: both branches are evaluated, so an assignment in the
-        // branch not taken still happens.
+        let saved = self.no_eval;
+        self.no_eval = saved || cond == 0;
         let a = self.comma()?;
         if !self.at(":") {
             return Err("expected ':' in arithmetic".into());
         }
         self.pos += 1;
+        self.no_eval = saved || cond != 0;
         let b = self.assign()?;
+        self.no_eval = saved;
         Ok(if cond != 0 { a } else { b })
     }
 
@@ -97,15 +118,21 @@ impl Arith<'_> {
             }
             let Some(&(op, prec)) = ARITH_BINARY.iter().find(|(op, _)| self.at(op)) else {
                 return Ok(lhs);
-            };
+            } ;
             // `a += 1` style operators belong to assign(), not here.
             if prec < min_prec || (op.len() == 1 && self.chars.get(self.pos + 1) == Some(&'=') && op != "<" && op != ">") {
                 return Ok(lhs);
             }
             self.pos += op.len();
             let next_prec = if op == "**" { prec } else { prec + 1 };
+            let skip_rhs = (op == "&&" && lhs == 0) || (op == "||" && lhs != 0);
+            let saved = self.no_eval;
+            self.no_eval |= skip_rhs;
             let rhs = self.binary(next_prec)?;
-            lhs = apply_binary(op, lhs, rhs)?;
+            self.no_eval = saved;
+            if !self.no_eval {
+                lhs = if skip_rhs { (lhs != 0) as i64 } else { apply_binary(op, lhs, rhs)? };
+            }
         }
     }
 
@@ -117,8 +144,7 @@ impl Arith<'_> {
             self.pos += 2;
             if let Some(name) = self.name() {
                 let v = self.var(&name)?.wrapping_add(delta);
-                self.shell.set_var(&name, v.to_string());
-                return Ok(v);
+                return self.set_var(&name, v);
             }
             self.pos = saved;
         }
@@ -146,7 +172,7 @@ impl Arith<'_> {
                 let delta = if self.at("++") { 1i64 } else { -1i64 };
                 self.pos += 2;
                 let old = self.var(&name)?;
-                self.shell.set_var(&name, old.wrapping_add(delta).to_string());
+                self.set_var(&name, old.wrapping_add(delta))?;
                 return Ok(old);
             }
             return self.var(&name);
@@ -162,11 +188,14 @@ impl Arith<'_> {
     }
 
     pub(super) fn var(&mut self, name: &str) -> ArithResult {
+        if self.no_eval {
+            return Ok(0);
+        }
         let Some(v) = self.shell.var(name) else {
             // POSIX `set -u` covers names in arithmetic too (dash differs).
             return if self.shell.opts.nounset { Err(format!("{}: unbound variable", name)) } else { Ok(0) };
         };
-        let t = v.trim();
+        let t = v.trim_matches(is_arith_ws);
         if t.is_empty() {
             return Ok(0);
         }
@@ -297,7 +326,7 @@ pub(super) fn eval_arith(expr: &str, shell: &mut Shell) -> ArithResult {
 }
 
 pub(super) fn eval_arith_nested(expr: &str, shell: &mut Shell, depth: u8) -> ArithResult {
-    let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell, depth };
+    let mut a = Arith { chars: expr.chars().collect(), pos: 0, shell, depth, no_eval: false };
     let v = a.comma()?;
     a.skip_ws();
     if a.pos < a.chars.len() {

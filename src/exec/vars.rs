@@ -31,8 +31,21 @@ impl Shell {
         match self.locals.iter_mut().rev().find_map(|f| f.get_mut(name)) {
             Some(l) => l.value = Some(value.into()),
             None => {
+                if !self.local_arrays.iter().any(|f| f.contains_key(name)) {
+                    self.arrays.remove(name);
+                }
+                if !self.local_assocs.iter().any(|f| f.contains_key(name)) {
+                    self.assocs.remove(name);
+                }
                 self.globals.insert(name.to_string(), value.into());
             }
+        }
+    }
+
+
+    pub(super) fn set_underscore(&mut self, value: impl Into<String>) {
+        if !self.readonly.contains("_") {
+            self.set_var("_", value);
         }
     }
 
@@ -68,6 +81,7 @@ impl Shell {
 
 
     pub(super) fn make_local_array(&mut self, name: &str, assoc: bool) {
+        self.make_local(name);
         if assoc {
             if let Some(frame) = self.local_assocs.last_mut() {
                 frame.entry(name.to_string()).or_default();
@@ -98,10 +112,24 @@ impl Shell {
 
 
     pub(super) fn set_array(&mut self, name: &str, values: Vec<String>) {
+        if self.readonly.contains(name) {
+            self.pending_error = Some(format!("{}: is read only", name));
+            return;
+        }
         match self.local_arrays.iter_mut().rev().find(|f| f.contains_key(name)) {
-            Some(frame) => frame.insert(name.to_string(), values),
-            None => self.arrays.insert(name.to_string(), values),
-        };
+            Some(frame) => {
+                frame.insert(name.to_string(), values);
+            }
+            None => {
+                if !self.locals.iter().any(|f| f.contains_key(name)) {
+                    self.globals.remove(name);
+                }
+                if !self.local_assocs.iter().any(|f| f.contains_key(name)) {
+                    self.assocs.remove(name);
+                }
+                self.arrays.insert(name.to_string(), values);
+            }
+        }
     }
 
 
@@ -116,10 +144,24 @@ impl Shell {
 
 
     pub(super) fn set_assoc(&mut self, name: &str, entries: Vec<(String, String)>) {
+        if self.readonly.contains(name) {
+            self.pending_error = Some(format!("{}: is read only", name));
+            return;
+        }
         match self.local_assocs.iter_mut().rev().find(|f| f.contains_key(name)) {
-            Some(frame) => frame.insert(name.to_string(), entries),
-            None => self.assocs.insert(name.to_string(), entries),
-        };
+            Some(frame) => {
+                frame.insert(name.to_string(), entries);
+            }
+            None => {
+                if !self.locals.iter().any(|f| f.contains_key(name)) {
+                    self.globals.remove(name);
+                }
+                if !self.local_arrays.iter().any(|f| f.contains_key(name)) {
+                    self.arrays.remove(name);
+                }
+                self.assocs.insert(name.to_string(), entries);
+            }
+        }
     }
 
 

@@ -85,12 +85,19 @@ impl Shell {
     /// builtins) is forked.
     pub(super) fn start_pipeline(&mut self, stages: &[Stmt], io: &Io, ctx: &mut ExecCtx, background: bool) -> (Vec<Stage>, Flow) {
         let n = stages.len();
+        let saved_underscore = background.then(|| self.var("_")).flatten();
+        if !background && n > 1 {
+            self.set_underscore("");
+        }
         let mut running: Vec<Stage> = Vec::with_capacity(n);
         let mut next_stdin = io.stdin.clone();
         for (i, stage) in stages.iter().enumerate() {
             let stdin = std::mem::replace(&mut next_stdin, InputStream::Inherit);
             let last = i + 1 == n;
             if last && !background {
+                if n > 1 {
+                    self.set_underscore("");
+                }
                 let stage_io = Io { stdin, stdout: io.stdout.clone(), stderr: io.stderr.clone(), extra: io.extra.clone() };
                 let flow = match stage {
                     Stmt::Simple(cmd) => {
@@ -156,6 +163,14 @@ impl Shell {
             // stage sees EOF once this one finishes.
             if let Some(read) = read {
                 next_stdin = InputStream::File(read);
+            }
+        }
+        if background && !self.readonly.contains("_") {
+            match saved_underscore {
+                Some(v) => self.set_var("_", v),
+                None => {
+                    self.globals.remove("_");
+                }
             }
         }
         (running, Flow::normal(self.status))

@@ -147,7 +147,7 @@ impl Splitter<'_> {
                 self.after_ws = false;
                 continue;
             }
-            let ws = c.is_whitespace();
+            let ws = matches!(c, ' ' | '\t' | '\n');
             if self.have {
                 self.end_field();
                 self.after_nws = !ws;
@@ -259,7 +259,7 @@ impl Shell {
                 match self.var(name) {
                     Some(v) if dq || scalar => return Ok(vec![v]),
                     Some(v) if v.is_empty() => return Ok(Vec::new()),
-                    Some(v) if !v.contains(|c: char| c.is_whitespace() || "*?[".contains(c)) && self.ifs_is_default() => {
+                    Some(v) if !v.contains(|c: char| matches!(c, ' ' | '\t' | '\n' | '*' | '?' | '[')) && self.ifs_is_default() => {
                         return Ok(vec![v]);
                     }
                     None if !self.opts.nounset => return Ok(if dq || scalar { vec![String::new()] } else { Vec::new() }),
@@ -345,7 +345,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::quoted(std::mem::take(&mut literal)));
                         }
-                        let (exp, next) = self.expand_dollar(&chars, i + 1, true, io)?;
+                        let (exp, next) = self.expand_dollar(&chars, i + 1, true, scalar, io)?;
                         self.push_expansion(&mut pieces, exp, true, scalar)?;
                         i = next;
                     } else if c == '`' {
@@ -392,7 +392,7 @@ impl Shell {
                         if !literal.is_empty() {
                             pieces.push(Piece::literal(std::mem::take(&mut literal)));
                         }
-                        let (exp, next) = self.expand_dollar(&chars, i + 1, false, io)?;
+                        let (exp, next) = self.expand_dollar(&chars, i + 1, false, scalar, io)?;
                         self.push_expansion(&mut pieces, exp, false, scalar)?;
                         i = next;
                     }
@@ -499,10 +499,18 @@ impl Shell {
     }
 
 
-    pub(super) fn expand_dollar(&mut self, chars: &[char], start: usize, in_dq: bool, io: &Io) -> Result<(Expansion, usize), String> {
+    pub(super) fn expand_dollar(
+        &mut self,
+        chars: &[char],
+        start: usize,
+        in_dq: bool,
+        scalar: bool,
+        io: &Io,
+    ) -> Result<(Expansion, usize), String> {
         if start >= chars.len() {
             return Ok((Expansion::Scalar("$".into()), start));
         }
+        let join_star = in_dq || scalar;
         match chars[start] {
             '{' | '(' => {
                 // `start - 1` is the `$`; the scan skips quotes and nesting.
@@ -510,14 +518,14 @@ impl Shell {
                     .ok_or_else(|| format!("unmatched '{}'", chars[start]))?;
                 if chars[start] == '{' {
                     let inner: String = chars[start + 1..end - 1].iter().collect();
-                    return Ok((self.expand_braced(&inner, in_dq, io)?, end));
+                    return Ok((self.expand_braced(&inner, in_dq, scalar, io)?, end));
                 }
                 if chars.get(start + 1) == Some(&'(') && end >= start + 4 && chars[end - 2] == ')' {
-                    // `$((expr))`: parameters and substitutions inside are
-                    // expanded first.
+                    // `$((expr))` (POSIX 2.6.4): expanded as if within double
+                    // quotes (`$`, backquotes, `\`), leaving `'` and `"` literal.
                     let expr: String = chars[start + 2..end - 2].iter().collect();
-                    let expanded: String = if expr.contains(['$', '`', '\'', '"', '\\']) {
-                        self.expand_pieces(&expr, true, io)?.into_iter().map(|p| p.text).collect()
+                    let expanded: String = if expr.contains(['$', '`', '\\']) {
+                        self.expand_here_doc(&expr, io)?
                     } else {
                         expr // nothing to expand: `$((i + 1))`
                     };
@@ -527,7 +535,7 @@ impl Shell {
                 Ok((Expansion::Scalar(self.command_substitution(&src, io)?), end))
             }
             c if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
-                Ok((self.expand_parameter(&c.to_string())?, start + 1))
+                Ok((self.expand_parameter(&c.to_string(), join_star)?, start + 1))
             }
             c if is_name_start(c) => {
                 let mut end = start + 1;
@@ -535,7 +543,7 @@ impl Shell {
                     end += 1;
                 }
                 let name: String = chars[start..end].iter().collect();
-                Ok((self.expand_parameter(&name)?, end))
+                Ok((self.expand_parameter(&name, join_star)?, end))
             }
             _ => Ok((Expansion::Scalar("$".into()), start)),
         }
@@ -571,13 +579,17 @@ impl Shell {
     }
 
 
-    pub(super) fn indexed_expansion(&self, name: &str, spec: &str) -> Result<Expansion, String> {
+    pub(super) fn indexed_expansion(&self, name: &str, spec: &str, join_star: bool) -> Result<Expansion, String> {
         if let Some(vals) = self.array_values(name) {
             if spec == "@" {
                 return Ok(Expansion::Multi(vals));
             }
             if spec == "*" {
-                return Ok(Expansion::Scalar(vals.join(&self.ifs_join_sep())));
+                return Ok(if join_star {
+                    Expansion::Scalar(vals.join(&self.ifs_join_sep()))
+                } else {
+                    Expansion::Multi(vals)
+                });
             }
             let parse = |s: &str| -> Result<usize, String> {
                 let s = self.resolve_key(s);
@@ -617,10 +629,10 @@ impl Shell {
             }
         } else if self.opts.nounset {
             Err(format!("{}: unbound array", name))
-        } else if spec == "@" || spec.contains("..") {
+        } else if spec == "@" || (spec == "*" && !join_star) || spec.contains("..") {
             Ok(Expansion::Multi(Vec::new()))
         } else {
-            // `${nope[*]}` and `${nope[1]}` are empty strings, usable inside a word.
+            // `"${nope[*]}"` and `${nope[1]}` are empty strings, usable inside a word.
             Ok(Expansion::Scalar(String::new()))
         }
     }
@@ -629,7 +641,14 @@ impl Shell {
     /// `${...}`: POSIX operators (`-`, `=`, `?`, `+`, each with optional `:`,
     /// and `%`, `%%`, `#`, `##`). Plain names, `${#x}` and zrsh's array forms
     /// (`${a[1]}`, `${m.keys}`) go to `expand_parameter`.
-    pub(super) fn expand_braced(&mut self, inner: &str, in_dq: bool, io: &Io) -> Result<Expansion, String> {
+    pub(super) fn expand_braced(
+        &mut self,
+        inner: &str,
+        in_dq: bool,
+        scalar: bool,
+        io: &Io,
+    ) -> Result<Expansion, String> {
+        let join_star = in_dq || scalar;
         let chars: Vec<char> = inner.chars().collect();
         let bad = || format!("bad substitution: ${{{}}}", inner);
         let name_end = match chars.first() {
@@ -645,7 +664,7 @@ impl Shell {
                     None => false,
                 };
                 if parameter {
-                    return self.expand_parameter(inner);
+                    return self.expand_parameter(inner, join_star);
                 }
                 1
             }
@@ -654,17 +673,31 @@ impl Shell {
                 while e < chars.len() && is_name_char(chars[e]) {
                     e += 1;
                 }
-                if e < chars.len() && (chars[e] == '[' || chars[e] == '.') {
-                    return self.expand_parameter(inner);
+                if e < chars.len() && chars[e] == '.' {
+                    return self.expand_parameter(inner, join_star);
                 }
-                e
+                if e < chars.len() && chars[e] == '[' {
+                    let mut close = e + 1;
+                    while close < chars.len() && chars[close] != ']' {
+                        close += 1;
+                    }
+                    if close >= chars.len() {
+                        return Err(bad());
+                    }
+                    if close + 1 == chars.len() {
+                        return self.expand_parameter(inner, join_star);
+                    }
+                    close + 1
+                } else {
+                    e
+                }
             }
             Some(c) if c.is_ascii_digit() => chars.iter().take_while(|c| c.is_ascii_digit()).count(),
             Some(&c) if "@*#?$!-".contains(c) => 1,
             _ => return Err(bad()),
         };
         if name_end == chars.len() {
-            return self.expand_parameter(inner);
+            return self.expand_parameter(inner, join_star);
         }
         let name: String = chars[..name_end].iter().collect();
         let rest: String = chars[name_end..].iter().collect();
@@ -685,10 +718,13 @@ impl Shell {
             shell.expand_pieces(&w, false, io)
         };
         let expand_word = |shell: &mut Self| -> Result<String, String> { Ok(pieces_text(&word_pieces(shell)?)) };
-        // `${@-w}` / `${*:=w}` that keep the value expand like `$@` / `$*`
-        // (fields, IFS joining), not as one space-joined string.
-        if matches!(name.as_str(), "@" | "*") && !use_word && matches!(op.trim_start_matches(':'), "-" | "=" | "?") {
-            return self.expand_parameter(&name);
+        // `${@-w}` / `${*:=w}` / `${a[*]:-w}` that keep the value expand like
+        // `$@` / `$*` / `${a[*]}` (fields, IFS joining), not one space-joined string.
+        if (matches!(name.as_str(), "@" | "*") || name.ends_with("[@]") || name.ends_with("[*]"))
+            && !use_word
+            && matches!(op.trim_start_matches(':'), "-" | "=" | "?")
+        {
+            return self.expand_parameter(&name, join_star);
         }
         let result = match op.trim_start_matches(':') {
             "-" | "+" if use_word == (op.trim_start_matches(':') == "-") => {
@@ -730,6 +766,26 @@ impl Shell {
 
     /// Value of a parameter for `${...}` operators; `None` when unset.
     pub(super) fn param_value(&self, name: &str) -> Option<String> {
+        if let Some((base, spec)) = name.split_once('[') {
+            let spec = spec.trim_end_matches(']');
+            if let Some(vals) = self.array_values(base) {
+                if spec == "@" {
+                    return (!vals.is_empty()).then(|| {
+                        if vals.iter().all(String::is_empty) { String::new() } else { vals.join(" ") }
+                    });
+                }
+                if spec == "*" {
+                    return (!vals.is_empty()).then(|| vals.join(&self.ifs_join_sep()));
+                }
+                let idx = self.resolve_key(spec).parse::<usize>().ok()?;
+                return (idx >= 1).then(|| vals.get(idx - 1).cloned()).flatten();
+            }
+            if let Some(entries) = self.assoc_entries(base) {
+                let key = self.resolve_key(spec);
+                return entries.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+            }
+            return None;
+        }
         match name {
             "@" => (!self.positional.is_empty()).then(|| self.positional.join(" ")),
             // As "$*" joins them: with IFS empty, `set -- "" ""` makes "$*"
@@ -749,7 +805,7 @@ impl Shell {
     }
 
 
-    pub(super) fn expand_parameter(&self, name: &str) -> Result<Expansion, String> {
+    pub(super) fn expand_parameter(&self, name: &str, join_star: bool) -> Result<Expansion, String> {
         if let Some(base) = name.strip_suffix(".keys") {
             if let Some(entries) = self.assoc_entries(base) {
                 return Ok(Expansion::Multi(entries.into_iter().map(|(k, _)| k).collect()));
@@ -766,7 +822,7 @@ impl Shell {
             }
             if let Some((base, spec)) = rest.split_once('[') {
                 let spec = spec.trim_end_matches(']');
-                let exp = self.indexed_expansion(base, spec)?;
+                let exp = self.indexed_expansion(base, spec, false)?;
                 let len = match exp {
                     Expansion::Scalar(s) => s.chars().count(),
                     Expansion::Multi(v) | Expansion::Positional { values: v, .. } => v.len(),
@@ -792,7 +848,7 @@ impl Shell {
         }
         if let Some((base, spec)) = name.split_once('[') {
             let spec = spec.trim_end_matches(']');
-            return self.indexed_expansion(base, spec);
+            return self.indexed_expansion(base, spec, join_star);
         }
         let exp = match name {
             "?" => Expansion::Scalar(self.status.to_string()),
@@ -959,19 +1015,46 @@ pub(super) fn dollar_single_quote(chars: &[char], start: usize) -> (String, usiz
             }
             'x' => {
                 let end = take(i, 2, |c| c.is_ascii_hexdigit());
-                out.extend(radix_byte(&chars[i..end], 16));
-                i = end;
+                if end == i {
+                    out.push('\\');
+                    out.push('x');
+                } else {
+                    out.extend(radix_byte(&chars[i..end], 16));
+                    i = end;
+                }
             }
             'u' | 'U' => {
                 let end = take(i, if c == 'u' { 4 } else { 8 }, |c| c.is_ascii_hexdigit());
-                out.extend(radix_char(&chars[i..end], 16));
-                i = end;
+                if end > i {
+                    if let Some(ch) = radix_char(&chars[i..end], 16) {
+                        out.push(ch);
+                        i = end;
+                    } else {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                } else {
+                    out.push('\\');
+                    out.push(c);
+                }
             }
-            'c' if i < chars.len() => {
-                out.push(char::from(chars[i] as u8 & 0x1f));
-                i += 1;
+            'c' => {
+                if chars.get(i) == Some(&'\\') && chars.get(i + 1) == Some(&'\\') {
+                    out.push(char::from(b'\\' & 0x1f));
+                    i += 2;
+                } else if i < chars.len() {
+                    out.push(char::from(chars[i] as u8 & 0x1f));
+                    i += 1;
+                } else {
+                    out.push('\\');
+                    out.push('c');
+                }
             }
-            other => out.push(other), // \\ \' \" and anything else
+            '\\' | '\'' | '"' | '?' => out.push(c),
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
         }
     }
     // A NUL byte ends the string, as in bash: shell strings hold no NUL.

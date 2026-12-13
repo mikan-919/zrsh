@@ -224,12 +224,14 @@ impl Default for Shell {
             std::env::vars_os().map(|(k, v)| (crate::bytes::from_os_string(k), crate::bytes::from_os_string(v))).collect();
         let exported: HashSet<String> = env.keys().cloned().collect();
         // POSIX startup variables, as dash sets them: IFS from the
-        // environment is ignored, PATH gets a default, PPID is our parent,
-        // OPTIND starts at 1.
+        // environment is ignored, PATH and PS4 get defaults, PPID is our
+        // parent, OPTIND starts at 1, and `$_` starts defined (empty).
         env.insert("IFS".into(), " \t\n".into());
         env.entry("PATH".into()).or_insert_with(|| DEFAULT_COMMAND_PATH.into());
+        env.entry("PS4".into()).or_insert_with(|| "+ ".into());
         env.insert("PPID".into(), std::os::unix::process::parent_id().to_string());
         env.insert("OPTIND".into(), "1".into());
+        env.insert("_".into(), String::new());
         let mut shell = Shell {
             globals: env,
             locals: Vec::new(),
@@ -284,6 +286,7 @@ impl Default for Shell {
         };
         let pwd = shell.logical_pwd();
         shell.globals.insert("PWD".into(), pwd);
+        shell.exported.insert("PWD".into());
         shell
     }
 }
@@ -593,7 +596,7 @@ impl Shell {
         self.opts.xtrace = false;
         let ps4 = match self.var("PS4") {
             Some(p) => self.expand_here_doc(&p, io).unwrap_or(p),
-            None => "+ ".into(),
+            None => String::new(),
         };
         self.opts.xtrace = true;
         let fields: Vec<String> =
@@ -1153,11 +1156,23 @@ impl Shell {
 
 
     /// Expansion errors (`${x:?}`, `set -u`, array misuse) end a script; inside
-    /// a `{ } catch` body they go to the handler instead. A malformed `${...}`
-    /// is a syntax error, status 2 as in dash.
+    /// a `{ } catch` body they go to the handler instead. Malformed `${...}`
+    /// and arithmetic errors exit with status 2 as in dash; `set -u` and
+    /// readonly errors exit with status 1.
     fn expansion_failed(&mut self, msg: &str, io: &Io) -> Flow {
         self.error(msg, io);
-        let status = if msg.starts_with("bad substitution") || msg.starts_with("parse error") { 2 } else { 1 };
+        let status = if msg.starts_with("bad substitution")
+            || msg.starts_with("parse error")
+            || msg.starts_with("arithmetic syntax error")
+            || msg.contains(" in arithmetic")
+            || msg.contains(": invalid number")
+            || msg.starts_with("division ")
+            || msg.starts_with("exponent ")
+        {
+            2
+        } else {
+            1
+        };
         self.status = status;
         if self.strict {
             self.error_status = status;
@@ -1203,15 +1218,23 @@ impl Shell {
                 if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
                     return Prepared { flow, child: None };
                 }
-                self.set_var("_", "");
+                self.set_underscore("");
                 return self.assign_array(&name, assoc, &items, io);
             }
         }
-        if cmd.words.len() >= 2 {
-            let decl = cmd.words[0].raw.as_str();
-            if matches!(decl, "local" | "readonly" | "export") {
-                if let Some(flow) = self.prepare_declaration(decl, &cmd.words[1..], &cmd.redirects, io) {
-                    return Prepared { flow, child: None };
+        if let Some(cmd_idx) = cmd.words.iter().position(|w| !is_assignment_word(w)) {
+            if cmd.words.len() >= cmd_idx + 2 {
+                let decl = cmd.words[cmd_idx].raw.as_str();
+                if matches!(decl, "local" | "readonly" | "export") {
+                    if let Some(flow) = self.prepare_declaration(
+                        decl,
+                        &cmd.words[..cmd_idx],
+                        &cmd.words[cmd_idx + 1..],
+                        &cmd.redirects,
+                        io,
+                    ) {
+                        return Prepared { flow, child: None };
+                    }
                 }
             }
         }
@@ -1324,12 +1347,12 @@ impl Shell {
                 self.set_var(&k, v);
             }
             if !cmd.words.is_empty() {
-                self.set_var("_", "");
+                self.set_underscore("");
             }
             return Prepared::normal(self.last_subst_status.unwrap_or(0));
         }
         if let Some(last) = words.last() {
-            self.set_var("_", last.clone());
+            self.set_underscore(last.clone());
         }
         let name = words[0].clone();
         let args = &words[1..];
@@ -1337,20 +1360,27 @@ impl Shell {
         let function = if is_special_builtin(&name) { None } else { self.functions.get(&name).cloned() };
         if let Some(body) = function {
             let saved_positional = std::mem::replace(&mut self.positional, args.to_vec());
+            // `x=1 f`: temp bindings occupy their own frame outside `f`'s
+            // `local` frame so `local x=...; unset x` reveals the temp binding.
+            if !assignments.is_empty() {
+                self.locals.push(HashMap::default());
+                for (k, v) in &assignments {
+                    self.make_local(k);
+                    self.set_var(k, v.clone());
+                    self.exported.insert(k.clone());
+                }
+            }
             self.locals.push(HashMap::default());
             self.local_arrays.push(HashMap::default());
             self.local_assocs.push(HashMap::default());
-            // `x=1 f`: x is set, and exported, for the call only.
-            for (k, v) in &assignments {
-                self.make_local(k);
-                self.set_var(k, v.clone());
-                self.exported.insert(k.clone());
-            }
             let saved = ctx.in_function;
             ctx.in_function = true;
             let flow = self.exec_list(&body, &cmd_io, ctx);
             ctx.in_function = saved;
             self.pop_locals();
+            if !assignments.is_empty() {
+                self.pop_locals();
+            }
             self.local_arrays.pop();
             self.local_assocs.pop();
             self.positional = saved_positional;
@@ -1424,9 +1454,10 @@ impl Shell {
             return Prepared { flow: self.exec_builtin(args, &assignments, &cmd.redirects, &cmd_io), child: None };
         }
         if is_builtin(&name) {
-            // Assignments before special builtins persist (spec §2); before
-            // regular builtins they last for the command only.
-            let flow = self.builtin_with(&name, args, assignments, is_special_builtin(&name), &cmd_io);
+            // Assignments before special builtins and `local` persist (spec §2);
+            // before regular builtins they last for the command only.
+            let keep = is_special_builtin(&name) || name == "local";
+            let flow = self.builtin_with(&name, args, assignments, keep, &cmd_io);
             return Prepared { flow, child: None };
         }
         match self.spawn_external(&words, &assignments, &cmd_io, false) {
@@ -1439,11 +1470,12 @@ impl Shell {
     }
 
 
-    /// `local x=1 a=(...) m=([k]=v)`: array literals mixed with scalar
-    /// assignments in a single declaration command.
+    /// `local x=1 a=(...) m=([k]=v)` / `readonly a=(...) bare_name`: array
+    /// literals mixed with scalar assignments, flags, and bare variable names.
     fn prepare_declaration(
         &mut self,
         decl: &str,
+        prefix: &[Word],
         words: &[Word],
         redirects: &[Redirect],
         io: &Io,
@@ -1456,39 +1488,118 @@ impl Shell {
         if let Some(flow) = self.apply_redirects(redirects, &mut cmd_io) {
             return Some(flow);
         }
+        for w in prefix {
+            let Ok((k, v)) = assignment_parts(w) else { continue };
+            let v = match self.expand_assignment(&v, w.quoted, &cmd_io) {
+                Ok(_) if self.readonly.contains(&k) => {
+                    return Some(self.expansion_failed(&format!("{}: is read only", k), &cmd_io));
+                }
+                Ok(value) => value,
+                Err(e) => return Some(self.expansion_failed(&e, &cmd_io)),
+            };
+            self.set_var(&k, v);
+        }
+        let mut opts_done = false;
+        let mut unexport = false;
         for w in words {
+            if !opts_done && array_literal_parts(&w.raw).is_none() && !is_assignment_word(w) {
+                if w.raw == "--" {
+                    opts_done = true;
+                    continue;
+                }
+                if w.raw.starts_with('-') && w.raw.len() > 1 {
+                    match w.raw.as_str() {
+                        "-p" => continue,
+                        "-n" if decl == "export" => {
+                            unexport = true;
+                            continue;
+                        }
+                        "-a" | "-A" if matches!(decl, "readonly" | "local") => continue,
+                        _ => {
+                            self.error(&format!("{}: {}: invalid option", decl, w.raw), &cmd_io);
+                            return Some(if decl == "local" { Flow::normal(2) } else { self.fatal(2) });
+                        }
+                    }
+                }
+            }
+            opts_done = true;
             if let Some((name, assoc, items)) = array_literal_parts(&w.raw) {
                 if decl == "export" {
                     self.error("export: arrays cannot be exported", &cmd_io);
                     return Some(Flow::normal(1));
                 }
+                if self.readonly.contains(&name) {
+                    return Some(self.expansion_failed(&format!("{}: is read only", name), &cmd_io));
+                }
                 if decl == "local" {
                     self.make_local_array(&name, assoc);
                 }
                 let prepared = self.assign_array(&name, assoc, &items, &cmd_io);
-                if prepared.flow.status != 0 {
+                if prepared.flow.kind != FlowKind::Normal || prepared.flow.status != 0 {
                     return Some(prepared.flow);
                 }
-            } else {
-                let (k, v) = match assignment_parts(w) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        self.error(&e, &cmd_io);
-                        return Some(Flow::normal(1));
-                    }
-                };
+                if decl == "readonly" {
+                    self.readonly.insert(name);
+                }
+            } else if is_assignment_word(w) {
+                let Ok((k, v)) = assignment_parts(w) else { unreachable!() };
                 let v = match self.expand_assignment(&v, w.quoted, io) {
                     Ok(value) => value,
-                    Err(e) => {
-                        return Some(self.expansion_failed(&e, &cmd_io));
-                    }
+                    Err(e) => return Some(self.expansion_failed(&e, &cmd_io)),
                 };
+                if unexport {
+                    self.error(&format!("export: {}: -n cannot assign", k), &cmd_io);
+                    return Some(Flow::normal(2));
+                }
+                if self.readonly.contains(&k) {
+                    return Some(self.expansion_failed(&format!("{}: is read only", k), &cmd_io));
+                }
                 if decl == "local" {
                     self.make_local(&k);
                 }
                 self.set_var(&k, v);
                 if decl == "readonly" {
                     self.readonly.insert(k);
+                } else if decl == "export" {
+                    self.exported.insert(k);
+                }
+            } else {
+                let expanded = match self.expand_word(w, io) {
+                    Ok(v) => v,
+                    Err(e) => return Some(self.expansion_failed(&e, &cmd_io)),
+                };
+                for arg in expanded {
+                    let (key, value) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+                    if !valid_name(key) {
+                        self.error(&format!("{}: {}: bad variable name", decl, key), &cmd_io);
+                        return Some(if decl == "local" { Flow::normal(1) } else { self.fatal(2) });
+                    }
+                    if unexport {
+                        if value.is_some() {
+                            self.error(&format!("export: {}: -n cannot assign", key), &cmd_io);
+                            return Some(Flow::normal(2));
+                        }
+                        self.exported.remove(key);
+                        continue;
+                    }
+                    if decl == "export" && self.is_array(key) {
+                        self.error(&format!("{}: arrays cannot be exported", key), &cmd_io);
+                        return Some(Flow::normal(1));
+                    }
+                    if decl == "local" {
+                        self.make_local(key);
+                    }
+                    if let Some(v) = value {
+                        if self.readonly.contains(key) {
+                            return Some(self.expansion_failed(&format!("{}: is read only", key), &cmd_io));
+                        }
+                        self.set_var(key, v);
+                    }
+                    if decl == "readonly" {
+                        self.readonly.insert(key.to_string());
+                    } else if decl == "export" {
+                        self.exported.insert(key.to_string());
+                    }
                 }
             }
         }
@@ -1522,6 +1633,9 @@ impl Shell {
                     entries.push((key, value));
                 }
             }
+            if self.readonly.contains(name) {
+                return Prepared { flow: self.expansion_failed(&format!("{}: is read only", name), io), child: None };
+            }
             self.set_assoc(name, entries);
         } else {
             let mut values = Vec::new();
@@ -1529,9 +1643,12 @@ impl Shell {
                 match self.expand_word(item, io) {
                     Ok(mut v) => values.append(&mut v),
                     Err(e) => {
-                    return Prepared { flow: self.expansion_failed(&e, io), child: None };
+                        return Prepared { flow: self.expansion_failed(&e, io), child: None };
                     }
                 }
+            }
+            if self.readonly.contains(name) {
+                return Prepared { flow: self.expansion_failed(&format!("{}: is read only", name), io), child: None };
             }
             self.set_array(name, values);
         }
@@ -1553,6 +1670,9 @@ impl Shell {
             shell.error(msg, io);
             Prepared::normal(1)
         };
+        if method != "has" && self.readonly.contains(var) {
+            return fail(self, &format!("{}: is read only", var), io);
+        }
         let index = || values.first().and_then(|s| s.parse::<usize>().ok());
         if let Some(mut vals) = self.array_values(var) {
             let status = match method {
