@@ -1203,6 +1203,7 @@ impl Shell {
                 if let Some(flow) = self.apply_redirects(&cmd.redirects, &mut cmd_io) {
                     return Prepared { flow, child: None };
                 }
+                self.set_var("_", "");
                 return self.assign_array(&name, assoc, &items, io);
             }
         }
@@ -1322,7 +1323,13 @@ impl Shell {
             for (k, v) in assignments {
                 self.set_var(&k, v);
             }
+            if !cmd.words.is_empty() {
+                self.set_var("_", "");
+            }
             return Prepared::normal(self.last_subst_status.unwrap_or(0));
+        }
+        if let Some(last) = words.last() {
+            self.set_var("_", last.clone());
         }
         let name = words[0].clone();
         let args = &words[1..];

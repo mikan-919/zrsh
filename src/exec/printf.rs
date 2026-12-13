@@ -198,6 +198,7 @@ pub(super) fn printf_format(fmt: &str, args: &[String]) -> (Vec<u8>, Option<Stri
             let cut = |b: &[u8]| b[..b.len().min(precision.unwrap_or(usize::MAX))].to_vec();
             let body: Vec<u8> = match conv {
                 's' => cut(&encode(arg)),
+                'q' => cut(&encode(&trace_quote(arg))),
                 // %b takes the echo escapes (\0ddd and \ddd); `\c` ends all output.
                 'b' => {
                     let mut text = Vec::new();
@@ -285,7 +286,13 @@ pub(super) fn printf_int(arg: &str) -> (i128, bool) {
         return (0, true);
     }
     if let Some(r) = a.strip_prefix(['\'', '"']) {
-        return (r.chars().next().map_or(0, |c| c as i128), true);
+        return (
+            r.chars().next().map_or(0, |c| match char_byte(c) {
+                Some(b) => b as i128,
+                None => c as i128,
+            }),
+            true,
+        );
     }
     let (neg, rest) = match a.strip_prefix('-') {
         Some(rest) => (true, rest),

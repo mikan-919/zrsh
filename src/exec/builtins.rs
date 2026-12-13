@@ -260,13 +260,45 @@ impl Shell {
                 Flow::normal(0)
             }
             "printf" => {
-                let args = if args.first().is_some_and(|a| a == "--") { &args[1..] } else { args };
-                let Some(fmt) = args.first() else {
-                    self.error("printf: usage: printf format [argument...]", io);
+                let mut rest = args;
+                let mut target_var: Option<&str> = None;
+                while let Some(a) = rest.first() {
+                    if a == "--" {
+                        rest = &rest[1..];
+                        break;
+                    }
+                    if a == "-v" {
+                        let Some(var) = rest.get(1) else {
+                            self.error("printf: -v: option requires an argument", io);
+                            return Flow::normal(2);
+                        };
+                        target_var = Some(var.as_str());
+                        rest = &rest[2..];
+                    } else if let Some(var) = a.strip_prefix("-v") {
+                        target_var = Some(var);
+                        rest = &rest[1..];
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(var) = target_var {
+                    if !valid_name(var) {
+                        self.error(&format!("printf: `{}': not a valid identifier", var), io);
+                        return Flow::normal(2);
+                    }
+                }
+                let Some(fmt) = rest.first() else {
+                    self.error("printf: usage: printf [-v var] format [argument...]", io);
                     return Flow::normal(2);
                 };
-                let (out, mut error) = printf_format(fmt, &args[1..]);
-                if !self.write_out(io, &out) {
+                let (out, mut error) = printf_format(fmt, &rest[1..]);
+                if let Some(var) = target_var {
+                    if self.readonly.contains(var) {
+                        self.error(&format!("printf: {}: is read only", var), io);
+                        return Flow::normal(1);
+                    }
+                    self.set_var(var, decode(&out));
+                } else if !self.write_out(io, &out) {
                     error.get_or_insert("write error".into());
                 }
                 match error {
