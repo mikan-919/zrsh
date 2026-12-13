@@ -420,6 +420,8 @@ fn line_editor_on_a_pty() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("uniquefile_abc"), "").unwrap();
+    std::fs::write(dir.join("cycle_a"), "").unwrap();
+    std::fs::write(dir.join("cycle_b"), "").unwrap();
     let hist = dir.join("hist");
     let Some(mut pty) = Pty::spawn(Some(&dir), &hist) else {
         let _ = std::fs::remove_dir_all(&dir);
@@ -443,13 +445,34 @@ fn line_editor_on_a_pty() {
     pty.send("echo last=\x1b.\r");
     pty.wait_for("last=uniquefile_abc\r\n");
     pty.prompt();
+    // Tab/Shift-Tab inline candidate menu cycling:
+    // 1st Tab -> `cycle_`, 2nd Tab -> list, 3rd Tab -> `cycle_a`, 4th Tab -> `cycle_b`, Shift-Tab -> `cycle_a`.
+    pty.send("echo m=cyc\t\t\t\t\x1b[Z\r");
+    pty.wait_for("m=cycle_a\r\n");
+    pty.prompt();
+    // Bracketed paste inserts multi-line text atomically without premature execution.
+    pty.send("\x1b[200~echo paste_1\necho paste_2\x1b[201~\r");
+    pty.wait_for("paste_1\r\npaste_2\r\n");
+    pty.prompt();
+    // 0-indexed array warning on `${arr[0]}`.
+    pty.send("arr=(x)\r");
+    pty.prompt();
+    pty.send("printf '%s\\n' \"${arr[0]}\"\r");
+    pty.wait_for("警告: zrsh の配列は 1 始まりです");
+    pty.prompt();
     pty.send("exit\r");
     let out = pty.finish();
     assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 3, "{out:?}");
     assert!(out.contains("last=uniquefile_abc\r\n"), "{out:?}");
+    assert!(out.contains("m=cycle_a\r\n"), "{out:?}");
+    assert!(out.contains("paste_1\r\npaste_2\r\n"), "{out:?}");
     assert!(out.contains("警告: echo"), "{out:?}");
+    assert!(out.contains("警告: zrsh の配列は 1 始まりです"), "{out:?}");
     let saved = std::fs::read_to_string(&hist).unwrap();
-    assert_eq!(saved, "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\nexit\n");
+    assert_eq!(
+        saved,
+        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\nexit\n"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -730,6 +730,16 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
             .collect();
         return (at, cands);
     }
+    let (mut start, mut raw, mut command) = (start, raw, command);
+    let mut after_eq = false;
+    if !command || is_assignment(&raw) {
+        if let Some((byte_off, char_off)) = unquoted_eq_offset(&raw) {
+            start += char_off;
+            raw = raw[byte_off..].to_string();
+            command = false;
+            after_eq = true;
+        }
+    }
     let word = dequote(&raw);
     if command && !word.contains('/') {
         // `arr.<Tab>` / `map.<Tab>`: zrsh array & associative array methods.
@@ -764,7 +774,7 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
     }
     // Context-aware builtin argument completion (`set -o`, `kill -s`, `trap`, `builtin`, `cd`).
     let mut dirs_only = false;
-    if !command {
+    if !command && !after_eq {
         if let Some((cmd_name, prev_args)) = active_cmd_context(&spans, &roles, upto) {
             match cmd_name {
                 "set" if matches!(prev_args.last(), Some(&"-o" | &"+o")) => {
@@ -903,10 +913,18 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
     } else {
         (quote(dir), if dir.is_empty() { ".".to_string() } else { dir.to_string() })
     };
-    let mut cands: Vec<Cand> = std::fs::read_dir(&real_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
+    let mut scan_dirs = vec![real_dir];
+    if dirs_only && !word.starts_with('/') && !word.starts_with('.') && !raw.starts_with('~') {
+        if let Some(cdpath) = shell.var("CDPATH") {
+            for entry in cdpath.split(':').filter(|e| !e.is_empty()) {
+                let base = entry.trim_end_matches('/');
+                scan_dirs.push(if dir.is_empty() { base.to_string() } else { format!("{}/{}", base, dir) });
+            }
+        }
+    }
+    let mut cands: Vec<Cand> = scan_dirs
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
@@ -923,7 +941,31 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
         })
         .collect();
     cands.sort_by(|a, b| a.show.cmp(&b.show));
+    cands.dedup_by(|a, b| a.text == b.text);
     (start, cands)
+}
+
+/// Byte and char offset right after the first unquoted `=` (for `VAR=path` and `--opt=path`).
+fn unquoted_eq_offset(raw: &str) -> Option<(usize, usize)> {
+    let mut quote = None;
+    let mut char_idx = 0;
+    let mut chars = raw.char_indices();
+    while let Some((b, c)) = chars.next() {
+        match (c, quote) {
+            ('\'' | '"', None) => quote = Some(c),
+            (q, Some(open)) if q == open => quote = None,
+            ('\\', Some('\'')) => {}
+            ('\\', _) => {
+                if chars.next().is_some() {
+                    char_idx += 1;
+                }
+            }
+            ('=', None) if b > 0 => return Some((b + 1, char_idx + 1)),
+            _ => {}
+        }
+        char_idx += 1;
+    }
+    None
 }
 
 /// `quote` for a name that does not start the word.
@@ -1057,7 +1099,80 @@ fn var_word(raw: &str) -> Option<&str> {
     (name_end > 0).then(|| &r[..name_end])
 }
 
+fn warn_word_array_traps(shell: &Shell, raw: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut in_sq = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_sq {
+            if c == '\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '$' && chars.get(i + 1) == Some(&'\'') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\'' {
+                i += if chars[i] == '\\' {
+                    if chars.get(i + 1) == Some(&'c') {
+                        if chars.get(i + 2) == Some(&'\\') { 4 } else { 3 }
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                };
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if c == '$' {
+            if chars.get(i + 1) == Some(&'{') {
+                let start = i + 2;
+                let mut end = start;
+                if chars.get(end).is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_') {
+                    end += 1;
+                    while chars.get(end).is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                        end += 1;
+                    }
+                    let v: String = chars[start..end].iter().collect();
+                    if chars.get(end..end + 4) == Some(&['[', '0', ']', '}']) && shell.is_indexed_array(&v) {
+                        out.push(format!("zrsh の配列は 1 始まりです。${{{v}[0]}} は常に空になります（先頭要素は ${{{v}[1]}}）"));
+                    }
+                }
+            } else if chars.get(i + 1).is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_') {
+                let start = i + 1;
+                let mut end = start + 1;
+                while chars.get(end).is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                    end += 1;
+                }
+                if chars.get(end) == Some(&'[') && chars[end + 1..].contains(&']') {
+                    let v: String = chars[start..end].iter().collect();
+                    if shell.is_array(&v) {
+                        out.push(format!("${v}[...] は配列要素アクセスではなくグロブパターンになります。${{{v}[...]}} を使ってください"));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 fn warn_simple(shell: &Shell, c: &SimpleCommand, cond: bool, out: &mut Vec<String>) {
+    for w in &c.words {
+        warn_word_array_traps(shell, &w.raw, out);
+    }
     let words: Vec<&str> = c.words.iter().map(|w| w.raw.as_str()).collect();
     let Some(&name) = words.iter().find(|w| !is_assignment(w)) else {
         return;
@@ -1112,6 +1227,8 @@ enum Key {
     Esc,
     Enter,
     Tab,
+    BackTab,
+    Paste(String),
     Backspace,
     AltBackspace,
     Delete,
@@ -1159,6 +1276,7 @@ pub struct Editor {
     color: bool,
     /// Rows from the top of the prompt to the cursor, as last drawn.
     cursor_row: usize,
+    paste_mode: bool,
     pending: VecDeque<u8>,
     /// `set -o vi`: vi-mode editing for this line.
     vi: bool,
@@ -1202,6 +1320,7 @@ impl Editor {
             cols: 80,
             color: true,
             cursor_row: 0,
+            paste_mode: false,
             pending: VecDeque::new(),
             vi: false,
             keyq: VecDeque::new(),
@@ -1294,9 +1413,26 @@ impl Editor {
         t.cc[VMIN] = 1;
         t.cc[VTIME] = 0;
         unsafe { tcsetattr(0, TCSADRAIN, &t) };
+        if !cfg!(test) && !self.paste_mode {
+            out("\x1b[?2004h");
+            self.paste_mode = true;
+        }
     }
 
-    fn raw_off(&self) {
+    fn paste_off(&mut self) {
+        if self.paste_mode {
+            out("\x1b[?2004l");
+            self.paste_mode = false;
+        }
+    }
+
+    fn end_line(&mut self) {
+        self.paste_off();
+        out("\r\n");
+    }
+
+    fn raw_off(&mut self) {
+        self.paste_off();
         if let Some(t) = &self.cooked {
             unsafe { tcsetattr(0, TCSADRAIN, t) };
         }
@@ -1389,6 +1525,8 @@ impl Editor {
                     (b'H', _) | (b'~', "1" | "7") => Key::Home,
                     (b'F', _) | (b'~', "4" | "8") => Key::End,
                     (b'~', "3") => Key::Delete,
+                    (b'~', "200") => self.read_bracketed_paste(),
+                    (b'Z', _) => Key::BackTab,
                     _ => Key::Other,
                 }
             }
@@ -1412,6 +1550,28 @@ impl Editor {
             Some(c) if c.is_ascii_graphic() => Key::Alt(c.to_ascii_lowercase() as char),
             _ => Key::Other,
         }
+    }
+
+    /// Consume bytes inside `\x1b[200~ ... \x1b[201~` (bracketed paste) so
+    /// embedded newlines and tabs are inserted as text without premature execution.
+    fn read_bracketed_paste(&mut self) -> Key {
+        const END_MARKER: &[u8] = b"\x1b[201~";
+        let mut bytes = Vec::new();
+        loop {
+            match self.next_byte(200) {
+                Input::Byte(0) => {}
+                Input::Byte(b) => {
+                    bytes.push(b);
+                    if bytes.ends_with(END_MARKER) {
+                        bytes.truncate(bytes.len() - END_MARKER.len());
+                        break;
+                    }
+                }
+                Input::Timeout | Input::Signal | Input::Eof => break,
+            }
+        }
+        let s = String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\r', "\n");
+        Key::Paste(s)
     }
 
     fn refresh(&mut self, shell: &Shell, prompt: &str, buf: &[char], pos: usize) {
@@ -1526,6 +1686,7 @@ impl Editor {
         let mut scratch: Vec<char> = Vec::new();
         let mut search: Option<Search> = None;
         let mut tabbed = false;
+        let mut menu: Option<(usize, usize, Vec<Cand>, Option<usize>)> = None;
         self.cursor_row = 0;
         let mut prompt = ps.to_string();
         self.refresh(shell, &prompt, &buf, pos);
@@ -1586,16 +1747,26 @@ impl Editor {
                 search = None;
                 prompt = ps.to_string();
             }
-            let was_tab = std::mem::replace(&mut tabbed, key == Key::Tab);
+            let is_tab_key = matches!(key, Key::Tab | Key::BackTab);
+            if !is_tab_key {
+                menu = None;
+            }
+            let was_tab = std::mem::replace(&mut tabbed, is_tab_key);
             match key {
                 Key::Char(c) => {
                     buf.insert(pos, c);
                     pos += 1;
                 }
+                Key::Paste(text) => {
+                    let pasted: Vec<char> = text.chars().collect();
+                    let n = pasted.len();
+                    buf.splice(pos..pos, pasted);
+                    pos += n;
+                }
                 Key::Enter => {
                     pos = buf.len();
                     self.refresh(shell, &prompt, &buf, pos);
-                    out("\r\n");
+                    self.end_line();
                     let mut line: String = buf.into_iter().collect();
                     line.push('\n');
                     return Some(line);
@@ -1608,11 +1779,11 @@ impl Editor {
                     return None;
                 }
                 Key::Ctrl(0x04) if buf.is_empty() => {
-                    out("\r\n");
+                    self.end_line();
                     return None;
                 }
                 Key::Eof => {
-                    out("\r\n"); // the terminal went away
+                    self.end_line(); // the terminal went away
                     return None;
                 }
                 Key::Ctrl(0x04) | Key::Delete => {
@@ -1734,24 +1905,61 @@ impl Editor {
                     search = Some(Search { query: String::new(), at: self.history.len(), failed: false, saved: (buf.clone(), pos) });
                     prompt = "(reverse-i-search)`': ".to_string();
                 }
-                Key::Tab => {
-                    let (start, cands) = complete(shell, &self.paths, &buf, pos);
-                    let typed: String = buf[start..pos].iter().collect();
-                    let insert = match cands.len() {
-                        0 => None,
-                        1 => Some(format!("{}{}", cands[0].text, cands[0].end)),
-                        _ => Some(common_prefix(&cands)).filter(|p| p.chars().count() > typed.chars().count()),
+                Key::Tab | Key::BackTab => {
+                    let backward = key == Key::BackTab;
+                    let cycled = if let Some((m_start, ref mut m_end, ref cands, ref mut idx)) = menu {
+                        if pos == *m_end && cands.len() > 1 {
+                            let next = match (*idx, backward) {
+                                (None, false) => 0,
+                                (None, true) => cands.len() - 1,
+                                (Some(cur), false) => (cur + 1) % cands.len(),
+                                (Some(cur), true) => (cur + cands.len() - 1) % cands.len(),
+                            };
+                            *idx = Some(next);
+                            let c = &cands[next];
+                            let text = if c.end == "}" { format!("{}}}", c.text) } else { c.text.clone() };
+                            buf.splice(m_start..*m_end, text.chars());
+                            let new_end = m_start + text.chars().count();
+                            *m_end = new_end;
+                            pos = new_end;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
                     };
-                    match insert {
-                        Some(text) => {
-                            buf.splice(start..pos, text.chars());
-                            pos = start + text.chars().count();
+                    if !cycled {
+                        menu = None;
+                        let (start, cands) = complete(shell, &self.paths, &buf, pos);
+                        let typed: String = buf[start..pos].iter().collect();
+                        let insert = match cands.len() {
+                            0 => None,
+                            1 => Some(format!("{}{}", cands[0].text, cands[0].end)),
+                            _ if backward => None,
+                            _ => Some(common_prefix(&cands)).filter(|p| p.chars().count() > typed.chars().count()),
+                        };
+                        match insert {
+                            Some(text) => {
+                                buf.splice(start..pos, text.chars());
+                                pos = start + text.chars().count();
+                            }
+                            None if cands.len() > 1 && (was_tab || backward) => {
+                                let names: Vec<&str> = cands.iter().map(|c| c.show.as_str()).collect();
+                                self.list(&prompt, &buf, &names);
+                                if backward {
+                                    let last = cands.len() - 1;
+                                    let c = &cands[last];
+                                    let text = if c.end == "}" { format!("{}}}", c.text) } else { c.text.clone() };
+                                    buf.splice(start..pos, text.chars());
+                                    pos = start + text.chars().count();
+                                    menu = Some((start, pos, cands, Some(last)));
+                                } else {
+                                    menu = Some((start, pos, cands, None));
+                                }
+                            }
+                            None => out("\x07"),
                         }
-                        None if was_tab && cands.len() > 1 => {
-                            let names: Vec<&str> = cands.iter().map(|c| c.show.as_str()).collect();
-                            self.list(&prompt, &buf, &names);
-                        }
-                        None => out("\x07"),
                     }
                 }
                 _ => {}
@@ -1969,12 +2177,23 @@ impl Editor {
         match key {
             Key::Signal => None, // handled at the top of the loop
             Key::Eof => {
-                out("\r\n"); // the terminal went away
+                self.end_line(); // the terminal went away
                 Some(Read::End)
             }
             Key::Enter => {
                 self.vi_finish_rec();
                 Some(self.vi_accept(shell, v, prompt))
+            }
+            Key::Paste(text) => {
+                self.vi_change(v);
+                let pasted: Vec<char> = text.chars().collect();
+                let n = pasted.len();
+                if n > 0 {
+                    let at = if v.insert || v.buf.is_empty() { v.pos } else { (v.pos + 1).min(v.buf.len()) };
+                    v.buf.splice(at..at, pasted);
+                    v.pos = if v.insert { at + n } else { (at + n).saturating_sub(1) };
+                }
+                None
             }
             k if self.is_cc(&k, VINTR, 0x03) => {
                 // Like emacs mode: the line is dropped and `$?` is 130.
@@ -2004,7 +2223,7 @@ impl Editor {
 
     fn vi_accept(&mut self, shell: &Shell, v: &Vi, prompt: &str) -> Read {
         self.refresh(shell, prompt, &v.buf, v.buf.len());
-        out("\r\n");
+        self.end_line();
         let mut line: String = v.buf.iter().collect();
         line.push('\n');
         Read::Line(line)
@@ -2077,7 +2296,7 @@ impl Editor {
             }
             k if self.is_cc(&k, VEOF, 0x04) => {
                 if v.buf.is_empty() {
-                    out("\r\n");
+                    self.end_line();
                     return Some(Read::End);
                 }
                 return None; // unspecified elsewhere on the line: ignored
@@ -2546,7 +2765,7 @@ impl Editor {
                     },
                 };
                 self.refresh(shell, prompt, &v.buf, v.buf.len());
-                out("\r\n");
+                self.end_line();
                 return Some(Read::Edit(text));
             }
             '=' | '\\' | '*' => {
@@ -2740,8 +2959,11 @@ mod tests {
         // After a redirection, and in a quoted word being typed.
         assert_eq!(at_end(&format!("echo >{}/a", ds)).1, vec![format!("{}/a\\&b ", ds)]);
         assert_eq!(at_end(&format!("cat \"{}/sub", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
-        // `cd` completes directories only.
+        // `cd` completes directories only; `VAR=path` and `--opt=path` complete after `=`.
         assert_eq!(at_end(&format!("cd {}/", ds)).1, vec![format!("{}/sub\\ dir/", ds)]);
+        assert_eq!(at_end(&format!("OUT={}/s", ds)), (4, vec![format!("{}/sub\\ dir/", ds)]));
+        assert_eq!(at_end(&format!("export OUT={}/s", ds)), (11, vec![format!("{}/sub\\ dir/", ds)]));
+        assert_eq!(at_end(&format!("cmd --out={}/a", ds)), (10, vec![format!("{}/a\\&b ", ds)]));
         // Array/assoc methods, `${assoc.keys}`, glob qualifiers, and builtin options/signals.
         assert!(resolves(&shell, &paths, "arr.push(3)"));
         assert!(resolves(&shell, &paths, "map.has(k)"));
@@ -2763,6 +2985,12 @@ mod tests {
         assert_eq!(at_end("unalias zza"), (8, vec!["zzalias ".into()]));
         let (_, c) = complete(&shell, &paths, &chars("zz"), 2);
         assert_eq!(common_prefix(&c), "zz");
+        std::fs::create_dir(d.join("cdpath_proj")).unwrap();
+        shell.globals.insert("CDPATH".into(), ds.into());
+        assert_eq!(
+            texts(complete(&shell, &paths, &chars("cd cdpath_p"), 11)),
+            (3, vec!["cdpath_proj/".to_string()])
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2796,6 +3024,9 @@ mod tests {
         assert_eq!(w("if test -n \"${arr}\"; then :; fi").len(), 1);
         assert_eq!(w("if test -z \"${arr}\"; then :; fi").len(), 1);
         assert!(w("[ -n \"$scalar\" ]").is_empty());
+        assert_eq!(w("printf '%s\\n' $arr[1]").len(), 1);
+        assert_eq!(w("printf '%s\\n' \"${arr[0]}\"").len(), 1);
+        assert!(w("printf '%s\\n' '${arr[0]}' $'$arr[1]' \"$scalar[1]\"").is_empty());
         assert_eq!(w("if deploy; then :; fi").len(), 1);
         assert_eq!(w("if ! deploy && true; then :; elif deploy; then :; fi").len(), 2);
         assert!(w("if ok; then deploy; fi").is_empty());
@@ -2876,6 +3107,13 @@ mod tests {
         assert_eq!(r, Some(Read::Line("Xecho hi\n".into())));
         let (_, _, r) = vi_run(&mut Editor::new(), &mut Shell::default(), "echo hi\x1b#");
         assert_eq!(r, Some(Read::Line("#echo hi\n".into())));
+        // Bracketed paste inserts embedded newlines and tabs without premature submit.
+        let (_, _, r) = vi_run(
+            &mut Editor::new(),
+            &mut Shell::default(),
+            "\x1b[200~echo a\r\necho b\tc\x1b[201~\r",
+        );
+        assert_eq!(r, Some(Read::Line("echo a\necho b\tc\n".into())));
     }
 
     #[test]
