@@ -511,7 +511,7 @@ impl Shell {
 
     /// `kill [-s sig | -n num | -SIG | -NUM] pid|%job...` and `kill -l [status...]`.
     pub(super) fn builtin_kill(&mut self, args: &[String], io: &Io) -> Flow {
-        if args.first().is_some_and(|a| a == "-l") {
+        if args.first().is_some_and(|a| a == "-l" || a == "-L") {
             if args.len() == 1 {
                 let names: String = SIGNALS.iter().map(|(n, _)| format!("{}\n", n)).collect();
                 self.write_str(io, &names);

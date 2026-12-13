@@ -77,7 +77,7 @@ pub(super) const RLIMIT_NOFILE: i32 = 7;
 pub(super) const RLIMIT_MEMLOCK: i32 = 8;
 pub(super) const RLIMIT_AS: i32 = 9;
 pub(super) const RLIM_INFINITY: u64 = u64::MAX;
-pub(super) const DEFAULT_COMMAND_PATH: &str = "/bin:/usr/bin";
+pub(super) const DEFAULT_COMMAND_PATH: &str = "/run/current-system/sw/bin:/bin:/usr/bin";
 pub(super) const SEEK_CUR: i32 = 1;
 pub(super) const SIGINT: i32 = 2;
 pub(super) const SIGQUIT: i32 = 3;
@@ -164,7 +164,8 @@ pub(super) fn same_dir(a: &str, b: &str) -> bool {
 /// comma separated) to the current mask. The clauses edit the permissions
 /// the mask allows.
 pub(super) fn symbolic_umask(mask: u32, spec: &str) -> Option<u32> {
-    let mut allowed = !mask & 0o777;
+    let orig = !mask & 0o777;
+    let mut allowed = orig;
     for clause in spec.split(',') {
         let chars: Vec<char> = clause.chars().collect();
         let mut i = 0;
@@ -195,12 +196,13 @@ pub(super) fn symbolic_umask(mask: u32, spec: &str) -> Option<u32> {
                 perm |= match chars[i] {
                     'r' => 0o444,
                     'w' => 0o222,
-                    'x' | 'X' => 0o111,
+                    'x' => 0o111,
+                    'X' => if orig & 0o111 != 0 { 0o111 } else { 0 },
                     's' | 't' => 0,
-                    // Copy another class's current bits to every class.
-                    'u' => ((allowed >> 6) & 7) * 0o111,
-                    'g' => ((allowed >> 3) & 7) * 0o111,
-                    'o' => (allowed & 7) * 0o111,
+                    // POSIX permcopy: copy from the original unmodified mode.
+                    'u' => ((orig >> 6) & 7) * 0o111,
+                    'g' => ((orig >> 3) & 7) * 0o111,
+                    'o' => (orig & 7) * 0o111,
                     _ => return None,
                 };
                 i += 1;

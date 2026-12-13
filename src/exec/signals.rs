@@ -104,9 +104,13 @@ impl Shell {
         }
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: false };
         let outer = self.trap_status.replace(status);
+        let prev_error_exit = self.error_exit;
+        self.error_exit = false;
         let flow = self.run_source(&action, self.lineno.max(1), io, &mut ctx);
+        let trap_error_exit = self.error_exit;
+        self.error_exit = prev_error_exit;
         self.trap_status = outer;
-        if flow.kind == FlowKind::Exit { flow.status } else { status }
+        if flow.kind == FlowKind::Exit && !trap_error_exit { flow.status } else { status }
     }
 
 
@@ -187,7 +191,8 @@ impl Shell {
             }
             for name in names {
                 if let Some(Some(action)) = self.traps.get(&name) {
-                    let line = format!("trap -- {} {}\n", single_quote(action), name);
+                    let disp = if print && name != "EXIT" { format!("SIG{}", name) } else { name };
+                    let line = format!("trap -- {} {}\n", single_quote(action), disp);
                     self.write_str(io, &line);
                 }
             }

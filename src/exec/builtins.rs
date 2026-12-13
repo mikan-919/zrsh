@@ -368,16 +368,31 @@ impl Shell {
                 Flow::normal(0)
             }
             "exit" | "return" => {
-                // Statuses wrap modulo 256 (`return -1` is 255).
-                let code = match args.first().map(|s| s.trim().parse::<i64>()) {
+                if args.len() > 1 {
+                    self.error(&format!("{}: too many arguments", name), io);
+                    return self.fatal(2);
+                }
+                // Statuses wrap modulo 256 (`return -1` is 255); values outside
+                // 32-bit signed integers fail with status 1.
+                let code = match args.first() {
                     // A bare `exit` ending a trap action exits with the
                     // status from before the trap (POSIX).
                     None if name == "exit" => self.trap_status.unwrap_or(self.status),
                     None => self.status,
-                    Some(Ok(n)) => (n & 0xff) as i32,
-                    Some(Err(_)) => {
-                        self.error(&format!("{}: {}: numeric argument required", name, args[0]), io);
-                        return self.fatal(2);
+                    Some(raw) => {
+                        let s = raw.trim();
+                        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+                        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                            self.error(&format!("{}: {}: numeric argument required", name, raw), io);
+                            return self.fatal(2);
+                        }
+                        match s.parse::<i32>() {
+                            Ok(n) => n & 0xff,
+                            Err(_) => {
+                                self.error(&format!("{}: {}: expected a small integer", name, raw), io);
+                                return self.fatal(1);
+                            }
+                        }
                     }
                 };
                 let kind = if name == "exit" { FlowKind::Exit } else { FlowKind::Return };
@@ -588,6 +603,10 @@ impl Shell {
                         p.is_file().then(|| from_os(p.as_os_str()))
                     })
                 };
+                if path.as_ref().is_some_and(|p| std::fs::metadata(&*os(p)).is_ok_and(|m| m.is_dir())) {
+                    self.error(&format!(".: {}: is a directory", file), io);
+                    return Flow::normal(1);
+                }
                 let src = match path.map(|p| std::fs::read(&*os(&p)).map(crate::bytes::decode_vec)) {
                     Some(Ok(src)) => src,
                     _ => {
@@ -596,8 +615,12 @@ impl Shell {
                         return self.fatal(2);
                     }
                 };
+                let saved_pos = (args.len() > 1).then(|| std::mem::replace(&mut self.positional, args[1..].to_vec()));
                 let mut ctx = ExecCtx { suppress_errexit: false, in_function: false };
                 let flow = self.run_source(&src, 1, io, &mut ctx);
+                if let Some(pos) = saved_pos {
+                    self.positional = pos;
+                }
                 // `return` in a sourced file ends only that file.
                 if flow.kind == FlowKind::Return { Flow::normal(flow.status) } else { flow }
             }
@@ -719,6 +742,10 @@ impl Shell {
             Some("-r") if args.len() == 1 => {
                 self.hashed.clear();
                 Flow::normal(0)
+            }
+            Some("-r") => {
+                self.error("hash: -r takes no arguments", io);
+                Flow::normal(1)
             }
             Some(a) if a.starts_with('-') => {
                 self.error("hash: usage: hash [utility...] or hash -r", io);
@@ -980,7 +1007,13 @@ impl Shell {
         let physical_now = physical_now.unwrap_or_default();
         let new = if physical || !same_dir(&logical, ".") { physical_now } else { logical };
         self.set_var("OLDPWD", old);
+        if !self.readonly.contains("OLDPWD") {
+            self.exported.insert("OLDPWD".into());
+        }
         self.set_var("PWD", new.clone());
+        if !self.readonly.contains("PWD") {
+            self.exported.insert("PWD".into());
+        }
         if print {
             self.write_str(io, &format!("{}\n", new));
         }
@@ -1027,13 +1060,16 @@ impl Shell {
         };
         // Past the last argument: OPTIND is $# + 1 (POSIX).
         let Some(arg) = argv.get(optind - 1) else {
+            self.set_var("OPTARG", "");
             return finish(self, optind.min(argv.len() + 1), 0, "?", 1);
         };
         if pos == 0 {
             if arg == "--" {
+                self.set_var("OPTARG", "");
                 return finish(self, optind + 1, 0, "?", 1);
             }
             if !arg.starts_with('-') || arg == "-" {
+                self.set_var("OPTARG", "");
                 return finish(self, optind, 0, "?", 1);
             }
             pos = 1;
@@ -1050,7 +1086,7 @@ impl Shell {
                     self.set_var("OPTARG", c.to_string());
                 } else {
                     self.error(&format!("getopts: illegal option -- {}", c), io);
-                    self.globals.remove("OPTARG");
+                    self.set_var("OPTARG", "");
                 }
                 opt = "?".into();
             }
@@ -1067,12 +1103,12 @@ impl Shell {
                     opt = ":".into();
                 } else {
                     self.error(&format!("getopts: option requires an argument -- {}", c), io);
-                    self.globals.remove("OPTARG");
+                    self.set_var("OPTARG", "");
                     opt = "?".into();
                 }
             }
             Some(false) => {
-                self.globals.remove("OPTARG");
+                self.set_var("OPTARG", "");
             }
         }
         if pos >= chars.len() {
@@ -1177,16 +1213,30 @@ impl Shell {
         ];
         let (mut hard, mut soft) = (false, false);
         let mut all = false;
+        let mut end_opts = false;
         let mut selected: Option<usize> = None;
         let mut value: Option<String> = None;
         for a in args {
             match a.as_str() {
-                "-H" => hard = true,
-                "-S" => soft = true,
-                "-a" => all = true,
-                s if s.starts_with('-') => {
+                "--" if !end_opts => end_opts = true,
+                "-H" if !end_opts => hard = true,
+                "-S" if !end_opts => soft = true,
+                "-a" if !end_opts => {
+                    if selected.is_some() {
+                        self.error("ulimit: cannot combine -a with resource flags", io);
+                        return Flow::normal(2);
+                    }
+                    all = true;
+                }
+                s if !end_opts && s.starts_with('-') => {
                     match LIMITS.iter().position(|(flag, _, _, _)| *flag == s) {
-                        Some(i) => selected = Some(i),
+                        Some(i) => {
+                            if all || selected.is_some() {
+                                self.error("ulimit: multiple resource flags are not supported", io);
+                                return Flow::normal(2);
+                            }
+                            selected = Some(i);
+                        }
                         None => {
                             self.error(&format!("ulimit: invalid option '{}'", s), io);
                             return Flow::normal(2);
@@ -1227,7 +1277,7 @@ impl Shell {
             }
             return Flow::normal(0);
         }
-        let idx = selected.unwrap_or(1); // POSIX default is `-f`.
+        let idx = selected.unwrap_or(2); // POSIX default is `-f`.
         let (_, res, _, scale) = LIMITS[idx];
         let mut r = Rlimit { cur: 0, max: 0 };
         if unsafe { getrlimit(res, &mut r) } != 0 {
@@ -1243,9 +1293,9 @@ impl Shell {
             "unlimited" => RLIM_INFINITY,
             "hard" => r.max,
             "soft" => r.cur,
-            s => match s.parse::<u64>() {
-                Ok(n) => n.saturating_mul(scale),
-                Err(_) => {
+            s => match s.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).filter(|&b| b != RLIM_INFINITY) {
+                Some(bytes) => bytes,
+                None => {
                     self.error(&format!("ulimit: invalid number '{}'", s), io);
                     return Flow::normal(1);
                 }
@@ -1269,6 +1319,15 @@ impl Shell {
     }
 
 
+    pub(super) fn set_positional_params(&mut self, params: Vec<String>) {
+        self.positional = params;
+        if !self.readonly.contains("OPTIND") {
+            self.set_var("OPTIND", "1");
+        }
+        self.getopts_state = (1, 0);
+    }
+
+
     /// `set`: no arguments lists variables; `-o`/`+o` alone list options;
     /// `-x`, `-o name`, `+x`, `+o name` toggle; other words (or anything
     /// after `--`) become the positional parameters.
@@ -1287,18 +1346,20 @@ impl Shell {
         while i < args.len() {
             let a = args[i].as_str();
             if a == "--" {
-                self.positional = args[i + 1..].to_vec();
+                self.set_positional_params(args[i + 1..].to_vec());
                 return Flow::normal(0);
             }
             if a == "-" {
-                // POSIX: turn off -x and -v; the rest are operands.
+                // POSIX: turn off -x and -v; operands after `-`, if any, replace `$@`.
                 self.opts.xtrace = false;
                 self.opts.verbose = false;
-                self.positional = args[i + 1..].to_vec();
+                if i + 1 < args.len() {
+                    self.set_positional_params(args[i + 1..].to_vec());
+                }
                 return Flow::normal(0);
             }
             let Some(enable) = (if a.starts_with('-') { Some(true) } else if a.starts_with('+') { Some(false) } else { None }) else {
-                self.positional = args[i..].to_vec();
+                self.set_positional_params(args[i..].to_vec());
                 return Flow::normal(0);
             };
             for c in a[1..].chars() {
@@ -1449,6 +1510,10 @@ impl Shell {
         if buf.is_empty() {
             values.clear();
         }
+        if self.readonly.contains(name) {
+            self.error(&format!("collect: {}: is read only", name), io);
+            return Flow::normal(1);
+        }
         self.set_array(name, values);
         Flow::normal(0)
     }
@@ -1501,8 +1566,7 @@ impl Shell {
             self.error(&format!("read: {}: bad variable name", bad), io);
             return Flow::normal(2);
         }
-        let default_name = ["REPLY".to_string()];
-        let names = if names.is_empty() { &default_name[..] } else { names };
+        let no_names = names.is_empty();
         // (char, escaped) pairs; escaped characters never split.
         let mut line: Vec<(char, bool)> = Vec::new();
         let mut bytes = Vec::new();
@@ -1524,7 +1588,7 @@ impl Shell {
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Flow::normal(2),
+                Err(_) => return Flow::normal(1),
             }
             if escape {
                 escape = false;
@@ -1554,9 +1618,15 @@ impl Shell {
             }
             line.push((c, escaped));
         }
+        if no_names {
+            let value: String = line.iter().map(|(c, _)| *c).collect();
+            self.set_var("REPLY", value);
+            return Flow::normal(if eof { 1 } else { 0 });
+        }
         let ifs = self.var("IFS").unwrap_or_else(|| " \t\n".into());
-        let is_ws = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && c.is_whitespace();
-        let is_nws = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && !c.is_whitespace();
+        let is_ifs_ws = |c: char| matches!(c, ' ' | '\t' | '\n');
+        let is_ws = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && is_ifs_ws(c);
+        let is_nws = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && !is_ifs_ws(c);
         let mut i = 0;
         while i < line.len() && is_ws(&line[i]) {
             i += 1;

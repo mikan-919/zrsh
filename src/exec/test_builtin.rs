@@ -65,12 +65,6 @@ impl<'a> TestParser<'a> {
         let Some(first) = self.peek(0) else {
             return Err("argument expected".into());
         };
-        if let (Some(op), Some(y)) = (self.peek(1), self.peek(2)) {
-            if is_test_binary(op) {
-                self.pos += 3;
-                return test_binary(first, op, y);
-            }
-        }
         if first == "(" {
             self.pos += 1;
             let v = self.or()?;
@@ -80,9 +74,22 @@ impl<'a> TestParser<'a> {
             self.pos += 1;
             return Ok(v);
         }
-        if let (true, Some(x)) = (is_test_unary(first), self.peek(1)) {
-            self.pos += 2;
-            return test_unary(first, x);
+        if let (Some(op), Some(y)) = (self.peek(1), self.peek(2)) {
+            if is_test_binary(op) {
+                self.pos += 3;
+                return test_binary(first, op, y);
+            }
+        }
+        // When three tokens remain before end or `)` with `-a`/`-o` in the
+        // middle, parse `x -a y` as binary AND/OR like the 3-argument rule.
+        let three_arg_bool = matches!(self.peek(1), Some("-a" | "-o"))
+            && matches!(self.peek(2), Some(y) if y != ")")
+            && matches!(self.peek(3), None | Some(")"));
+        if !three_arg_bool {
+            if let (true, Some(x)) = (is_test_unary(first), self.peek(1)) {
+                self.pos += 2;
+                return test_unary(first, x);
+            }
         }
         self.pos += 1;
         Ok(!first.is_empty())
@@ -90,11 +97,19 @@ impl<'a> TestParser<'a> {
 }
 
 pub(super) fn is_test_unary(op: &str) -> bool {
-    matches!(op, "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-L" | "-n" | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z")
+    matches!(
+        op,
+        "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-G" | "-h" | "-k" | "-L" | "-n" | "-O"
+            | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z"
+    )
 }
 
 pub(super) fn is_test_binary(op: &str) -> bool {
-    matches!(op, "=" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt" | "-ot" | "-ef")
+    matches!(
+        op,
+        "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt"
+            | "-ot" | "-ef"
+    )
 }
 
 pub(super) fn test_unary(op: &str, x: &str) -> Result<bool, String> {
@@ -118,7 +133,10 @@ pub(super) fn test_unary(op: &str, x: &str) -> Result<bool, String> {
         "-h" | "-L" => std::fs::symlink_metadata(&*os(x)).is_ok_and(|m| m.file_type().is_symlink()),
         "-s" => meta().is_some_and(|m| m.len() > 0),
         "-g" => mode() & 0o2000 != 0,
+        "-k" => mode() & 0o1000 != 0,
         "-u" => mode() & 0o4000 != 0,
+        "-O" => meta().is_some_and(|m| m.uid() == unsafe { geteuid() }),
+        "-G" => meta().is_some_and(|m| m.gid() == unsafe { getegid() }),
         "-r" => can(4),
         "-w" => can(2),
         "-x" => can(1),
@@ -134,7 +152,7 @@ pub(super) fn test_binary(x: &str, op: &str, y: &str) -> Result<bool, String> {
     let int = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("{}: integer expression expected", s));
     let mtime = |p: &str| std::fs::metadata(&*os(p)).and_then(|m| m.modified()).ok();
     Ok(match op {
-        "=" => x == y,
+        "=" | "==" => x == y,
         "!=" => x != y,
         "<" => encode(x) < encode(y),
         ">" => encode(x) > encode(y),

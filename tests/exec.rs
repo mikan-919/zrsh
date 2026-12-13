@@ -855,3 +855,73 @@ fn loop_counts_past_the_outermost_loop() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "b\nc\n");
 }
+
+#[test]
+fn posix_quoting_ifs_aliases_arith_and_scoping_edge_cases() {
+    let script = r#"
+alias FOR1='for '
+alias FOR2='FOR1 '
+alias eye1='i '
+alias eye2='eye1 '
+alias IN='in '
+alias onetwo='$one "2" '
+one=1
+FOR2 eye2 IN onetwo 3; do printf '%s,' "$i"; done
+echo
+printf '%d,%d,%s,%s,%s\n' \
+    "$(printf '%s' $'\c'' | wc -c)" \
+    "$(printf '%s' $'\c\\' | wc -c)" \
+    $'\uZ' $'\x' $'\z'
+cr=$'a\rb'
+set -- $cr
+echo "ifs_cr=$#"
+echo "sc=$(( 0 && (1 / 0) )),$(( 1 || (1 / 0) )),$(( 1 ? 7 : (1 / 0) ))"
+f() {
+    local x=loc
+    unset x
+    echo "temp=${x-unset}"
+    E=env local v=var
+    echo "decl=$E:$v"
+}
+x=glob
+x=tmp f
+IFS=''
+arr=(a 'b c')
+printf '<%s>' ${arr[*]}
+echo
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1,2,3,\n1,1,\\uZ,\\x,\\z\nifs_cr=1\nsc=0,1,7\ntemp=tmp\ndecl=env:var\n<a><b c>\n"
+    );
+}
+
+#[test]
+fn posix_builtins_umask_test_getopts_trap_kill_and_overflow() {
+    let script = r#"
+(umask 0124; umask a=,a=u; umask)
+[ \( ! -z foo \) -a -O . ] && echo test_ok
+set -- -a -b
+OPTIND=1
+getopts "ab" opt; getopts "ab" opt; getopts "ab" opt
+echo "opt=$opt:$OPTIND:${OPTARG-unset}"
+(return 2147483648) 2>/dev/null; echo "ovf=$?"
+kill -L USR1
+(trap 'echo <' EXIT) 2>/dev/null; echo "trap_err=$?"
+"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zrsh"))
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "0111\ntest_ok\nopt=?:3:\novf=1\n10\ntrap_err=0\n"
+    );
+}
+
