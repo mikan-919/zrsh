@@ -519,11 +519,16 @@ fn line_editor_on_a_pty() {
     pty.send("echo xy\x1bf\r");
     pty.wait_for("xyz\r\n");
     pty.prompt();
+    // Emacs Ctrl-_ (`\x1f`) undoes Ctrl-W, and Alt-T transposes words (`echo one two` -> `echo two one`).
+    pty.send("echo one two\x17\x1f\x1bt\r");
+    pty.wait_for("two one\r\n");
+    pty.prompt();
     pty.send("exit\r");
     let out = pty.finish();
     assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 3, "{out:?}");
     assert_eq!(out.matches("last=uniquefile_abc\r\n").count(), 2, "{out:?}");
     assert!(out.contains("xyz\r\n"), "{out:?}");
+    assert!(out.contains("two one\r\n"), "{out:?}");
     assert!(out.contains("m=cycle_a\r\n"), "{out:?}");
     assert!(out.contains("paste_1\r\npaste_2\r\n"), "{out:?}");
     assert!(out.contains("警告: echo"), "{out:?}");
@@ -531,7 +536,7 @@ fn line_editor_on_a_pty() {
     let saved = std::fs::read_to_string(&hist).unwrap();
     assert_eq!(
         saved,
-        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\necho last=uniquefile_abc\necho xyz\nexit\n"
+        "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\necho m=cycle_a\necho paste_1\\necho paste_2\narr=(x)\nprintf '%s\\\\n' \"${arr[0]}\"\necho last=uniquefile_abc\necho xyz\necho two one\nexit\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

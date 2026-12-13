@@ -670,6 +670,22 @@ impl Shell {
                         }
                         Err(_) => Some(String::new()),
                     },
+                    // Emacs `Ctrl-X Ctrl-E`: edit with `$VISUAL` / `$EDITOR` (default `vi`).
+                    crate::editor::Read::VisualEdit(text) => {
+                        let editor = self
+                            .var("VISUAL")
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.var("EDITOR").filter(|s| !s.is_empty()))
+                            .unwrap_or_else(|| "vi".to_string());
+                        match self.edit_text("edit", &editor, &format!("{}\n", text), &Io::default()) {
+                            Ok(cmd) => {
+                                let cmd = format!("{}\n", cmd.trim_end_matches('\n'));
+                                let _ = io::stderr().write_all(&encode(&cmd));
+                                Some(cmd)
+                            }
+                            Err(_) => Some(String::new()),
+                        }
+                    }
                 };
             }
         }
@@ -1106,7 +1122,10 @@ impl Shell {
                                 ("file".to_string(), self.script.clone()),
                                 ("line".to_string(), self.error_line.to_string()),
                             ];
-                            self.local_assocs.push(HashMap::from_iter([(name.clone(), entries)]));
+                            self.push_local_frame();
+                            self.make_local_array(name, true);
+                            self.readonly.remove(name);
+                            self.local_assocs.last_mut().unwrap().insert(name.clone(), entries);
                             pushed = true;
                         }
                         self.strict = saved_strict;
@@ -1115,7 +1134,7 @@ impl Shell {
                         self.status = handled.status;
                         flow = handled;
                         if pushed {
-                            self.local_assocs.pop();
+                            self.pop_locals();
                         }
                     }
                 }
@@ -1402,16 +1421,14 @@ impl Shell {
             // `x=1 f`: temp bindings occupy their own frame outside `f`'s
             // `local` frame so `local x=...; unset x` reveals the temp binding.
             if !assignments.is_empty() {
-                self.locals.push(HashMap::default());
+                self.push_local_frame();
                 for (k, v) in &assignments {
                     self.make_local(k);
                     self.set_var(k, v.clone());
                     self.exported.insert(k.clone());
                 }
             }
-            self.locals.push(HashMap::default());
-            self.local_arrays.push(HashMap::default());
-            self.local_assocs.push(HashMap::default());
+            self.push_local_frame();
             let saved = ctx.in_function;
             ctx.in_function = true;
             let flow = self.exec_list(&body, &cmd_io, ctx);
@@ -1420,8 +1437,6 @@ impl Shell {
             if !assignments.is_empty() {
                 self.pop_locals();
             }
-            self.local_arrays.pop();
-            self.local_assocs.pop();
             self.positional = saved_positional;
             self.status = flow.status;
             // `return` ends the function; it must not escape to the caller's

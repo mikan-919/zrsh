@@ -350,8 +350,27 @@ fn expansion_end(chars: &[char], i: usize, end: usize, in_dq: bool) -> usize {
     }
 }
 
+/// Colour a `$` / `` ` `` expansion at `i..end`, recursively highlighting
+/// commands inside `$(...)` (excluding `$((...))` arithmetic).
+fn style_expansion(chars: &[char], i: usize, end: usize, in_dq: bool, styles: &mut [Style], found: &dyn Fn(&str) -> bool) {
+    if chars[i] == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') {
+        styles[i..(i + 2).min(end)].fill(Style::Var);
+        let closed = end > i + 2 && chars.get(end - 1) == Some(&')') && subst_end(&chars[..end], i, in_dq) == Some(end);
+        let inner_end = if closed { end - 1 } else { end };
+        if closed {
+            styles[end - 1] = Style::Var;
+        }
+        if i + 2 < inner_end {
+            let sub = highlight(&chars[i + 2..inner_end], found);
+            styles[i + 2..inner_end].copy_from_slice(&sub);
+        }
+    } else {
+        styles[i..end].fill(Style::Var);
+    }
+}
+
 /// Colour the quotes and expansions inside the word at `s..e`.
-fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style]) {
+fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style], found: &dyn Fn(&str) -> bool) {
     let mut i = s;
     while i < e {
         match chars[i] {
@@ -372,7 +391,7 @@ fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style]) {
                         }
                         '$' | '`' => {
                             let end = expansion_end(chars, i, e, true);
-                            styles[i..end].fill(Style::Var);
+                            style_expansion(chars, i, end, true, styles, found);
                             i = end;
                         }
                         _ => {
@@ -405,7 +424,7 @@ fn style_word(chars: &[char], s: usize, e: usize, styles: &mut [Style]) {
             }
             '$' | '`' => {
                 let end = expansion_end(chars, i, e, false);
-                styles[i..end].fill(Style::Var);
+                style_expansion(chars, i, end, false, styles, found);
                 i = end;
             }
             _ => i += 1,
@@ -446,13 +465,13 @@ pub(crate) fn highlight(chars: &[char], found: &dyn Fn(&str) -> bool) -> Vec<Sty
                 styles[s..e].fill(if role == Role::Keyword { Style::Keyword } else { Style::Op });
             }
             Tok::Nl if e > s + 1 => styles[s + 1..e].fill(Style::Str), // here-document body
-            Tok::Error(_) => styles[s..e].fill(Style::Str),            // unterminated quote
+            Tok::Error(_) => style_word(chars, s, e, &mut styles, found),
             Tok::Word(w) => match role {
                 Role::Keyword => styles[s..e].fill(Style::Keyword),
                 Role::Command if !w.raw.contains(['$', '`']) => {
                     styles[s..e].fill(if found(&dequote(&w.raw)) { Style::Command } else { Style::Missing });
                 }
-                _ => style_word(chars, s, e, &mut styles),
+                _ => style_word(chars, s, e, &mut styles, found),
             },
             _ => {}
         }
@@ -619,9 +638,94 @@ pub(crate) struct Cand {
     show: String,
 }
 
+/// If `chars` ends inside an unclosed `$(...)` or `$((...))`, returns
+/// `(is_arith, start_char_index_after_opening_parens)`.
+fn open_command_or_arith_subst(chars: &[char]) -> Option<(bool, usize)> {
+    let n = chars.len();
+    let mut i = 0;
+    let mut in_dq = false;
+    while i < n {
+        let c = chars[i];
+        if !in_dq && c == '\'' {
+            i += 1;
+            while i < n && chars[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_dq && c == '$' && chars.get(i + 1) == Some(&'\'') {
+            i += 2;
+            while i < n && chars[i] != '\'' {
+                i += if chars[i] == '\\' {
+                    if chars.get(i + 1) == Some(&'c') {
+                        if chars.get(i + 2) == Some(&'\\') { 4 } else { 3 }
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                };
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if c == '$' && chars.get(i + 1) == Some(&'(') {
+            if let Some(end) = subst_end(chars, i, in_dq) {
+                i = end;
+                continue;
+            }
+            let is_arith = chars.get(i + 2) == Some(&'(');
+            let inner = i + if is_arith { 3 } else { 2 };
+            if inner <= n {
+                if let Some((sub_arith, sub_off)) = open_command_or_arith_subst(&chars[inner..]) {
+                    return Some((sub_arith, inner + sub_off));
+                }
+            }
+            return Some((is_arith, inner));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Completions for the word ending at `pos`: (where the replaced text
 /// starts, candidates sorted by name).
 pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usize) -> (usize, Vec<Cand>) {
+    if let Some((is_arith, inner_start)) = open_command_or_arith_subst(&buf[..pos]) {
+        if !is_arith {
+            let (sub_at, cands) = complete(shell, paths, &buf[inner_start..pos], pos - inner_start);
+            return (inner_start + sub_at, cands);
+        }
+        // Inside unclosed `$((...`: complete `$VAR` / `${VAR` or bare arithmetic variable names.
+        let mut id_start = pos;
+        while id_start > inner_start && (buf[id_start - 1].is_ascii_alphanumeric() || buf[id_start - 1] == '_') {
+            id_start -= 1;
+        }
+        if id_start > inner_start && buf[id_start - 1] == '$' {
+            let (sub_at, cands) = complete(shell, paths, &buf[id_start - 1..pos], pos - (id_start - 1));
+            return (id_start - 1 + sub_at, cands);
+        }
+        let pref: String = buf[id_start..pos].iter().collect();
+        if pref.chars().next().is_none_or(|c| c.is_ascii_alphabetic() || c == '_') {
+            let mut names: Vec<String> = shell.globals.keys().cloned().collect();
+            names.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
+            names.retain(|n| n.starts_with(&pref) && !shell.is_array(n));
+            names.sort();
+            names.dedup();
+            return (id_start, names.into_iter().map(|n| Cand { show: n.clone(), text: n, end: "" }).collect());
+        }
+        return (pos, Vec::new());
+    }
     let src: String = buf[..pos].iter().collect();
     let spans = token_spans(&src);
     let (roles, cmd_after) = roles(&spans);
@@ -772,8 +876,9 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
         names.dedup();
         return (start, names.into_iter().map(|n| Cand { text: quote(&n), show: n, end: " " }).collect());
     }
-    // Context-aware builtin argument completion (`set -o`, `kill -s`, `trap`, `builtin`, `cd`).
+    // Context-aware builtin argument completion (`set -o`, `kill -s`, `trap`, `builtin`, `cd`, `.`).
     let mut dirs_only = false;
+    let mut dot_path_files = false;
     if !command && !after_eq {
         if let Some((cmd_name, prev_args)) = active_cmd_context(&spans, &roles, upto) {
             match cmd_name {
@@ -881,7 +986,47 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
                         .collect();
                     return (start, cands);
                 }
+                _ if word.starts_with('-') && !prev_args.contains(&"--") => {
+                    let base_cmd = cmd_name.rsplit('/').next().unwrap_or(cmd_name);
+                    let flags: &[&str] = match base_cmd {
+                        "zrsh" => &[
+                            "--help", "--parse-only", "--profile", "--version", "-C", "-a", "-b",
+                            "-c", "-e", "-f", "-h", "-i", "-m", "-n", "-o", "-s", "-u", "-v", "-x",
+                        ],
+                        "set" => &["-C", "-a", "-b", "-e", "-f", "-h", "-m", "-n", "-o", "-u", "-v", "-x"],
+                        "ulimit" => &["-H", "-S", "-a", "-c", "-d", "-f", "-l", "-m", "-n", "-s", "-t", "-u", "-v"],
+                        "fc" => &["-e", "-l", "-n", "-r", "-s"],
+                        "command" => &["-V", "-p", "-v"],
+                        "export" => &["-n", "-p"],
+                        "readonly" => &["-A", "-a", "-p"],
+                        "unset" => &["-f", "-v"],
+                        "read" => &["-d", "-r"],
+                        "cd" => &["-", "-L", "-P", "-e"],
+                        "pwd" => &["-L", "-P"],
+                        "jobs" => &["-l", "-p"],
+                        "kill" => &["-L", "-l", "-s"],
+                        "trap" => &["-p"],
+                        "umask" => &["-S"],
+                        "hash" => &["-r"],
+                        "unalias" => &["-a"],
+                        _ => &[],
+                    };
+                    let cands: Vec<Cand> = flags
+                        .iter()
+                        .filter(|f| f.starts_with(&word))
+                        .map(|f| Cand { text: (*f).into(), show: (*f).into(), end: " " })
+                        .collect();
+                    if !cands.is_empty() {
+                        return (start, cands);
+                    }
+                    if cmd_name == "cd" {
+                        dirs_only = true;
+                    }
+                }
                 "cd" => dirs_only = true,
+                "." if prev_args.is_empty() && !word.contains('/') && !raw.starts_with('~') => {
+                    dot_path_files = true;
+                }
                 _ => {}
             }
         }
@@ -940,6 +1085,21 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
             Some(Cand { text: format!("{}{}", quoted, slash), end: if is_dir { "" } else { " " }, show: format!("{}{}", name, slash) })
         })
         .collect();
+    if dot_path_files {
+        if let Some(path_var) = shell.var("PATH") {
+            for entry in path_var.split(':').filter(|e| !e.is_empty()) {
+                for e in std::fs::read_dir(entry).into_iter().flatten().flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
+                        continue;
+                    }
+                    if e.path().is_file() {
+                        cands.push(Cand { text: quote(&name), end: " ", show: name });
+                    }
+                }
+            }
+        }
+    }
     cands.sort_by(|a, b| a.show.cmp(&b.show));
     cands.dedup_by(|a, b| a.text == b.text);
     (start, cands)
@@ -1198,6 +1358,32 @@ fn warn_simple(shell: &Shell, c: &SimpleCommand, cond: bool, out: &mut Vec<Strin
             }
         }
     }
+    if name == "[" || name == "test" {
+        let test_args = if name == "[" && args.last() == Some(&"]") {
+            &args[..args.len() - 1]
+        } else {
+            args
+        };
+        for &a in test_args {
+            if !a.starts_with('"')
+                && !a.starts_with('\'')
+                && !a.contains('"')
+                && !a.contains('\'')
+                && !a.starts_with("$(")
+                && !a.starts_with("$'")
+            {
+                if let Some(v) = var_word(a).filter(|v| !shell.is_array(v)) {
+                    let rest = a.strip_prefix('$').unwrap_or("");
+                    let clean = rest == v || rest == format!("{{{v}}}");
+                    if clean {
+                        out.push(format!(
+                            "{name} 内の未クォートの {a} は空や空白を含むと誤動作・構文エラーになります。\"{a}\" のようにクォートしてください"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     // Spec §7: a procedure (several statements) as an `if` condition.
     if cond {
         if let Some(body) = shell.functions.get(name) {
@@ -1301,6 +1487,8 @@ pub enum Read {
     Line(String),
     /// vi `v`: the shell edits this text with `vi` and runs the result.
     Edit(String),
+    /// Emacs `Ctrl-X Ctrl-E`: edit with `$VISUAL` / `$EDITOR` (default `vi`) and run.
+    VisualEdit(String),
     /// End of input, or Ctrl-C (`INTERRUPTED` set).
     End,
 }
@@ -1395,7 +1583,7 @@ impl Editor {
         // Output that did not end in a newline: mark it and start the prompt
         // on a fresh line (zsh's PROMPT_SP).
         out(&format!("\x1b[7m%\x1b[0m{}\r\x1b[K", " ".repeat(self.cols - 1)));
-        let read = if self.vi { self.edit_vi(shell, prompt) } else { self.edit(shell, prompt).map_or(Read::End, Read::Line) };
+        let read = if self.vi { self.edit_vi(shell, prompt) } else { self.edit(shell, prompt) };
         self.raw_off();
         read
     }
@@ -1717,13 +1905,15 @@ impl Editor {
         }
     }
 
-    fn edit(&mut self, shell: &mut Shell, ps: &str) -> Option<String> {
+    fn edit(&mut self, shell: &mut Shell, ps: &str) -> Read {
         let mut buf: Vec<char> = Vec::new();
         let mut pos = 0;
         let mut hidx = self.history.len();
         let mut scratch: Vec<char> = Vec::new();
         let mut search: Option<Search> = None;
         let mut tabbed = false;
+        let mut ctrl_x = false;
+        let mut undo: Vec<(Vec<char>, usize)> = Vec::new();
         let mut menu: Option<(usize, usize, Vec<Cand>, Option<usize>)> = None;
         self.cursor_row = 0;
         self.drawn_end_row = 0;
@@ -1731,7 +1921,7 @@ impl Editor {
         self.refresh(shell, &prompt, &buf, pos);
         loop {
             if INTERRUPTED.load(SeqCst) {
-                return None;
+                return Read::End;
             }
             self.signals(shell, &prompt, &buf, pos);
             let key = self.read_key();
@@ -1786,12 +1976,51 @@ impl Editor {
                 search = None;
                 prompt = ps.to_string();
             }
+            let prev_state = (buf.clone(), pos);
+            let mut is_undo = false;
+            if std::mem::take(&mut ctrl_x) {
+                tabbed = false;
+                menu = None;
+                match key {
+                    Key::Ctrl(0x05) | Key::Char('e' | 'E') => {
+                        self.refresh(shell, &prompt, &buf, buf.len());
+                        self.end_line();
+                        return Read::VisualEdit(buf.into_iter().collect());
+                    }
+                    Key::Ctrl(0x15 | 0x1f) | Key::Char('u' | 'U') => {
+                        is_undo = true;
+                        if let Some((ub, up)) = undo.pop() {
+                            buf = ub;
+                            pos = up;
+                        } else {
+                            out("\x07");
+                        }
+                    }
+                    _ => out("\x07"),
+                }
+                let ghost = self.ghost_suffix(&buf, pos);
+                self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
+                let _ = is_undo;
+                continue;
+            }
             let is_tab_key = matches!(key, Key::Tab | Key::BackTab);
             if !is_tab_key {
                 menu = None;
             }
             let was_tab = std::mem::replace(&mut tabbed, is_tab_key);
             match key {
+                Key::Ctrl(0x18) => {
+                    ctrl_x = true;
+                }
+                Key::Ctrl(0x1f) => {
+                    is_undo = true;
+                    if let Some((ub, up)) = undo.pop() {
+                        buf = ub;
+                        pos = up;
+                    } else {
+                        out("\x07");
+                    }
+                }
                 Key::Char(c) => {
                     buf.insert(pos, c);
                     pos += 1;
@@ -1808,22 +2037,22 @@ impl Editor {
                     self.end_line();
                     let mut line: String = buf.into_iter().collect();
                     line.push('\n');
-                    return Some(line);
+                    return Read::Line(line);
                 }
                 Key::Ctrl(0x03) => {
                     // Ctrl-C: the caller drops the line and sets `$?` to 130.
                     self.refresh(shell, &prompt, &buf, buf.len());
                     out("^C");
                     INTERRUPTED.store(true, SeqCst);
-                    return None;
+                    return Read::End;
                 }
                 Key::Ctrl(0x04) if buf.is_empty() => {
                     self.end_line();
-                    return None;
+                    return Read::End;
                 }
                 Key::Eof => {
                     self.end_line(); // the terminal went away
-                    return None;
+                    return Read::End;
                 }
                 Key::Ctrl(0x04) | Key::Delete => {
                     if pos < buf.len() {
@@ -1899,6 +2128,64 @@ impl Editor {
                 Key::Alt('d') => {
                     let i = word_right(&buf, pos);
                     self.yank = buf.drain(pos..i).collect();
+                }
+                Key::Alt('u') => {
+                    let end = word_right(&buf, pos);
+                    let mut next = Vec::with_capacity(end - pos);
+                    for &ch in &buf[pos..end] {
+                        next.extend(ch.to_uppercase());
+                    }
+                    let n = next.len();
+                    buf.splice(pos..end, next);
+                    pos += n;
+                }
+                Key::Alt('l') => {
+                    let end = word_right(&buf, pos);
+                    let mut next = Vec::with_capacity(end - pos);
+                    for &ch in &buf[pos..end] {
+                        next.extend(ch.to_lowercase());
+                    }
+                    let n = next.len();
+                    buf.splice(pos..end, next);
+                    pos += n;
+                }
+                Key::Alt('c') => {
+                    let end = word_right(&buf, pos);
+                    let mut first = true;
+                    let mut next = Vec::with_capacity(end - pos);
+                    for &ch in &buf[pos..end] {
+                        if ch.is_alphanumeric() {
+                            if first {
+                                next.extend(ch.to_uppercase());
+                                first = false;
+                            } else {
+                                next.extend(ch.to_lowercase());
+                            }
+                        } else {
+                            next.push(ch);
+                        }
+                    }
+                    let n = next.len();
+                    buf.splice(pos..end, next);
+                    pos += n;
+                }
+                Key::Alt('t') => {
+                    let mut w2_end = word_right(&buf, pos);
+                    let mut w2_start = word_left(&buf, w2_end);
+                    if w2_start >= w2_end {
+                        w2_end = pos;
+                        w2_start = word_left(&buf, w2_end);
+                    }
+                    let w1_start = word_left(&buf, w2_start);
+                    let w1_end = word_right(&buf, w1_start);
+                    if w1_start < w1_end && w1_end <= w2_start && w2_start < w2_end {
+                        let mut swapped = Vec::with_capacity(w2_end - w1_start);
+                        swapped.extend_from_slice(&buf[w2_start..w2_end]);
+                        swapped.extend_from_slice(&buf[w1_end..w2_start]);
+                        swapped.extend_from_slice(&buf[w1_start..w1_end]);
+                        buf.splice(w1_start..w2_end, swapped);
+                        pos = w2_end;
+                    }
                 }
                 Key::Ctrl(0x19) => {
                     for c in self.yank.chars() {
@@ -2034,6 +2321,12 @@ impl Editor {
                     }
                 }
                 _ => {}
+            }
+            if !is_undo && buf != prev_state.0 {
+                if undo.len() >= 128 {
+                    undo.remove(0);
+                }
+                undo.push(prev_state);
             }
             let ghost = if search.is_none() { self.ghost_suffix(&buf, pos) } else { String::new() };
             self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
@@ -2991,6 +3284,14 @@ mod tests {
         let st = highlight(&chars(src), &found);
         let at = |sub: &str| st[src.find(sub).unwrap()];
         assert_eq!((at("catch"), at("e {"), at("always"), at("$'\\c''"), at("hi")), (Style::Keyword, Style::Plain, Style::Keyword, Style::Str, Style::Plain));
+        // Recursive command/keyword highlighting inside `$(...)` (including inside double quotes).
+        let src = "x=\"$(if ls; then nope 'hi'; fi)\"";
+        let st = highlight(&chars(src), &found);
+        let at = |sub: &str| st[src.find(sub).unwrap()];
+        assert_eq!(
+            (at("\"$("), at("$("), at("if"), at("ls"), at("nope"), at("'hi'"), at(")\"")),
+            (Style::Str, Style::Var, Style::Keyword, Style::Command, Style::Missing, Style::Str, Style::Var)
+        );
     }
 
     fn tmpdir(name: &str) -> PathBuf {
@@ -3057,13 +3358,27 @@ mod tests {
         assert_eq!(at_end("export ZZVAR_O"), (7, vec!["ZZVAR_ONE ".into()]));
         assert_eq!(at_end("unset -f zz"), (9, vec!["zzfunc ".into()]));
         assert_eq!(at_end("unalias zza"), (8, vec!["zzalias ".into()]));
+        // Recursive completion inside unclosed `$(...)` and `$((...` arithmetic.
+        assert_eq!(at_end("x=$(zze"), (4, vec!["zzexe ".into()]));
+        assert_eq!(at_end("echo \"$(ls *.rs(rec"), (16, vec!["recursive".into()]));
+        assert_eq!(at_end("x=$(echo $(zze"), (11, vec!["zzexe ".into()]));
+        assert_eq!(at_end("echo $((1 + ZZVAR_O"), (12, vec!["ZZVAR_ONE".into()]));
+        assert_eq!(at_end("zrsh --ver"), (5, vec!["--version ".into()]));
+        assert_eq!(at_end("ulimit -H"), (7, vec!["-H ".into()]));
+        assert_eq!(at_end("fc -"), (3, vec!["-e ".into(), "-l ".into(), "-n ".into(), "-r ".into(), "-s ".into()]));
         let (_, c) = complete(&shell, &paths, &chars("zz"), 2);
         assert_eq!(common_prefix(&c), "zz");
         std::fs::create_dir(d.join("cdpath_proj")).unwrap();
+        std::fs::write(d.join("path_helper.sh"), ":").unwrap();
         shell.globals.insert("CDPATH".into(), ds.into());
+        shell.globals.insert("PATH".into(), ds.into());
         assert_eq!(
             texts(complete(&shell, &paths, &chars("cd cdpath_p"), 11)),
             (3, vec!["cdpath_proj/".to_string()])
+        );
+        assert_eq!(
+            texts(complete(&shell, &paths, &chars(". path_help"), 11)),
+            (2, vec!["path_helper.sh ".to_string()])
         );
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -3101,6 +3416,9 @@ mod tests {
         assert_eq!(w("printf '%s\\n' $arr[1]").len(), 1);
         assert_eq!(w("printf '%s\\n' \"${arr[0]}\"").len(), 1);
         assert!(w("printf '%s\\n' '${arr[0]}' $'$arr[1]' \"$scalar[1]\"").is_empty());
+        assert_eq!(w("[ $x = foo ]").len(), 1);
+        assert_eq!(w("test ${x} = foo").len(), 1);
+        assert!(w("[ \"$x\" = foo ] && [ $? -eq 0 ] && [ ${#arr} -gt 0 ]").is_empty());
         assert_eq!(w("if deploy; then :; fi").len(), 1);
         assert_eq!(w("if ! deploy && true; then :; elif deploy; then :; fi").len(), 2);
         assert!(w("if ok; then deploy; fi").is_empty());
@@ -3233,5 +3551,35 @@ mod tests {
         assert_eq!(t(format!("ls {ds}/a\x1b=")).0, format!("ls {ds}/a")); // only lists
         assert_eq!(t(format!("ls {ds}/zz\x1b\\")).0, format!("ls {ds}/zz"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn emacs_undo_word_transforms_and_visual_edit() {
+        let mut shell = Shell::default();
+        let run_emacs = |shell: &mut Shell, keys: &str| {
+            let mut ed = Editor::new();
+            ed.pending.extend(keys.bytes());
+            ed.edit(shell, "")
+        };
+        // Ctrl-W deletes `world`, Ctrl-_ (`\x1f`) undoes back to `hello world`.
+        assert_eq!(
+            run_emacs(&mut shell, "hello world\x17\x1f\r"),
+            Read::Line("hello world\n".into())
+        );
+        // Ctrl-U kills line, Ctrl-X Ctrl-U (`\x18\x15`) undoes it.
+        assert_eq!(
+            run_emacs(&mut shell, "keep me\x15\x18\x15\r"),
+            Read::Line("keep me\n".into())
+        );
+        // Alt-U uppercases, Alt-L lowercases, Alt-C capitalizes, Alt-T transposes words.
+        assert_eq!(
+            run_emacs(&mut shell, "ab cd ef\x01\x1bu\x1bl\x1bc\x1bt\r"),
+            Read::Line("AB Ef cd\n".into())
+        );
+        // Ctrl-X Ctrl-E (`\x18\x05`) returns Read::VisualEdit with the current buffer.
+        assert_eq!(
+            run_emacs(&mut shell, "echo draft\x18\x05"),
+            Read::VisualEdit("echo draft".into())
+        );
     }
 }
