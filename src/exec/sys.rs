@@ -37,6 +37,91 @@ extern "C" {
     pub(super) fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     #[link_name = "write"]
     pub(super) fn sys_write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
+    static environ: *const *const u8;
+}
+
+/// Look up `key` in the initial process `environ` without allocating.
+/// Safe because `zrsh` never calls `setenv`/`putenv`/`unsetenv`.
+pub(super) fn raw_getenv_bytes_raw(key: &[u8]) -> Option<&'static [u8]> {
+    if key.is_empty() || key.contains(&b'=') || key.contains(&0) {
+        return None;
+    }
+    let first = key[0];
+    let n = key.len();
+    unsafe {
+        let mut p = environ;
+        if p.is_null() {
+            return None;
+        }
+        while !(*p).is_null() {
+            let entry = *p;
+            if *entry == first {
+                let mut ok = true;
+                for (i, &kb) in key.iter().enumerate().skip(1) {
+                    if *entry.add(i) != kb {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && *entry.add(n) == b'=' {
+                    let val = entry.add(n + 1);
+                    return Some(std::ffi::CStr::from_ptr(val.cast()).to_bytes());
+                }
+            }
+            p = p.add(1);
+        }
+    }
+    None
+}
+
+pub(super) fn raw_env_iter() -> Vec<(&'static [u8], &'static [u8])> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut p = environ;
+        if p.is_null() {
+            return out;
+        }
+        while !(*p).is_null() {
+            let slice = std::ffi::CStr::from_ptr((*p).cast()).to_bytes();
+            if let Some(eq) = slice.iter().position(|&b| b == b'=') {
+                out.push((&slice[..eq], &slice[eq + 1..]));
+            }
+            p = p.add(1);
+        }
+    }
+    out
+}
+
+pub fn ignore_sigpipe() {
+    unsafe {
+        signal(SIGPIPE, SIG_IGN);
+    }
+}
+
+pub fn raw_env_has(name: &str) -> bool {
+    let key = encode(name);
+    raw_getenv_bytes_raw(&key).is_some()
+}
+
+pub(super) fn raw_getenv_str(name: &str) -> Option<&'static str> {
+    let key = encode(name);
+    let bytes = raw_getenv_bytes_raw(&key)?;
+    if !bytes.contains(&0) && !bytes.contains(&0xF4) {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return Some(s);
+        }
+    }
+    static DECODED: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    let map = DECODED.get_or_init(|| {
+        let mut m = HashMap::default();
+        for (k, v) in raw_env_iter() {
+            if v.contains(&0) || v.contains(&0xF4) || std::str::from_utf8(v).is_err() {
+                m.entry(decode(k)).or_insert_with(|| decode(v));
+            }
+        }
+        m
+    });
+    map.get(name).map(String::as_str)
 }
 
 

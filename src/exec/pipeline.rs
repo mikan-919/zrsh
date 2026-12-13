@@ -169,7 +169,7 @@ impl Shell {
             match saved_underscore {
                 Some(v) => self.set_var("_", v),
                 None => {
-                    self.globals.remove("_");
+                    self.remove_global_value("_");
                 }
             }
         }
@@ -325,6 +325,9 @@ impl Shell {
     /// `pgrp`: the child leads a new process group (a job under `set -m`).
     pub(super) fn fork_stage(&mut self, stage: &Stmt, stage_io: Io, own_read: RawFd, ctx: &ExecCtx) -> Stage {
         let _ = io::stdout().flush();
+        // Cache `$$` and `$PPID` before `fork()` so the subshell inherits them (POSIX).
+        let _ = self.shell_pid();
+        let _ = self.ppid_str();
         let pg = self.spawn_pg();
         let pid = unsafe { fork() };
         if pid < 0 {
@@ -408,8 +411,25 @@ impl Shell {
     }
 
 
+    fn can_passthrough_raw_env(&self, default_path: bool, assignments: &[(String, String)]) -> bool {
+        !self.env_imported
+            && !default_path
+            && assignments.is_empty()
+            && self.exported.is_empty()
+            && self.unexported_vars.is_empty()
+            && self.unset_vars.is_empty()
+            && self.locals.is_empty()
+            && !raw_env_has("IFS")
+            && !raw_env_has("OPTIND")
+            && !raw_env_has("PPID")
+            && raw_getenv_str("PWD").is_some_and(|p| p == self.startup_pwd())
+            && self.globals.iter().all(|(k, v)| k == "_" || !raw_env_has(k) || raw_getenv_str(k) == Some(v.as_str()))
+            && !self.arrays.keys().any(|k| k != "_" && raw_env_has(k))
+            && !self.assocs.keys().any(|k| k != "_" && raw_env_has(k))
+    }
+
     pub(super) fn external_command(
-        &self,
+        &mut self,
         words: &[String],
         assignments: &[(String, String)],
         io: &Io,
@@ -426,31 +446,36 @@ impl Shell {
             let path = match assignments.iter().rfind(|(k, _)| k == "PATH") {
                 _ if default_path => DEFAULT_COMMAND_PATH.to_string(),
                 Some((_, p)) => p.clone(),
-                None => self.var("PATH").unwrap_or_default(),
+                None => self.var_str("PATH").unwrap_or_default().to_owned(),
             };
             find_on_path(&words[0], &path).ok_or_else(|| "not found".to_string())?
         };
         let mut cmd = Command::new(&*os(&program));
         cmd.arg0(&*os(&words[0]));
-        // Children see exactly the exported variables.
-        cmd.env_clear();
-        if default_path {
-            cmd.env("PATH", DEFAULT_COMMAND_PATH);
-        }
         cmd.args(words[1..].iter().map(|w| os(w)));
-        for k in &self.exported {
-            if default_path && k == "PATH" {
-                continue;
+        // Children see exactly the exported variables. When no exported
+        // variable differs from our initial `environ`, inherit `environ`
+        // directly without copying.
+        if !self.can_passthrough_raw_env(default_path, assignments) {
+            self.ensure_env_imported();
+            cmd.env_clear();
+            if default_path {
+                cmd.env("PATH", DEFAULT_COMMAND_PATH);
             }
-            if let Some(v) = self.var_str(k) {
+            for k in &self.exported {
+                if default_path && k == "PATH" {
+                    continue;
+                }
+                if let Some(v) = self.var_str(k) {
+                    cmd.env(&*os(k), &*os(v));
+                } else if k == "LINENO" {
+                    let ln = self.lineno.to_string();
+                    cmd.env("LINENO", &ln);
+                }
+            }
+            for (k, v) in assignments {
                 cmd.env(&*os(k), &*os(v));
-            } else if k == "LINENO" {
-                let ln = self.lineno.to_string();
-                cmd.env("LINENO", &ln);
             }
-        }
-        for (k, v) in assignments {
-            cmd.env(&*os(k), &*os(v));
         }
         match &io.stdin {
             InputStream::Inherit => cmd.stdin(Stdio::inherit()),

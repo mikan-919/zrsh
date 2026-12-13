@@ -98,12 +98,16 @@ impl Shell {
     /// the shell can hand the terminal to a job and take it back.
     pub fn sync_monitor(&mut self) {
         let on = self.job_control();
+        let tty = on && unsafe { isatty(0) } == 1;
+        let notify = on && self.opts.notify;
+        if self.tstp_caught != on || self.job_sigs != tty || self.chld_caught != notify {
+            self.ensure_ignored_on_entry();
+        }
         if self.tstp_caught != on {
             self.save_signal(SIGTSTP);
             unsafe { signal(SIGTSTP, if on { on_sigtstp as *const () as usize } else { SIG_DFL }) };
             self.tstp_caught = on;
         }
-        let tty = on && unsafe { isatty(0) } == 1;
         if self.job_sigs != tty {
             for s in [SIGTTIN, SIGTTOU] {
                 self.save_signal(s);

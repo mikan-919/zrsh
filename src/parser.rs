@@ -7,7 +7,7 @@
 //!
 //! Rejected: `!` negation, grouped `( ... )`, `{ ... }` extensions (catch/always).
 
-use std::collections::HashMap;
+use crate::exec::HashMap;
 
 use crate::ast::{
     AndOrOp, CaseItem, CatchClause, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand,
@@ -660,7 +660,7 @@ impl Parser {
             tokens,
             lines,
             pos: 0,
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             alias_regions: Vec::new(),
             alias_next: Vec::new(),
             eof_seen: Default::default(),
@@ -669,6 +669,9 @@ impl Parser {
 
     /// Aliases to substitute from here on (callers update them between lines).
     pub fn set_aliases(&mut self, aliases: &HashMap<String, String>) {
+        if self.aliases.is_empty() && aliases.is_empty() {
+            return;
+        }
         self.aliases.clone_from(aliases);
     }
 

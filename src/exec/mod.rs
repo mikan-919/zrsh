@@ -10,13 +10,13 @@ use crate::ast::{
     AndOrOp, Program, QuoteKind, Redirect, RedirectOp, RedirectTarget, SimpleCommand, Stmt, Word,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 
 /// Variable and function tables use FNV-1a instead of SipHash: the keys are
 /// names from the script itself, so hash flooding is not a concern, and
 /// lookups happen on every expansion.
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildFnv>;
+pub type HashSet<T> = std::collections::HashSet<T, BuildFnv>;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct BuildFnv;
@@ -85,6 +85,48 @@ pub struct Options {
     pub emacs: bool,
 }
 
+impl Options {
+    pub fn by_letter(&mut self, c: char) -> Option<&mut bool> {
+        let name = match c {
+            'e' => "errexit",
+            'u' => "nounset",
+            'f' => "noglob",
+            'x' => "xtrace",
+            'a' => "allexport",
+            'C' => "noclobber",
+            'n' => "noexec",
+            'v' => "verbose",
+            'm' => "monitor",
+            'b' => "notify",
+            'h' => "hashall",
+            _ => return None,
+        };
+        self.by_name(name)
+    }
+
+    pub fn by_name(&mut self, name: &str) -> Option<&mut bool> {
+        Some(match name {
+            "errexit" => &mut self.errexit,
+            "nounset" => &mut self.nounset,
+            "noglob" => &mut self.noglob,
+            "xtrace" => &mut self.xtrace,
+            "pipefail" => &mut self.pipefail,
+            "allexport" => &mut self.allexport,
+            "noclobber" => &mut self.noclobber,
+            "noexec" => &mut self.noexec,
+            "verbose" => &mut self.verbose,
+            "monitor" => &mut self.monitor,
+            "notify" => &mut self.notify,
+            "hashall" => &mut self.hashall,
+            "ignoreeof" => &mut self.ignoreeof,
+            "nolog" => &mut self.nolog,
+            "vi" => &mut self.vi,
+            "emacs" => &mut self.emacs,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Profile {
     pub commands: u64,
@@ -132,13 +174,20 @@ pub struct Shell {
     pub local_assocs: Vec<HashMap<String, Vec<(String, String)>>>,
     pub exported: HashSet<String>,
     pub readonly: HashSet<String>,
+    /// Inherited `environ` is read on demand until full enumeration (`set`,
+    /// `export -p`, completion, or modified child env) materializes it once.
+    env_imported: bool,
+    unset_vars: HashSet<String>,
+    unexported_vars: HashSet<String>,
+    pwd_cache: std::cell::OnceCell<String>,
+    ppid_cache: std::cell::OnceCell<String>,
     /// getopts position: (OPTIND it last set, char index in that word).
     getopts_state: (usize, usize),
     /// Error from an assignment the current statement could not make
     /// (readonly variable); raised after the statement.
     pending_error: Option<String>,
     pub functions: HashMap<String, Rc<Vec<Stmt>>>,
-    pub aliases: std::collections::HashMap<String, String>,
+    pub aliases: HashMap<String, String>,
     /// Programmable completions registered via `complete <cmd> <func>`.
     pub completions: HashMap<String, String>,
     /// Default fallback completion function registered via `complete -D <func>`.
@@ -182,10 +231,10 @@ pub struct Shell {
     /// $? from before the running trap action: a bare `exit` there uses it.
     trap_status: Option<i32>,
     /// Signals ignored on entry (bit per number), which a non-interactive
-    /// shell may not trap.
-    ignored_on_entry: u32,
+    /// shell may not trap; queried lazily before modifying any disposition.
+    ignored_on_entry: Option<u32>,
     /// `$$`: the shell's process id, also in forked subshells (POSIX).
-    pid: u32,
+    pid: std::cell::Cell<u32>,
     /// A write to standard output failed in the running builtin.
     write_failed: std::cell::Cell<bool>,
     /// Interactive input comes through the line editor (a terminal that is
@@ -224,33 +273,26 @@ pub struct Shell {
 
 impl Default for Shell {
     fn default() -> Self {
-        // The environment is imported once; afterwards the shell's variables
-        // are the only source, so `unset HOME` really unsets it.
-        let mut env: HashMap<String, String> =
-            std::env::vars_os().map(|(k, v)| (crate::bytes::from_os_string(k), crate::bytes::from_os_string(v))).collect();
-        let exported: HashSet<String> = env.keys().cloned().collect();
-        // POSIX startup variables, as dash sets them: IFS from the
-        // environment is ignored, PATH and PS4 get defaults, PPID is our
-        // parent, OPTIND starts at 1, and `$_` starts defined (empty).
-        env.insert("IFS".into(), " \t\n".into());
-        env.entry("PATH".into()).or_insert_with(|| DEFAULT_COMMAND_PATH.into());
-        env.entry("PS4".into()).or_insert_with(|| "+ ".into());
-        env.insert("PPID".into(), std::os::unix::process::parent_id().to_string());
-        env.insert("OPTIND".into(), "1".into());
-        env.insert("_".into(), String::new());
-        let mut shell = Shell {
-            globals: env,
+        let mut readonly = HashSet::default();
+        readonly.insert("PPID".to_string());
+        Shell {
+            globals: HashMap::default(),
             locals: Vec::new(),
             arrays: HashMap::default(),
             assocs: HashMap::default(),
             local_arrays: Vec::new(),
             local_assocs: Vec::new(),
-            exported,
-            readonly: HashSet::from(["PPID".to_string()]),
+            exported: HashSet::default(),
+            readonly,
+            env_imported: false,
+            unset_vars: HashSet::default(),
+            unexported_vars: HashSet::default(),
+            pwd_cache: std::cell::OnceCell::new(),
+            ppid_cache: std::cell::OnceCell::new(),
             getopts_state: (1, 0),
             pending_error: None,
             functions: HashMap::default(),
-            aliases: std::collections::HashMap::new(),
+            aliases: HashMap::default(),
             completions: HashMap::default(),
             default_completion: None,
             keybindings: Vec::new(),
@@ -269,8 +311,8 @@ impl Default for Shell {
             last_bg_pid: None,
             tilde_colon: false,
             trap_status: None,
-            ignored_on_entry: ignored_on_entry(),
-            pid: std::process::id(),
+            ignored_on_entry: None,
+            pid: std::cell::Cell::new(0),
             write_failed: Default::default(),
             line_editor: false,
             async_list: false,
@@ -292,11 +334,7 @@ impl Default for Shell {
             opts: Options::default(),
             profile: Profile::default(),
             editor: None,
-        };
-        let pwd = shell.logical_pwd();
-        shell.globals.insert("PWD".into(), pwd);
-        shell.exported.insert("PWD".into());
-        shell
+        }
     }
 }
 
@@ -351,6 +389,7 @@ use pipeline::*;
 use printf::*;
 pub(crate) use signals::{CHILD, INTERRUPTED};
 use signals::*;
+pub use sys::{ignore_sigpipe, raw_env_has};
 use sys::*;
 use test_builtin::*;
 use vars::*;
@@ -1445,7 +1484,7 @@ impl Shell {
                 match old {
                     Some(v) => self.set_var(&k, v),
                     None => {
-                        self.globals.remove(&k);
+                        self.remove_global_value(&k);
                     }
                 }
             }
@@ -1477,7 +1516,7 @@ impl Shell {
                 for (k, v) in &assignments {
                     self.make_local(k);
                     self.set_var(k, v.clone());
-                    self.exported.insert(k.clone());
+                    self.mark_exported(k.clone());
                 }
             }
             self.push_local_frame();
@@ -1667,7 +1706,7 @@ impl Shell {
                 if decl == "readonly" {
                     self.readonly.insert(k);
                 } else if decl == "export" {
-                    self.exported.insert(k);
+                    self.mark_exported(k);
                 }
             } else {
                 let expanded = match self.expand_word(w, io) {
@@ -1685,7 +1724,7 @@ impl Shell {
                             self.error(&format!("export: {}: -n cannot assign", key), &cmd_io);
                             return Some(Flow::normal(2));
                         }
-                        self.exported.remove(key);
+                        self.mark_unexported(key);
                         continue;
                     }
                     if decl == "export" && self.is_array(key) {
@@ -1704,7 +1743,7 @@ impl Shell {
                     if decl == "readonly" {
                         self.readonly.insert(key.to_string());
                     } else if decl == "export" {
-                        self.exported.insert(key.to_string());
+                        self.mark_exported(key.to_string());
                     }
                 }
             }

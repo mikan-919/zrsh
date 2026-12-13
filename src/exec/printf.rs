@@ -413,9 +413,11 @@ pub(super) fn printf_float(v: f64, conv: char, precision: usize, alt: bool) -> S
         'e' => exp_form(precision),
         _ => {
             let p = precision.max(1);
-            let exp = if v == 0.0 { 0 } else { v.log10().floor() as i32 };
+            let sci = format!("{:.*e}", p - 1, v);
+            let (mant, exp_str) = sci.split_once('e').unwrap();
+            let exp: i32 = exp_str.parse().unwrap();
             let s = if exp < -4 || exp >= p as i32 {
-                exp_form(p - 1)
+                format!("{}e{}{:02}", mant, if exp < 0 { '-' } else { '+' }, exp.abs())
             } else {
                 format!("{:.*}", (p as i32 - 1 - exp).max(0) as usize, v)
             };

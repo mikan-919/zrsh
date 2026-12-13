@@ -5,9 +5,9 @@
 //! `Shell::read_line`.
 
 use crate::ast::{SimpleCommand, Stmt};
-use crate::exec::{is_builtin, Shell, BUILTIN_NAMES, INTERRUPTED};
+use crate::exec::{is_builtin, HashSet, Shell, BUILTIN_NAMES, INTERRUPTED};
 use crate::parser::{is_reserved_word, subst_end, token_spans, Tok};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -805,7 +805,7 @@ pub(crate) fn complete(shell: &mut Shell, paths: &PathCache, buf: &[char], pos: 
         }
         let pref: String = buf[id_start..pos].iter().collect();
         if pref.chars().next().is_none_or(|c| c.is_ascii_alphabetic() || c == '_') {
-            let mut names: Vec<String> = shell.globals.keys().cloned().collect();
+            let mut names: Vec<String> = shell.global_scalar_names();
             names.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
             names.retain(|n| n.starts_with(&pref) && !shell.is_array(n));
             names.sort();
@@ -847,7 +847,7 @@ pub(crate) fn complete(shell: &mut Shell, paths: &PathCache, buf: &[char], pos: 
             }
         }
         if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            let mut names: Vec<String> = shell.globals.keys().cloned().collect();
+            let mut names: Vec<String> = shell.global_scalar_names();
             names.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
             names.extend(shell.arrays.keys().cloned());
             names.extend(shell.assocs.keys().cloned());
@@ -1089,7 +1089,7 @@ pub(crate) fn complete(shell: &mut Shell, paths: &PathCache, buf: &[char], pos: 
                     let mut names: Vec<String> = if funcs {
                         shell.functions.keys().cloned().collect()
                     } else {
-                        let mut v: Vec<String> = shell.globals.keys().cloned().collect();
+                        let mut v: Vec<String> = shell.global_scalar_names();
                         v.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
                         v.extend(shell.arrays.keys().cloned());
                         v.extend(shell.assocs.keys().cloned());
@@ -1103,7 +1103,7 @@ pub(crate) fn complete(shell: &mut Shell, paths: &PathCache, buf: &[char], pos: 
                 "export" | "readonly" | "local" | "collect"
                     if !word.starts_with('-') && !raw.contains('=') =>
                 {
-                    let mut names: Vec<String> = shell.globals.keys().cloned().collect();
+                    let mut names: Vec<String> = shell.global_scalar_names();
                     names.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
                     if cmd_name != "export" {
                         names.extend(shell.arrays.keys().cloned());

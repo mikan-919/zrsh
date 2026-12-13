@@ -678,11 +678,7 @@ impl Shell {
 
     /// IFS unset or `<space><tab><newline>`, checked without cloning it.
     pub(super) fn ifs_is_default(&self) -> bool {
-        match self.locals.iter().rev().find_map(|f| f.get("IFS")) {
-            Some(l) => l.value.as_deref(),
-            None => self.globals.get("IFS").map(String::as_str),
-        }
-        .is_none_or(|i| i == " \t\n")
+        self.var_str("IFS").is_none_or(|i| i == " \t\n")
     }
 
 
@@ -942,7 +938,7 @@ impl Shell {
             "*" => (!self.positional.is_empty()).then(|| self.positional.join(&self.ifs_join_sep())),
             "#" => Some(self.positional.len().to_string()),
             "?" => Some(self.status.to_string()),
-            "$" => Some(self.pid.to_string()),
+            "$" => Some(self.shell_pid().to_string()),
             "!" => self.last_bg_pid.map(|p| p.to_string()),
             "-" => Some(self.option_letters()),
             n if n.chars().all(|c| c.is_ascii_digit()) => match n.parse::<usize>().unwrap_or(0) {
@@ -1008,7 +1004,7 @@ impl Shell {
         let exp = match name {
             "?" => Expansion::Scalar(self.status.to_string()),
             "#" => Expansion::Scalar(self.positional.len().to_string()),
-            "$" => Expansion::Scalar(self.pid.to_string()),
+            "$" => Expansion::Scalar(self.shell_pid().to_string()),
             "-" => Expansion::Scalar(self.option_letters()),
             "@" => Expansion::Positional { values: self.positional.clone(), star: false },
             "*" => Expansion::Positional { values: self.positional.clone(), star: true },

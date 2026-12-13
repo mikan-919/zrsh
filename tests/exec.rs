@@ -1106,6 +1106,74 @@ bindkey
     );
 }
 
+#[test]
+fn lazy_startup_environment_signals_and_subshell_pids() {
+    let bin = env!("CARGO_BIN_EXE_zrsh");
+    let cwd = std::env::current_dir().unwrap();
+    let cwd_str = cwd.to_str().unwrap();
+
+    // 1. `unset` + temp binding must not resurrect inherited environment value,
+    //    and reassigning after `unset` must not re-export unless `export` runs.
+    let script = format!(
+        r#"
+unset LAZY_VAR
+LAZY_VAR=temp true
+printf 'after_temp=%s\n' "${{LAZY_VAR-unset}}"
+LAZY_VAR=local_only
+"{bin}" -c 'printf "child1=%s\n" "${{LAZY_VAR-unset}}"'
+export LAZY_VAR
+"{bin}" -c 'printf "child2=%s\n" "${{LAZY_VAR-unset}}"'
+export -n LAZY_VAR
+printf 'shell_still=%s\n' "$LAZY_VAR"
+"{bin}" -c 'printf "child3=%s\n" "${{LAZY_VAR-unset}}"'
+"#,
+        bin = bin
+    );
+    let out = std::process::Command::new(bin)
+        .env("LAZY_VAR", "from_env")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "after_temp=unset\nchild1=unset\nchild2=local_only\nshell_still=local_only\nchild3=unset\n"
+    );
+
+    // 2. Lazy `$$` and `$PPID` computed inside a forked pipeline stage match top-level values.
+    let pid_script = r#"
+sub_pid=$({ printf '%s\n' "$$"; } | cat)
+sub_ppid=$({ printf '%s\n' "$PPID"; } | cat)
+[ "$sub_pid" = "$$" ] && [ "$sub_ppid" = "$PPID" ] && printf 'pids=ok\n'
+"#;
+    let out = std::process::Command::new(bin).args(["-c", pid_script]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "pids=ok\n");
+
+    // 3. Invalid inherited `PWD` resolves to physical cwd both in `pwd -L` and child `environ`,
+    //    and C99 `%g` exponent rounding (`%.2g` on `99.9` -> `1e+02`) works without libm.
+    let pwd_script = format!(
+        r#"
+pwd -L
+"{bin}" -c 'printf "%s\n" "$PWD"'
+printf '%.2g\n' 99.9
+"#,
+        bin = bin
+    );
+    let out = std::process::Command::new(bin)
+        .current_dir(&cwd)
+        .env("PWD", "/nonexistent/zrsh/lazy-pwd-check")
+        .args(["-c", &pwd_script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n{}\n1e+02\n", cwd_str, cwd_str)
+    );
+}
+
+
 
 
 

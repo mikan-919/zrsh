@@ -131,7 +131,7 @@ impl Shell {
             match old {
                 Some(v) => self.set_var(&k, v),
                 None => {
-                    self.globals.remove(&k);
+                    self.remove_global_value(&k);
                 }
             }
         }
@@ -454,6 +454,9 @@ impl Shell {
                 }
                 let names = &args[i..];
                 if names.is_empty() {
+                    if name == "export" {
+                        self.ensure_env_imported();
+                    }
                     let set = if name == "export" { &self.exported } else { &self.readonly };
                     let mut keys: Vec<&String> = set.iter().collect();
                     keys.sort();
@@ -494,7 +497,7 @@ impl Shell {
                             self.error(&format!("export: {}: -n cannot assign", key), io);
                             return Flow::normal(2);
                         }
-                        self.exported.remove(key);
+                        self.mark_unexported(key);
                         continue;
                     }
                     if name == "export" && (self.array_values(key).is_some() || self.assoc_entries(key).is_some()) {
@@ -505,7 +508,7 @@ impl Shell {
                         self.set_var(key, v);
                     }
                     if name == "export" {
-                        self.exported.insert(key.to_string());
+                        self.mark_exported(key.to_string());
                     } else {
                         self.readonly.insert(key.to_string());
                     }
@@ -565,18 +568,18 @@ impl Shell {
                     if let Some(d) = self.innermost_local_frame(a) {
                         if let Some(l) = self.locals[d].remove(a) {
                             if l.exported {
-                                self.exported.insert(a.clone());
+                                self.mark_exported(a.clone());
                             } else {
-                                self.exported.remove(a);
+                                self.mark_unexported(a);
                             }
                         }
                         self.local_arrays[d].remove(a);
                         self.local_assocs[d].remove(a);
                     } else {
-                        self.globals.remove(a);
+                        self.remove_global_value(a);
                         self.arrays.remove(a);
                         self.assocs.remove(a);
-                        self.exported.remove(a);
+                        self.mark_unexported(a);
                     }
                 }
                 Flow::normal(0)
@@ -902,7 +905,7 @@ impl Shell {
     /// Edit `text` in a temporary file with `editor` (run as a command
     /// line): the new contents, or the flow of an editor that failed.
     pub(super) fn edit_text(&mut self, who: &str, editor: &str, text: &str, io: &Io) -> Result<String, Flow> {
-        let path = std::env::temp_dir().join(format!("zrsh-edit-{}", self.pid));
+        let path = std::env::temp_dir().join(format!("zrsh-edit-{}", self.shell_pid()));
         // A fresh file of our own: never follow what someone left there.
         let _ = std::fs::remove_file(&path);
         let created = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
@@ -1022,11 +1025,11 @@ impl Shell {
         let new = if physical || !same_dir(&logical, ".") { physical_now } else { logical };
         self.set_var("OLDPWD", old);
         if !self.readonly.contains("OLDPWD") {
-            self.exported.insert("OLDPWD".into());
+            self.mark_exported("OLDPWD");
         }
         self.set_var("PWD", new.clone());
         if !self.readonly.contains("PWD") {
-            self.exported.insert("PWD".into());
+            self.mark_exported("PWD");
         }
         if print {
             self.write_str(io, &format!("{}\n", new));
@@ -1347,6 +1350,7 @@ impl Shell {
     /// after `--`) become the positional parameters.
     pub(super) fn builtin_set(&mut self, args: &[String], io: &Io) -> Flow {
         if args.is_empty() {
+            self.ensure_env_imported();
             // Visible values (locals and arrays included); only valid names, so
             // the output reads back through eval.
             let mut names: Vec<&String> = self
@@ -1432,45 +1436,12 @@ impl Shell {
 
     /// The flag behind a `set -e`-style letter (also `zrsh -e`).
     pub fn option_by_letter(&mut self, c: char) -> Option<&mut bool> {
-        let name = match c {
-            'e' => "errexit",
-            'u' => "nounset",
-            'f' => "noglob",
-            'x' => "xtrace",
-            'a' => "allexport",
-            'C' => "noclobber",
-            'n' => "noexec",
-            'v' => "verbose",
-            'm' => "monitor",
-            'b' => "notify",
-            'h' => "hashall",
-            _ => return None,
-        };
-        self.option_by_name(name)
+        self.opts.by_letter(c)
     }
 
 
     pub fn option_by_name(&mut self, name: &str) -> Option<&mut bool> {
-        let o = &mut self.opts;
-        Some(match name {
-            "errexit" => &mut o.errexit,
-            "nounset" => &mut o.nounset,
-            "noglob" => &mut o.noglob,
-            "xtrace" => &mut o.xtrace,
-            "pipefail" => &mut o.pipefail,
-            "allexport" => &mut o.allexport,
-            "noclobber" => &mut o.noclobber,
-            "noexec" => &mut o.noexec,
-            "verbose" => &mut o.verbose,
-            "monitor" => &mut o.monitor,
-            "notify" => &mut o.notify,
-            "hashall" => &mut o.hashall,
-            "ignoreeof" => &mut o.ignoreeof,
-            "nolog" => &mut o.nolog,
-            "vi" => &mut o.vi,
-            "emacs" => &mut o.emacs,
-            _ => return None,
-        })
+        self.opts.by_name(name)
     }
 
 

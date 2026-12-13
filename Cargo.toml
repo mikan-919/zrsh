@@ -11,3 +11,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "zrsh"
 path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+

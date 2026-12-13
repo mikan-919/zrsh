@@ -93,9 +93,16 @@ pub(super) extern "C" fn on_trapped_signal(sig: i32) {
 
 
 impl Shell {
+    pub(super) fn ensure_ignored_on_entry(&mut self) -> u32 {
+        *self.ignored_on_entry.get_or_insert_with(ignored_on_entry)
+    }
+
     pub(super) fn run_exit_trap(&mut self, status: i32, io: &Io) -> i32 {
         // A bare `exit` inside the trap keeps the status the shell was exiting with.
         self.status = status;
+        if self.traps.is_empty() {
+            return status;
+        }
         let Some(action) = self.traps.remove("EXIT").flatten() else {
             return status;
         };
@@ -117,6 +124,9 @@ impl Shell {
     /// Run trap actions for signals received since the last command. `$?`
     /// is kept across the action; an `exit` inside it ends the shell.
     pub(super) fn run_pending_traps(&mut self, io: &Io) -> Option<Flow> {
+        if self.traps.is_empty() {
+            return None;
+        }
         for (name, num) in SIGNALS {
             let Some(Some(action)) = self.traps.get(*name).cloned() else {
                 continue; // no action here: leave the signal for the owner
@@ -224,7 +234,7 @@ impl Shell {
                 }
                 // POSIX: ignored on entry to a non-interactive shell, it can
                 // be neither trapped nor reset; no error is required.
-                if !self.opts.interactive && self.ignored_on_entry & (1 << num) != 0 {
+                if !self.opts.interactive && self.ensure_ignored_on_entry() & (1 << num) != 0 {
                     continue;
                 }
                 let handler = match action.as_deref() {
