@@ -803,6 +803,74 @@ pub(crate) fn complete(shell: &Shell, paths: &PathCache, buf: &[char], pos: usiz
                         .collect();
                     return (start, cands);
                 }
+                "command" | "type" | "exec" | "hash"
+                    if !word.starts_with('-')
+                        && !word.contains('/')
+                        && (cmd_name != "exec" || prev_args.iter().all(|a| a.starts_with('-'))) =>
+                {
+                    let mut names: Vec<String> = BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+                    if cmd_name != "command" && cmd_name != "exec" && cmd_name != "hash" {
+                        names.extend(shell.functions.keys().cloned());
+                        names.extend(shell.aliases.keys().cloned());
+                    }
+                    names.extend(paths.names.iter().cloned());
+                    names.retain(|n| n.starts_with(&word));
+                    names.sort();
+                    names.dedup();
+                    return (start, names.into_iter().map(|n| Cand { text: quote(&n), show: n, end: " " }).collect());
+                }
+                "unset" if !word.starts_with('-') => {
+                    let funcs = prev_args.iter().rev().find_map(|a| match *a {
+                        "-f" => Some(true),
+                        "-v" => Some(false),
+                        _ => None,
+                    }).unwrap_or(false);
+                    let mut names: Vec<String> = if funcs {
+                        shell.functions.keys().cloned().collect()
+                    } else {
+                        let mut v: Vec<String> = shell.globals.keys().cloned().collect();
+                        v.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
+                        v.extend(shell.arrays.keys().cloned());
+                        v.extend(shell.assocs.keys().cloned());
+                        v
+                    };
+                    names.retain(|n| n.starts_with(&word));
+                    names.sort();
+                    names.dedup();
+                    return (start, names.into_iter().map(|n| Cand { text: n.clone(), show: n, end: " " }).collect());
+                }
+                "export" | "readonly" | "local" | "collect"
+                    if !word.starts_with('-') && !raw.contains('=') =>
+                {
+                    let mut names: Vec<String> = shell.globals.keys().cloned().collect();
+                    names.extend(shell.locals.iter().flat_map(|f| f.keys().cloned()));
+                    if cmd_name != "export" {
+                        names.extend(shell.arrays.keys().cloned());
+                        names.extend(shell.assocs.keys().cloned());
+                    }
+                    names.retain(|n| n.starts_with(&word));
+                    names.sort();
+                    names.dedup();
+                    return (start, names.into_iter().map(|n| Cand { text: n.clone(), show: n, end: " " }).collect());
+                }
+                "alias" | "unalias" if !word.starts_with('-') && !raw.contains('=') => {
+                    let mut names: Vec<String> = shell.aliases.keys().cloned().collect();
+                    names.retain(|n| n.starts_with(&word));
+                    names.sort();
+                    return (start, names.into_iter().map(|n| Cand { text: quote(&n), show: n, end: " " }).collect());
+                }
+                "fg" | "bg" | "wait" | "kill"
+                    if word.starts_with('%') || (matches!(cmd_name, "fg" | "bg") && word.is_empty()) =>
+                {
+                    let specs = shell.job_specs();
+                    let cands = specs
+                        .into_iter()
+                        .map(|(id, cmd)| (format!("%{}", id), format!("%{} ({})", id, cmd)))
+                        .filter(|(spec, _)| spec.starts_with(&word))
+                        .map(|(spec, show)| Cand { text: spec, show, end: " " })
+                        .collect();
+                    return (start, cands);
+                }
                 "cd" => dirs_only = true,
                 _ => {}
             }
@@ -1341,7 +1409,7 @@ impl Editor {
             }
             None if self.vi => Key::Esc,
             Some(0x7f | 0x08) => Key::AltBackspace,
-            Some(c) if c.is_ascii_alphabetic() => Key::Alt(c.to_ascii_lowercase() as char),
+            Some(c) if c.is_ascii_graphic() => Key::Alt(c.to_ascii_lowercase() as char),
             _ => Key::Other,
         }
     }
@@ -1623,6 +1691,43 @@ impl Editor {
                         hidx += 1;
                         buf = if hidx == self.history.len() { scratch.clone() } else { self.history[hidx].chars().collect() };
                         pos = buf.len();
+                    }
+                }
+                Key::Alt('p') => {
+                    // Prefix history search backward (`buf[..pos]` stays anchored).
+                    let prefix: String = buf[..pos].iter().collect();
+                    if let Some(found) = (0..hidx).rev().find(|&i| self.history[i].starts_with(&prefix)) {
+                        if hidx == self.history.len() {
+                            scratch = buf.clone();
+                        }
+                        hidx = found;
+                        buf = self.history[hidx].chars().collect();
+                    }
+                }
+                Key::Alt('n') => {
+                    // Prefix history search forward.
+                    if hidx < self.history.len() {
+                        let prefix: String = buf[..pos].iter().collect();
+                        if let Some(found) = (hidx + 1..self.history.len()).find(|&i| self.history[i].starts_with(&prefix)) {
+                            hidx = found;
+                            buf = self.history[hidx].chars().collect();
+                        } else {
+                            hidx = self.history.len();
+                            buf = scratch.clone();
+                            pos = pos.min(buf.len());
+                        }
+                    }
+                }
+                Key::Alt('.' | '_') => {
+                    // Insert the last word of the newest history entry.
+                    if let Some(last_entry) = self.history.last() {
+                        let spans = token_spans(last_entry);
+                        if let Some((_, s, e)) = spans.iter().rev().find(|(t, _, _)| matches!(t, Tok::Word(_))) {
+                            let chars: Vec<char> = last_entry.chars().collect();
+                            let word_chars = &chars[(*s).min(chars.len())..(*e).min(chars.len())];
+                            buf.splice(pos..pos, word_chars.iter().copied());
+                            pos += word_chars.len();
+                        }
                     }
                 }
                 Key::Ctrl(0x12) => {
@@ -2610,7 +2715,7 @@ mod tests {
         shell.aliases.insert("zzalias".into(), "ls".into());
         shell.globals.insert("ZZVAR_ONE".into(), "1".into());
         shell.globals.insert("ZZVAR_TWO".into(), "2".into());
-        shell.run_script("arr=(1 2); map=([k]=v)", &[]);
+        shell.run_script("arr=(1 2); map=([k]=v); zzfunc() { :; }", &[]);
         let mut paths = PathCache::default();
         paths.names.insert("zzexe".into());
         let texts = |(start, c): (usize, Vec<Cand>)| (start, c.into_iter().map(|c| c.text + c.end).collect::<Vec<_>>());
@@ -2618,7 +2723,7 @@ mod tests {
             let b = chars(s);
             texts(complete(&shell, &paths, &b, b.len()))
         };
-        assert_eq!(at_end("zz"), (0, vec!["zzalias ".to_string(), "zzexe ".to_string()]));
+        assert_eq!(at_end("zz"), (0, vec!["zzalias ".to_string(), "zzexe ".to_string(), "zzfunc ".to_string()]));
         assert_eq!(at_end("echo a; zze"), (8, vec!["zzexe ".to_string()]));
         assert_eq!(at_end("echo $ZZVAR_O"), (6, vec!["ZZVAR_ONE".to_string()]));
         assert_eq!(at_end("echo \"${ZZVAR_T"), (8, vec!["ZZVAR_TWO}".to_string()]));
@@ -2651,6 +2756,11 @@ mod tests {
         assert_eq!(at_end("kill -s USR"), (8, vec!["USR1 ".into(), "USR2 ".into()]));
         assert_eq!(at_end("trap ':' EX"), (9, vec!["EXIT ".into()]));
         assert_eq!(at_end("builtin ul"), (8, vec!["ulimit ".into()]));
+        assert_eq!(at_end("type zzf"), (5, vec!["zzfunc ".into()]));
+        assert_eq!(at_end("command -v zze"), (11, vec!["zzexe ".into()]));
+        assert_eq!(at_end("export ZZVAR_O"), (7, vec!["ZZVAR_ONE ".into()]));
+        assert_eq!(at_end("unset -f zz"), (9, vec!["zzfunc ".into()]));
+        assert_eq!(at_end("unalias zza"), (8, vec!["zzalias ".into()]));
         let (_, c) = complete(&shell, &paths, &chars("zz"), 2);
         assert_eq!(common_prefix(&c), "zz");
         std::fs::remove_dir_all(&d).unwrap();

@@ -436,12 +436,20 @@ fn line_editor_on_a_pty() {
     pty.send("echo $PWD >/dev/null\r");
     pty.wait_for("警告: echo");
     pty.prompt();
+    // Alt-P recalls `echo xyz uniquefile_abc ` by prefix; Alt-. inserts last arg of newest entry.
+    pty.send("echo x\x1bp\r");
+    pty.wait_for("xyz uniquefile_abc\r\n");
+    pty.prompt();
+    pty.send("echo last=\x1b.\r");
+    pty.wait_for("last=uniquefile_abc\r\n");
+    pty.prompt();
     pty.send("exit\r");
     let out = pty.finish();
-    assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 2, "{out:?}");
+    assert_eq!(out.matches("xyz uniquefile_abc\r\n").count(), 3, "{out:?}");
+    assert!(out.contains("last=uniquefile_abc\r\n"), "{out:?}");
     assert!(out.contains("警告: echo"), "{out:?}");
     let saved = std::fs::read_to_string(&hist).unwrap();
-    assert_eq!(saved, "echo xyz uniquefile_abc \necho $PWD >/dev/null\nexit\n");
+    assert_eq!(saved, "echo xyz uniquefile_abc \necho $PWD >/dev/null\necho xyz uniquefile_abc \necho last=uniquefile_abc\nexit\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

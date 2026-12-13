@@ -48,6 +48,10 @@ pub(super) enum JobState {
 
 
 impl Shell {
+    pub(crate) fn job_specs(&self) -> Vec<(usize, String)> {
+        self.jobs.iter().map(|j| (j.id, j.cmd.clone())).collect()
+    }
+
     /// `wait [pid|%job...]`: without operands wait for every job and return 0;
     /// otherwise return the last operand's status (127 if unknown).
     pub(super) fn builtin_wait(&mut self, args: &[String], io: &Io) -> Flow {
