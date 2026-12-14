@@ -1171,6 +1171,28 @@ printf '%.2g\n' 99.9
         String::from_utf8_lossy(&out.stdout),
         format!("{}\n{}\n1e+02\n", cwd_str, cwd_str)
     );
+
+    // 4. Vectorized array/positional pattern trimming, unquoted `${a[*]:-empty}` with `IFS=`,
+    //    and `test -o <option>` / `[ -o <option> ]`.
+    let vec_script = r#"
+a=('foo bar.rs' 'baz.rs' 'qux.rs')
+printf '<%s>' "${a[@]%.rs}"; printf '\n'
+set -- 'p_one' 'p_two'
+printf '<%s>' "${@#p_}"; printf '\n'
+IFS=
+b=("" "")
+printf 'count='; set -- ${b[*]:-empty}; printf '%d\n' "$#"
+[ -o nounset ]; printf 'u0=%d,' "$?"
+set -u
+[ -o nounset ]; printf 'u1=%d,' "$?"
+[ ! -o vi ]; printf 'notvi=%d\n' "$?"
+"#;
+    let out = std::process::Command::new(bin).args(["-c", vec_script]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<foo bar><baz><qux>\n<one><two>\ncount=2\nu0=1,u1=0,notvi=0\n"
+    );
 }
 
 

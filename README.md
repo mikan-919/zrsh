@@ -2,9 +2,12 @@
 
 POSIX.1-2024（Issue 8）準拠の依存ゼロ Rust 製シェル。`spec/spec.md` v0.2 の仕様範囲を実装済みです。
 
-## ビルドと実行
+## インストール・ビルドと実行
 
 ```sh
+cargo install zrsh                           # crates.io から導入
+nix profile install github:mikan-919/zrsh    # Nix Flake から導入
+
 cargo build --release
 target/release/zrsh --version
 target/release/zrsh script.sh ARG...
@@ -96,12 +99,12 @@ fork です。結果は `benches/results-*.md` に出力されます（git 管�
   `size` / `age`（`<`, `<=`, `>`, `>=`, `=`, `!=`、`!` / `&` / `|` / 括弧）、走査・操作 `recursive` / `dotfiles` / `sort` /
   `take` / `nomatch: empty`（複数階層のワイルドカード `*/*.rs(file)` や再帰探索 `*.rs(recursive & file)` にも対応し、POSIX の `**` の意味は変えない）
 - 配列: `name=(...)` / `local name=(...)`、`${a[1]}` / `${a[2..5]}` /
-  `${#a}` / `${a[@]}` / `${a[*]}`、連想配列 `([key]=val)` と
+  `${#a}` / `${a[@]}` / `${a[*]}`（`${a[@]%pat}`・`${@#pat}` 等の要素別パターン除去にも対応）、連想配列 `([key]=val)` と
   `${m.keys}` / `${m.values}` / `${m[$k]}`、メソッド
   `push` / `pop` / `set` / `insert` / `remove` / `has`、`collect <var>`
 - 組み込み: `:`, `true`, `false`, `echo`, `printf`, `cd`（`-L` / `-P` / `-e`）, `pwd`（`-L` / `-P`）, `exit`,
   `return`, `break`, `continue`, `set`, `shift`, `export`（`-p` / `-n`）, `readonly`（`-p`）,
-  `local`, `unset`（`-f` / `-v`。不正な名前、オプション、読み取り専用の変数はほかの特殊組み込みと同じくスクリプトを終了させる）, `read`（`-r` / `-d`）, `collect`, `test`（`-a` / `-o` / 括弧。単項の `-a ファイル` は ksh、bash、zsh と同じく `-e` と同じ意味）, `[`, `eval`, `type`, `getopts`,
+  `local`, `unset`（`-f` / `-v`。不正な名前、オプション、読み取り専用の変数はほかの特殊組み込みと同じくスクリプトを終了させる）, `read`（`-r` / `-d`）, `collect`, `test`（`-a` / `-o` / 括弧。単項の `-a ファイル` と `-o オプション名` は ksh、bash、zsh と同じ意味）, `[`, `eval`, `type`, `getopts`,
   `command`（`-p` / `-v` / `-V`）, `trap`（`-p`）, `umask`, `times`, `wait`, `kill`（`-s` / `-l`）, `jobs`（`-l` / `-p`）, `fg`, `bg`, `ulimit`, `builtin`,
   `fc`（`-l` / `-n` / `-r` / `-s` / `-e`）, `complete`（`-D` / `-r`）, `bindkey`（`-r`）, `hash`（`-r`。見つけたコマンドの場所を記録して表示するだけで、コマンドを実行するたびに `PATH` を探し直す。zsh と同じ）,
   `.`（PATH のみ探索）, `exec`（コマンド置換と、リダイレクトのみの永続化）, `alias` / `unalias`

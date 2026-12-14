@@ -1,6 +1,6 @@
 [package]
 name = "zrsh"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zero-dependency POSIX.1-2024 compliant shell in Rust"
 license = "MIT"

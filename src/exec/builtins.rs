@@ -614,7 +614,7 @@ impl Shell {
                     }
                     _ => args,
                 };
-                match test_expr(a) {
+                match test_expr(a, &self.opts) {
                     Ok(v) => Flow::normal(if v { 0 } else { 1 }),
                     Err(e) => {
                         self.error(&format!("{}: {}", name, e), io);

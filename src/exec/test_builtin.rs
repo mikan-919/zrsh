@@ -2,24 +2,24 @@ use super::*;
 
 /// POSIX `test`: up to four arguments follow the fixed argument-count rules;
 /// longer expressions use `!`, `-a` (binds tighter), `-o` and parentheses.
-pub(super) fn test_expr(args: &[String]) -> Result<bool, String> {
+pub(super) fn test_expr(args: &[String], opts: &Options) -> Result<bool, String> {
     let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     match a.as_slice() {
         [] => Ok(false),
         [x] => Ok(!x.is_empty()),
         ["!", x] => Ok(x.is_empty()),
-        [op, x] if is_test_unary(op) => test_unary(op, x),
+        [op, x] if is_test_unary(op) => test_unary(op, x, opts),
         [_, _] => Err(format!("{}: unary operator expected", a[0])),
         [x, op, y] if is_test_binary(op) => test_binary(x, op, y),
         // Three arguments: `-a`/`-o` in the middle are binary too (`[ -z -a -a ]`).
         [x, "-a", y] => Ok(!x.is_empty() && !y.is_empty()),
         [x, "-o", y] => Ok(!x.is_empty() || !y.is_empty()),
-        ["!", x, y] => test_expr(&[x.to_string(), y.to_string()]).map(|v| !v),
+        ["!", x, y] => test_expr(&[x.to_string(), y.to_string()], opts).map(|v| !v),
         ["(", x, ")"] => Ok(!x.is_empty()),
-        ["!", ..] if a.len() == 4 => test_expr(&args[1..]).map(|v| !v),
-        ["(", x, y, ")"] => test_expr(&[x.to_string(), y.to_string()]),
+        ["!", ..] if a.len() == 4 => test_expr(&args[1..], opts).map(|v| !v),
+        ["(", x, y, ")"] => test_expr(&[x.to_string(), y.to_string()], opts),
         _ => {
-            let mut p = TestParser { a: &a, pos: 0 };
+            let mut p = TestParser { a: &a, pos: 0, opts };
             let v = p.or()?;
             if p.pos != a.len() {
                 return Err(format!("{}: unexpected argument", a[p.pos]));
@@ -32,6 +32,7 @@ pub(super) fn test_expr(args: &[String]) -> Result<bool, String> {
 pub(super) struct TestParser<'a> {
     pub(super) a: &'a [&'a str],
     pub(super) pos: usize,
+    pub(super) opts: &'a Options,
 }
 
 impl<'a> TestParser<'a> {
@@ -88,7 +89,7 @@ impl<'a> TestParser<'a> {
         if !three_arg_bool {
             if let (true, Some(x)) = (is_test_unary(first), self.peek(1)) {
                 self.pos += 2;
-                return test_unary(first, x);
+                return test_unary(first, x, self.opts);
             }
         }
         self.pos += 1;
@@ -99,8 +100,8 @@ impl<'a> TestParser<'a> {
 pub(super) fn is_test_unary(op: &str) -> bool {
     matches!(
         op,
-        "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-G" | "-h" | "-k" | "-L" | "-n" | "-O"
-            | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z"
+        "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-G" | "-h" | "-k" | "-L" | "-n" | "-o"
+            | "-O" | "-p" | "-r" | "-S" | "-s" | "-t" | "-u" | "-w" | "-x" | "-z"
     )
 }
 
@@ -112,7 +113,7 @@ pub(super) fn is_test_binary(op: &str) -> bool {
     )
 }
 
-pub(super) fn test_unary(op: &str, x: &str) -> Result<bool, String> {
+pub(super) fn test_unary(op: &str, x: &str, opts: &Options) -> Result<bool, String> {
     let meta = || std::fs::metadata(&*os(x)).ok();
     let mode = || meta().map_or(0, |m| m.mode());
     let can = |how: i32| {
@@ -122,7 +123,12 @@ pub(super) fn test_unary(op: &str, x: &str) -> Result<bool, String> {
     Ok(match op {
         "-n" => !x.is_empty(),
         "-z" => x.is_empty(),
-        // `-a file`: not POSIX (unspecified), but as in ksh, bash and zsh.
+        // `-a file` and `-o optname`: as in ksh, bash and zsh.
+        "-o" => match x {
+            "interactive" => opts.interactive,
+            "stdin" => opts.stdin,
+            _ => opts.clone().by_name(x).copied().unwrap_or(false),
+        },
         "-a" | "-e" => meta().is_some(),
         "-f" => meta().is_some_and(|m| m.is_file()),
         "-d" => meta().is_some_and(|m| m.is_dir()),

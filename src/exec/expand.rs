@@ -850,8 +850,15 @@ impl Shell {
             .iter()
             .find_map(|op| rest.strip_prefix(op).map(|w| (*op, w)))
             .ok_or_else(bad)?;
-        // Unquoted, `$*` is fields like `$@` (as in bash); "$*" is one string.
-        let value = self.param_value(if name == "*" && !in_dq { "@" } else { &name });
+        // Unquoted, `$*` / `${a[*]}` are fields like `$@` / `${a[@]}`; quoted they join with IFS[0].
+        let lookup = if name == "*" && !in_dq {
+            std::borrow::Cow::Borrowed("@")
+        } else if let Some(base) = name.strip_suffix("[*]").filter(|_| !in_dq) {
+            std::borrow::Cow::Owned(format!("{}[@]", base))
+        } else {
+            std::borrow::Cow::Borrowed(name.as_str())
+        };
+        let value = self.param_value(&lookup);
         let use_word = match &value {
             None => true,
             Some(v) => op.starts_with(':') && v.is_empty(),
@@ -897,11 +904,32 @@ impl Shell {
             "+" => String::new(),
             "-" | "=" | "?" => value.unwrap_or_default(),
             trim => {
+                // Quoted parts of the pattern match literally.
+                let pattern = self.expand_pattern(&Word { raw: word.to_string(), quoted: QuoteKind::Mixed }, io)?;
+                if matches!(name.as_str(), "@" | "*") {
+                    let star = name == "*";
+                    let vals: Vec<String> = self.positional.iter().map(|v| trim_pattern(v, &pattern, trim)).collect();
+                    return Ok(Expansion::Positional { values: vals, star });
+                }
+                if let Some((base, spec)) = name.split_once('[').map(|(b, s)| (b, s.trim_end_matches(']'))) {
+                    if matches!(spec, "@" | "*") || spec.contains("..") {
+                        return match self.indexed_expansion(base, spec, false)? {
+                            Expansion::Multi(vals) => {
+                                let trimmed: Vec<String> = vals.iter().map(|v| trim_pattern(v, &pattern, trim)).collect();
+                                if spec == "*" && join_star {
+                                    Ok(Expansion::Scalar(trimmed.join(&self.ifs_join_sep())))
+                                } else {
+                                    Ok(Expansion::Multi(trimmed))
+                                }
+                            }
+                            Expansion::Scalar(s) => Ok(Expansion::Scalar(trim_pattern(&s, &pattern, trim))),
+                            other => Ok(other),
+                        };
+                    }
+                }
                 if value.is_none() && self.opts.nounset {
                     return Err(format!("{}: unbound variable", name));
                 }
-                // Quoted parts of the pattern match literally.
-                let pattern = self.expand_pattern(&Word { raw: word.to_string(), quoted: QuoteKind::Mixed }, io)?;
                 trim_pattern(&value.unwrap_or_default(), &pattern, trim)
             }
         };
@@ -915,9 +943,7 @@ impl Shell {
             let spec = spec.trim_end_matches(']');
             if let Some(vals) = self.array_values(base) {
                 if spec == "@" {
-                    return (!vals.is_empty()).then(|| {
-                        if vals.iter().all(String::is_empty) { String::new() } else { vals.join(" ") }
-                    });
+                    return (!vals.is_empty()).then(|| vals.join(" "));
                 }
                 if spec == "*" {
                     return (!vals.is_empty()).then(|| vals.join(&self.ifs_join_sep()));
