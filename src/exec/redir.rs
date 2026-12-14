@@ -36,12 +36,14 @@ pub(super) fn fd_of(io: &Io, n: u8) -> Result<OwnedFd, String> {
             InputStream::File(f) => f.try_clone().map(OwnedFd::from),
             InputStream::Pipe(s) => s.try_clone().map(OwnedFd::from),
             InputStream::Bytes(data) => return bytes_file(data).map(OwnedFd::from),
+            InputStream::Closed => return Err(format!("bad file descriptor {}", n)),
         },
         1 | 2 => match if n == 1 { &io.stdout } else { &io.stderr } {
             OutputStream::Inherit => return dup_raw(n),
             OutputStream::File(f) => f.try_clone().map(OwnedFd::from),
             OutputStream::Pipe(s) => s.try_clone().map(OwnedFd::from),
             OutputStream::Capture(_) => return Err(format!("fd {} is captured and cannot be duplicated", n)),
+            OutputStream::Closed => return Err(format!("bad file descriptor {}", n)),
         },
         _ => match io.extra.iter().rev().find(|(k, _)| *k == n) {
             Some((_, Some(f))) => f.try_clone(),
@@ -66,14 +68,9 @@ pub(super) fn dup_raw_fd(n: i32) -> Option<OwnedFd> {
 pub(super) fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
     if target == "-" {
         match src {
-            // Closed 0, 1, 2: /dev/null open for the other direction, so a
-            // read or write fails with EBADF as on a closed descriptor.
-            // ponytail: the number stays taken (fstat works on it); close
-            // it in the child if a program ever needs it really gone.
-            0..=2 => {
-                let null = File::options().read(src != 0).write(src == 0).open("/dev/null").map_err(|e| e.to_string())?;
-                set_fd(io, src, null.into());
-            }
+            0 => io.stdin = InputStream::Closed,
+            1 => io.stdout = OutputStream::Closed,
+            2 => io.stderr = OutputStream::Closed,
             n => io.extra.push((n, None)),
         }
         return Ok(());
@@ -130,6 +127,7 @@ pub(super) enum InputStream {
     Pipe(UnixStream),
     /// Shared so `while read` over a here-doc advances one position.
     Bytes(Rc<RefCell<Cursor<Vec<u8>>>>),
+    Closed,
 }
 
 pub(super) enum OutputStream {
@@ -137,6 +135,7 @@ pub(super) enum OutputStream {
     File(File),
     Pipe(UnixStream),
     Capture(Capture),
+    Closed,
 }
 
 impl Clone for InputStream {
@@ -146,6 +145,7 @@ impl Clone for InputStream {
             InputStream::File(f) => InputStream::File(f.try_clone().expect("clone file")),
             InputStream::Pipe(s) => InputStream::Pipe(s.try_clone().expect("clone pipe")),
             InputStream::Bytes(c) => InputStream::Bytes(Rc::clone(c)),
+            InputStream::Closed => InputStream::Closed,
         }
     }
 }
@@ -157,6 +157,7 @@ impl Clone for OutputStream {
             OutputStream::File(f) => OutputStream::File(f.try_clone().expect("clone file")),
             OutputStream::Pipe(s) => OutputStream::Pipe(s.try_clone().expect("clone pipe")),
             OutputStream::Capture(buf) => OutputStream::Capture(buf.clone()),
+            OutputStream::Closed => OutputStream::Closed,
         }
     }
 }
@@ -200,7 +201,7 @@ pub(super) fn stream_stdio(stream: &UnixStream) -> Stdio {
 
 pub(super) fn out_stdio(stream: &OutputStream) -> Stdio {
     match stream {
-        OutputStream::Inherit => Stdio::inherit(),
+        OutputStream::Inherit | OutputStream::Closed => Stdio::inherit(),
         OutputStream::File(f) => Stdio::from(f.try_clone().expect("clone output file")),
         OutputStream::Pipe(s) => stream_stdio(s),
         OutputStream::Capture(_) => Stdio::piped(),

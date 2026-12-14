@@ -2051,6 +2051,7 @@ impl Shell {
                 buf.borrow_mut().extend_from_slice(bytes);
                 Ok(())
             }
+            OutputStream::Closed => Err(io::Error::from_raw_os_error(9)),
         };
         // Rust ignores SIGPIPE and sockets write with MSG_NOSIGNAL, so a
         // closed reader shows up as EPIPE. Die the way a POSIX shell would
@@ -2092,6 +2093,7 @@ impl Shell {
                 let _ = (&*s).write_all(&line);
             }
             OutputStream::Capture(buf) => buf.borrow_mut().extend_from_slice(&line),
+            OutputStream::Closed => {}
         }
     }
 }

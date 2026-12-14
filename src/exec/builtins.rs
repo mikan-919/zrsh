@@ -185,6 +185,23 @@ impl Shell {
         }
         let mut apply_exec_fd = |fd: u8| -> Result<(), String> {
             self.save_fd(fd as i32);
+            // `exec 0<&-` / `exec 1>&-` / `exec 2>&-`: park an O_CLOEXEC
+            // opposite-mode `/dev/null` on 0..=2 so shell builtins get EBADF,
+            // fd 0..=2 stays reserved in-process, and `execve` closes it for children.
+            let closed_std = match fd {
+                0 => matches!(cmd_io.stdin, InputStream::Closed),
+                1 => matches!(cmd_io.stdout, OutputStream::Closed),
+                2 => matches!(cmd_io.stderr, OutputStream::Closed),
+                _ => false,
+            };
+            if closed_std {
+                let null = File::options().read(fd != 0).write(fd == 0).open("/dev/null").map_err(|e| e.to_string())?;
+                if unsafe { dup2(null.as_raw_fd(), fd as i32) } < 0 {
+                    return Err(io::Error::last_os_error().to_string());
+                }
+                unsafe { fcntl(fd as i32, F_SETFD, 1) };
+                return Ok(());
+            }
             // `exec 3>&-` (or `exec 6>&5-`) closes the shell's own fd.
             if fd > 2 && cmd_io.extra.iter().rev().find(|(k, _)| *k == fd).is_some_and(|(_, f)| f.is_none()) {
                 unsafe { close(fd as i32) };
@@ -1496,6 +1513,7 @@ impl Shell {
                 InputStream::File(f) => f.read(&mut chunk),
                 InputStream::Pipe(s) => s.read(&mut chunk),
                 InputStream::Bytes(c) => c.borrow_mut().read(&mut chunk),
+                InputStream::Closed => Err(io::Error::from_raw_os_error(9)),
             };
             match n {
                 Ok(0) => break,
@@ -1587,6 +1605,7 @@ impl Shell {
                 InputStream::File(f) => f.read(&mut byte),
                 InputStream::Pipe(s) => s.read(&mut byte),
                 InputStream::Bytes(c) => c.borrow_mut().read(&mut byte),
+                InputStream::Closed => Err(io::Error::from_raw_os_error(9)),
             };
             match n {
                 Ok(0) => {

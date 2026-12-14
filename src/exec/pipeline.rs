@@ -478,20 +478,31 @@ impl Shell {
             }
         }
         match &io.stdin {
-            InputStream::Inherit => cmd.stdin(Stdio::inherit()),
+            InputStream::Inherit | InputStream::Closed => cmd.stdin(Stdio::inherit()),
             InputStream::File(f) => cmd.stdin(Stdio::from(f.try_clone().map_err(|e| e.to_string())?)),
             InputStream::Pipe(s) => cmd.stdin(stream_stdio(s)),
             InputStream::Bytes(data) => cmd.stdin(Stdio::from(bytes_file(data)?)),
         };
         cmd.stdout(out_stdio(&io.stdout));
         cmd.stderr(out_stdio(&io.stderr));
-        // Install fds above 2 in the child. The source fds are close-on-exec
-        // and stay open in `io` until the command is spawned.
-        let extra: Vec<(i32, i32)> = io
-            .extra
-            .iter()
-            .map(|(n, f)| (*n as i32, f.as_ref().map_or(-1, |f| f.as_raw_fd())))
-            .collect();
+        // Install fds above 2 (and truly close `<&-` / `>&-` on 0..=2) in the
+        // child. The source fds are close-on-exec and stay open in `io` until
+        // the command is spawned.
+        let mut extra: Vec<(i32, i32)> = Vec::new();
+        if matches!(io.stdin, InputStream::Closed) {
+            extra.push((0, -1));
+        }
+        if matches!(io.stdout, OutputStream::Closed) {
+            extra.push((1, -1));
+        }
+        if matches!(io.stderr, OutputStream::Closed) {
+            extra.push((2, -1));
+        }
+        extra.extend(
+            io.extra
+                .iter()
+                .map(|(n, f)| (*n as i32, f.as_ref().map_or(-1, |f| f.as_raw_fd()))),
+        );
         // Job control: join the job's process group (and take the terminal)
         // before exec, and reset ignored signals, which survive exec.
         let pg = self.spawn_pg();

@@ -2,7 +2,10 @@
 name = "zrsh"
 version = "0.1.0"
 edition = "2021"
-description = "POSIX.1-2024 compliant shell (Rust)"
+description = "Zero-dependency POSIX.1-2024 compliant shell in Rust"
+license = "MIT"
+repository = "https://github.com/mikan-919/zrsh"
+readme = "README.md"
 
 [lib]
 name = "zrsh"
