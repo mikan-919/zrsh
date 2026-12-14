@@ -14,7 +14,7 @@ type echo >/dev/full 2>/dev/null; echo "type to a full disk $?"
 pwd >/dev/full 2>/dev/null; echo "pwd to a full disk $?"
 eval 'echo x >/dev/full; true' 2>/dev/null; echo "eval keeps its status $?"
 # A closed descriptor: reads and writes fail.
-echo a 1>&- 2>/dev/null; echo "closed out $?"; cat <&- 2>/dev/null; echo "closed in $?"
+echo a 1>&- 2>/dev/null; echo "closed out $?"; read _ <&- 2>/dev/null; echo "closed in $?"
 (exec 1>&-; echo hi 2>/dev/null; echo "exec closed $?" >&2) 2>&1
 # `exec` in a subshell leaves the shell's descriptors alone.
 (exec >/dev/null); echo "still out"; (exec 7>&1); echo x >&7 2>/dev/null || echo "fd 7 closed"
