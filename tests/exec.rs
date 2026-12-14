@@ -1195,6 +1195,67 @@ set -u
     );
 }
 
+#[test]
+fn captured_fd_swaps_epoch_vars_and_interactive_cnf_handler() {
+    let bin = env!("CARGO_BIN_EXE_zrsh");
+    // 1. `$(ext_cmd 2>&1)` and `$(ext_cmd 3>&1 1>&2 2>&3 3>&-)` (TUI stdout/stderr fd swap).
+    let fd_script = r#"
+a=$(sh -c 'printf "out:"; printf "err" >&2' 2>&1)
+b=$(sh -c 'printf "err_only" >&2' 2>&1 >/dev/null)
+c=$(sh -c 'printf "tui_screen" >&1; printf "selected_cmd" >&2' 3>&1 1>&2 2>&3 3>&-) 2>/dev/null
+printf '<%s><%s><%s>\n' "$a" "$b" "$c"
+case "$EPOCHSECONDS:$EPOCHREALTIME" in
+    [0-9]*:[0-9]*.??????) printf 'epoch=ok\n' ;;
+    *) printf 'epoch=bad:%s:%s\n' "$EPOCHSECONDS" "$EPOCHREALTIME" ;;
+esac
+"#;
+    let out = std::process::Command::new(bin).args(["-c", fd_script]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<out:err><err_only><selected_cmd>\nepoch=ok\n"
+    );
+
+    // 2. `command_not_found_handler`: active in interactive mode (both bare 127 and directory `auto_cd`),
+    //    ignored in non-interactive scripts.
+    let tmp = std::env::temp_dir().join(format!("zrsh-cnf-{}", std::process::id()));
+    let sub = tmp.join("subdir");
+    std::fs::create_dir_all(&sub).unwrap();
+    let cnf_script = format!(
+        "cd '{}'\n\
+         command_not_found_handler() {{\n\
+           if [ \"$#\" -eq 1 ] && [ -d \"$1\" ]; then cd -- \"$1\"; return $?; fi\n\
+           printf 'cnf:%s:%d\\n' \"$1\" \"$#\"\n\
+           return 127\n\
+         }}\n\
+         subdir\n\
+         pwd\n\
+         .. \n\
+         pwd\n\
+         definitely_missing_cmd_xyz a b\n\
+         printf 'st=%d\\n' \"$?\"\n",
+        tmp.display()
+    );
+    let out_i = std::process::Command::new(bin)
+        .env("ENV", "")
+        .env("PS1", "")
+        .args(["-i", "+m", "-c", &cnf_script])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out_i.stdout),
+        format!("{}\n{}\ncnf:definitely_missing_cmd_xyz:3\nst=127\n", sub.display(), tmp.display())
+    );
+    // Non-interactive `-c` does NOT invoke `command_not_found_handler`.
+    let out_ni = std::process::Command::new(bin)
+        .args(["-c", "command_not_found_handler() { echo SHOULD_NOT_RUN; }; definitely_missing_cmd_xyz; printf 'st=%d\\n' \"$?\""])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out_ni.stdout), "st=127\n");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
 
 
 

@@ -517,28 +517,83 @@ fn quote(s: &str) -> String {
 /// changes (checked once per prompt).
 #[derive(Default)]
 pub(crate) struct PathCache {
-    path: String,
+    active_path: String,
+    scanned_path: String,
     stamps: Vec<Option<SystemTime>>,
     names: HashSet<String>,
+    /// Per-prompt memoized single-name lookups so drawing a prompt or typing
+    /// commands never scans `/mnt/c/...` (WSL 9P) until `<Tab>` completion.
+    checked: std::cell::RefCell<crate::exec::HashMap<String, bool>>,
 }
 
 impl PathCache {
+    fn begin_prompt(&mut self, path: &str) {
+        self.checked.borrow_mut().clear();
+        if self.active_path != path {
+            self.active_path.clear();
+            self.active_path.push_str(path);
+        }
+    }
+
+    fn has_executable(&self, name: &str) -> bool {
+        if self.names.contains(name)
+            && (self.active_path.is_empty() || self.scanned_path == self.active_path)
+        {
+            return true;
+        }
+        if self.active_path.is_empty() {
+            return false;
+        }
+        if let Some(&hit) = self.checked.borrow().get(name) {
+            return hit;
+        }
+        let mut hit = false;
+        for d in self.active_path.split(':') {
+            let d = if d.is_empty() { "." } else { d };
+            if is_executable(&Path::new(d).join(name)) {
+                hit = true;
+                break;
+            }
+        }
+        self.checked.borrow_mut().insert(name.to_string(), hit);
+        hit
+    }
+
     fn refresh(&mut self, path: &str) {
         let dirs: Vec<&str> = path.split(':').map(|d| if d.is_empty() { "." } else { d }).collect();
         let stamps: Vec<_> = dirs.iter().map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok()).collect();
-        if path == self.path && stamps == self.stamps {
+        if path == self.scanned_path && stamps == self.stamps {
             return;
         }
         self.names.clear();
+        let mut seen_dirs = HashSet::default();
         for d in dirs {
+            if !seen_dirs.insert(d) {
+                continue;
+            }
+            let is_wsl_drvfs = d.as_bytes().starts_with(b"/mnt/")
+                && d.as_bytes().get(5).is_some_and(|b| b.is_ascii_lowercase())
+                && d.as_bytes().get(6) == Some(&b'/');
             for entry in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_dir() {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !self.names.contains(&name) && is_executable(&entry.path()) {
+                if self.names.contains(&name) {
+                    continue;
+                }
+                if is_wsl_drvfs {
+                    if ft.is_file() || ft.is_symlink() {
+                        self.names.insert(name);
+                    }
+                } else if is_executable(&entry.path()) {
                     self.names.insert(name);
                 }
             }
         }
-        self.path = path.to_string();
+        self.scanned_path = path.to_string();
+        self.active_path = path.to_string();
         self.stamps = stamps;
     }
 }
@@ -562,9 +617,14 @@ fn resolves(shell: &Shell, paths: &PathCache, name: &str) -> bool {
         }
     }
     if name.contains('/') {
-        return is_executable(Path::new(name));
+        return is_executable(Path::new(name))
+            || (shell.functions.contains_key("command_not_found_handler") && Path::new(name).is_dir());
     }
-    is_builtin(name) || shell.functions.contains_key(name) || shell.aliases.contains_key(name) || paths.names.contains(name)
+    is_builtin(name)
+        || shell.functions.contains_key(name)
+        || shell.aliases.contains_key(name)
+        || paths.has_executable(name)
+        || (shell.functions.contains_key("command_not_found_handler") && (name == "-" || Path::new(name).is_dir()))
 }
 
 const OPTION_NAMES: &[&str] = &[
@@ -1632,6 +1692,8 @@ pub struct Editor {
     vi_rec: Option<(Option<usize>, Vec<Key>)>,
     /// vi: the last `/` or `?` pattern, and whether it searched older lines.
     vi_search: Option<(String, bool)>,
+    /// Line stashed via `PUSH_INPUT=1` (`push-input`), popped on next `PS1`.
+    pushed_input: Option<String>,
 }
 
 /// What `Editor::read_line` read.
@@ -1673,6 +1735,7 @@ impl Editor {
             vi_dot: None,
             vi_rec: None,
             vi_search: None,
+            pushed_input: None,
         }
     }
 
@@ -1729,7 +1792,7 @@ impl Editor {
     /// `shell` is mutable only for `set -b` job reports while reading.
     pub fn read_line(&mut self, shell: &mut Shell, prompt: &str) -> Read {
         self.open_history(shell, true);
-        self.paths.refresh(&shell.var("PATH").unwrap_or_default());
+        self.paths.begin_prompt(&shell.var("PATH").unwrap_or_default());
         self.color = shell.var("NO_COLOR").is_none_or(|v| v.is_empty());
         self.cols = term_cols();
         self.vi = shell.opts.vi;
@@ -2060,10 +2123,15 @@ impl Editor {
     }
 
     fn edit(&mut self, shell: &mut Shell, ps: &str) -> Read {
-        let mut buf: Vec<char> = Vec::new();
-        let mut pos = 0;
+        let mut buf: Vec<char> = if shell.at_ps1 {
+            self.pushed_input.take().map(|s| s.chars().collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut pos = buf.len();
         let mut hidx = self.history.len();
         let mut scratch: Vec<char> = Vec::new();
+        let mut hist_prefix: Option<String> = None;
         let mut search: Option<Search> = None;
         let mut tabbed = false;
         let mut ctrl_x = false;
@@ -2185,6 +2253,9 @@ impl Editor {
                     self.refresh_ghost(shell, &prompt, &buf, pos, &ghost);
                     continue;
                 }
+            }
+            if !matches!(key, Key::Up | Key::Down) {
+                hist_prefix = None;
             }
             let is_tab_key = matches!(key, Key::Tab | Key::BackTab);
             if !is_tab_key {
@@ -2388,7 +2459,51 @@ impl Editor {
                     out("\x1b[H\x1b[2J");
                     self.cursor_row = 0;
                 }
-                Key::Up | Key::Ctrl(0x10) => {
+                Key::Up => {
+                    let line_start = buf[..pos].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+                    if line_start > 0 && hist_prefix.is_none() {
+                        let col = pos - line_start;
+                        let prev_end = line_start - 1;
+                        let prev_start = buf[..prev_end].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+                        pos = (prev_start + col).min(prev_end);
+                    } else {
+                        if hist_prefix.is_none() {
+                            if hidx == self.history.len() {
+                                scratch = buf.clone();
+                            }
+                            hist_prefix = Some(buf[..pos].iter().collect());
+                        }
+                        let pfx = hist_prefix.as_deref().unwrap_or("");
+                        if let Some(found) = (0..hidx).rev().find(|&i| self.history[i].starts_with(pfx)) {
+                            hidx = found;
+                            buf = self.history[hidx].chars().collect();
+                            pos = buf.len();
+                        }
+                    }
+                }
+                Key::Down => {
+                    let line_end = buf[pos..].iter().position(|&c| c == '\n').map_or(buf.len(), |i| pos + i);
+                    if line_end < buf.len() && hist_prefix.is_none() {
+                        let line_start = buf[..pos].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+                        let col = pos - line_start;
+                        let next_start = line_end + 1;
+                        let next_end = buf[next_start..].iter().position(|&c| c == '\n').map_or(buf.len(), |i| next_start + i);
+                        pos = (next_start + col).min(next_end);
+                    } else if hidx < self.history.len() {
+                        let pfx = hist_prefix.as_deref().unwrap_or("");
+                        if let Some(found) = (hidx + 1..self.history.len()).find(|&i| self.history[i].starts_with(pfx)) {
+                            hidx = found;
+                            buf = self.history[hidx].chars().collect();
+                            pos = buf.len();
+                        } else {
+                            hidx = self.history.len();
+                            buf = scratch.clone();
+                            pos = buf.len();
+                            hist_prefix = None;
+                        }
+                    }
+                }
+                Key::Ctrl(0x10) => {
                     if hidx > 0 {
                         if hidx == self.history.len() {
                             scratch = buf.clone();
@@ -2398,7 +2513,7 @@ impl Editor {
                         pos = buf.len();
                     }
                 }
-                Key::Down | Key::Ctrl(0x0e) => {
+                Key::Ctrl(0x0e) => {
                     if hidx < self.history.len() {
                         hidx += 1;
                         buf = if hidx == self.history.len() { scratch.clone() } else { self.history[hidx].chars().collect() };
@@ -2472,6 +2587,7 @@ impl Editor {
                     };
                     if !cycled {
                         menu = None;
+                        self.paths.refresh(&shell.var("PATH").unwrap_or_default());
                         let (start, cands) = complete(shell, &self.paths, &buf, pos);
                         let typed: String = buf[start..pos].iter().collect();
                         let insert = match cands.len() {
@@ -2527,18 +2643,31 @@ impl Editor {
         undo: &mut Vec<(Vec<char>, usize)>,
         prev_state: (Vec<char>, usize),
     ) -> Option<Read> {
+        let last_hist = self.history.last().cloned().unwrap_or_default();
         self.raw_off();
-        let outcome = shell.run_widget(func, buf, *pos);
+        let outcome = shell.run_widget(func, buf, *pos, &last_hist);
         self.raw_on();
         self.cols = term_cols();
         if let Some(w) = outcome {
-            if w.forked && !cfg!(test) {
+            if w.clear_screen {
+                out("\x1b[H\x1b[2J");
+                self.cursor_row = 0;
+                self.drawn_end_row = 0;
+            } else if w.forked && !cfg!(test) {
                 self.cursor_row = 0;
                 self.drawn_end_row = 0;
                 out(&format!("\x1b[7m%\x1b[0m{}\r\x1b[K", " ".repeat(self.cols.saturating_sub(1))));
             }
-            *buf = w.buf;
-            *pos = w.pos;
+            if w.push_input {
+                if !w.buf.is_empty() {
+                    self.pushed_input = Some(w.buf.iter().collect());
+                }
+                buf.clear();
+                *pos = 0;
+            } else {
+                *buf = w.buf;
+                *pos = w.pos;
+            }
             if *buf != prev_state.0 {
                 if undo.len() >= 128 {
                     undo.remove(0);
@@ -3861,5 +3990,25 @@ mod tests {
             run_emacs(&mut shell, "abc\x02\x18\x07"),
             Read::Line("echo abc:2\n".into())
         );
+        // Up/Down prefix history search (`up-line-or-beginning-search`), multi-line cursor motion,
+        // and `PUSH_INPUT=1` (`fancy-ctrl-z` buffer stash & pop on next `PS1`).
+        let mut ed = Editor::new();
+        ed.history = vec!["git diff".into(), "cargo test".into(), "git status".into()];
+        shell.at_ps1 = true;
+        ed.pending.extend("git \x1b[A\x1b[A\r".bytes());
+        assert_eq!(ed.edit(&mut shell, ""), Read::Line("git diff\n".into()));
+        // Multi-line buffer: Up moves to line 0, inserts X, Enter submits.
+        ed.pending.extend("\x1b[200~ab\ncd\x1b[201~\x1b[AX\r".bytes());
+        assert_eq!(ed.edit(&mut shell, ""), Read::Line("abX\ncd\n".into()));
+        // `PUSH_INPUT=1`: stashes `cargo check`, runs `fg`, then restores `cargo check` on next PS1.
+        shell.run_script(
+            "_fcz() { if [ -z \"$BUFFER\" ]; then BUFFER=fg; ACCEPT=1; else PUSH_INPUT=1; CLEAR_SCREEN=1; fi; }\n\
+             bindkey '^Z' _fcz\n",
+            &[],
+        );
+        ed.pending.extend("cargo check\x1a\x1a".bytes());
+        assert_eq!(ed.edit(&mut shell, ""), Read::Line("fg\n".into()));
+        ed.pending.extend(" --release\r".bytes());
+        assert_eq!(ed.edit(&mut shell, ""), Read::Line("cargo check --release\n".into()));
     }
 }

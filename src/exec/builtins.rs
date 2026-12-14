@@ -156,9 +156,9 @@ impl Shell {
             // runs cmd (with the redirections, already in `cmd_io`) and ends
             // the subshell with its status instead of replacing the shell.
             let status = match self.spawn_external(args, assignments, cmd_io, false) {
-                Ok(mut child) => {
-                    if let (OutputStream::Capture(buf), Some(mut out)) = (&cmd_io.stdout, child.stdout.take()) {
-                        let _ = out.read_to_end(&mut buf.borrow_mut());
+                Ok((child, cap)) => {
+                    if let Some((mut reader, buf)) = cap {
+                        let _ = reader.read_to_end(&mut buf.borrow_mut());
                     }
                     self.wait_fg(&[Stage::Pid(child.id() as i32)], None, String::new)[0]
                 }
@@ -173,7 +173,7 @@ impl Shell {
         }
         if !args.is_empty() {
             let err = match self.external_command(args, assignments, cmd_io, false) {
-                Ok(mut command) => command.exec(),
+                Ok((mut command, _)) => command.exec(),
                 Err(e) => io::Error::new(io::ErrorKind::NotFound, e),
             };
             self.error(&format!("exec: {}: {}", args[0], err), cmd_io);
@@ -859,10 +859,15 @@ impl Shell {
             i += 1;
         }
         let operands = &args[i..];
-        let (base, hist) = {
-            let ed = ed.borrow();
-            let (base, entries) = ed.history();
-            (base, entries[..entries.len().saturating_sub(1)].to_vec())
+        let (base, hist) = match ed.try_borrow() {
+            Ok(ed) => {
+                let (base, entries) = ed.history();
+                (base, entries[..entries.len().saturating_sub(1)].to_vec())
+            }
+            Err(_) => {
+                self.error("fc: unavailable while line editor is active", io);
+                return Flow::normal(1);
+            }
         };
         // `fc -e -` is the historical spelling of `fc -s`.
         if rerun || editor.as_deref() == Some("-") {
@@ -1874,8 +1879,8 @@ impl Shell {
     }
 
     /// Execute a `bindkey` widget function in the live shell with local
-    /// `BUFFER`, `CURSOR`, and `ACCEPT` bindings while preserving `$?` and `"$@"`.
-    pub(crate) fn run_widget(&mut self, func_name: &str, buf: &[char], pos: usize) -> Option<WidgetOutcome> {
+    /// `BUFFER`, `CURSOR`, `LASTHIST`, and `ACCEPT` bindings while preserving `$?` and `"$@"`.
+    pub(crate) fn run_widget(&mut self, func_name: &str, buf: &[char], pos: usize, last_hist: &str) -> Option<WidgetOutcome> {
         let body = self.functions.get(func_name)?.clone();
         let saved_status = self.status;
         let saved_xtrace = self.opts.xtrace;
@@ -1896,8 +1901,14 @@ impl Shell {
         self.set_var("BUFFER", old_buf.clone());
         self.make_local("CURSOR");
         self.set_var("CURSOR", old_cur.clone());
+        self.make_local("LASTHIST");
+        self.set_var("LASTHIST", last_hist);
         self.make_local("ACCEPT");
         self.set_var("ACCEPT", "0");
+        self.make_local("PUSH_INPUT");
+        self.set_var("PUSH_INPUT", "0");
+        self.make_local("CLEAR_SCREEN");
+        self.set_var("CLEAR_SCREEN", "0");
 
         let mut ctx = ExecCtx { suppress_errexit: true, in_function: true };
         let _ = self.exec_list(&body, &Io::default(), &mut ctx);
@@ -1905,6 +1916,8 @@ impl Shell {
         let new_buf_str = self.var("BUFFER").unwrap_or_default();
         let new_cur_str = self.var("CURSOR").unwrap_or_default();
         let accept = self.var("ACCEPT").as_deref() == Some("1");
+        let push_input = self.var("PUSH_INPUT").as_deref() == Some("1");
+        let clear_screen = self.var("CLEAR_SCREEN").as_deref() == Some("1");
         self.pop_locals();
 
         self.positional = saved_positional;
@@ -1927,6 +1940,8 @@ impl Shell {
             buf: new_buf,
             pos: new_pos,
             accept,
+            push_input,
+            clear_screen,
             forked: self.profile.forks > forks_before,
         })
     }
@@ -1936,6 +1951,8 @@ pub(crate) struct WidgetOutcome {
     pub buf: Vec<char>,
     pub pos: usize,
     pub accept: bool,
+    pub push_input: bool,
+    pub clear_screen: bool,
     pub forked: bool,
 }
 

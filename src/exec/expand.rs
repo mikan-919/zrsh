@@ -197,7 +197,7 @@ impl Shell {
             QuoteKind::Unquoted => (raw, false),
             _ => ("", false),
         };
-        if let Some(name) = inner.strip_prefix('$').filter(|n| *n != "LINENO" && valid_name(n)) {
+        if let Some(name) = inner.strip_prefix('$').filter(|n| !matches!(*n, "LINENO" | "EPOCHSECONDS" | "EPOCHREALTIME") && valid_name(n)) {
             if !self.is_array(name) {
                 if let Some(v) = self.var_str(name) {
                     if dq {
@@ -266,7 +266,7 @@ impl Shell {
             QuoteKind::Unquoted => val,
             QuoteKind::Single => return None,
         };
-        if let Some(name) = inner.strip_prefix('$').filter(|n| *n != "LINENO" && valid_name(n)) {
+        if let Some(name) = inner.strip_prefix('$').filter(|n| !matches!(*n, "LINENO" | "EPOCHSECONDS" | "EPOCHREALTIME") && valid_name(n)) {
             if !self.is_array(name) {
                 let mut stack = [0u8; 64];
                 let len = match self.var_str(name) {

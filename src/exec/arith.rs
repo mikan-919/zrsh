@@ -253,7 +253,7 @@ impl<'a> Arith<'a, '_> {
             if let Some(n) = parse_arith_number(t) {
                 return Ok(n);
             }
-        } else if name != "LINENO" {
+        } else if !matches!(name, "LINENO" | "EPOCHSECONDS" | "EPOCHREALTIME") {
             return if self.shell.opts.nounset { Err(format!("{}: unbound variable", name)) } else { Ok(0) };
         }
         let Some(v) = self.shell.var(name) else {

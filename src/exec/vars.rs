@@ -194,13 +194,29 @@ impl Shell {
         if let Some(s) = self.var_str(name) {
             return Some(s.to_owned());
         }
-        // `$LINENO` is computed unless the script assigned it (or shadowed it).
-        if name == "LINENO" {
-            let shadowed = (!self.locals.is_empty() && self.innermost_local_frame("LINENO").is_some())
-                || (!self.arrays.is_empty() && self.arrays.contains_key("LINENO"))
-                || (!self.assocs.is_empty() && self.assocs.contains_key("LINENO"));
+        // `$LINENO`, `$EPOCHSECONDS`, and `$EPOCHREALTIME` are computed unless
+        // the script assigned (or shadowed) them.
+        if matches!(name, "LINENO" | "EPOCHSECONDS" | "EPOCHREALTIME") {
+            let shadowed = (!self.locals.is_empty() && self.innermost_local_frame(name).is_some())
+                || (!self.arrays.is_empty() && self.arrays.contains_key(name))
+                || (!self.assocs.is_empty() && self.assocs.contains_key(name));
             if !shadowed {
-                return Some(self.lineno.to_string());
+                return match name {
+                    "LINENO" => Some(self.lineno.to_string()),
+                    "EPOCHSECONDS" => {
+                        let d = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        Some(d.as_secs().to_string())
+                    }
+                    "EPOCHREALTIME" => {
+                        let d = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        Some(format!("{}.{:06}", d.as_secs(), d.subsec_micros()))
+                    }
+                    _ => None,
+                };
             }
         }
         None

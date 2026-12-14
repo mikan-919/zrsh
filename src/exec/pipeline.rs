@@ -1,5 +1,8 @@
 use super::*;
 
+pub(super) type ChildCapture = Option<(io::PipeReader, Capture)>;
+type CmdCapture = Option<(io::PipeReader, Capture, OwnedFd)>;
+
 /// A new process's place in job control (see `spawn_pg`).
 #[derive(Clone, Copy)]
 pub(super) enum Pg {
@@ -91,6 +94,7 @@ impl Shell {
         }
         let mut running: Vec<Stage> = Vec::with_capacity(n);
         let mut next_stdin = io.stdin.clone();
+        let mut pending_caps: Vec<(io::PipeReader, Capture)> = Vec::new();
         for (i, stage) in stages.iter().enumerate() {
             let stdin = std::mem::replace(&mut next_stdin, InputStream::Inherit);
             let last = i + 1 == n;
@@ -102,19 +106,26 @@ impl Shell {
                 let flow = match stage {
                     Stmt::Simple(cmd) => {
                         let prepared = self.prepare_simple(cmd, &stage_io, ctx);
-                        if let Some(mut child) = prepared.child {
-                            // Inside $(...) the last stage writes to a pipe that must be
-                            // drained into the capture buffer.
-                            if let (OutputStream::Capture(buf), Some(mut out)) = (&io.stdout, child.stdout.take()) {
-                                let _ = out.read_to_end(&mut buf.borrow_mut());
+                        if let Some((child, cap)) = prepared.child {
+                            for (mut r, b) in pending_caps.drain(..) {
+                                let _ = r.read_to_end(&mut b.borrow_mut());
+                            }
+                            if let Some((mut r, b)) = cap {
+                                let _ = r.read_to_end(&mut b.borrow_mut());
                             }
                             running.push(Stage::Pid(child.id() as i32));
                         } else {
+                            for (mut r, b) in pending_caps.drain(..) {
+                                let _ = r.read_to_end(&mut b.borrow_mut());
+                            }
                             running.push(Stage::Done(prepared.flow.status));
                         }
                         prepared.flow
                     }
                     _ => {
+                        for (mut r, b) in pending_caps.drain(..) {
+                            let _ = r.read_to_end(&mut b.borrow_mut());
+                        }
                         let flow = self.exec_stmt(stage, &stage_io, ctx);
                         running.push(Stage::Done(self.status));
                         flow
@@ -153,7 +164,12 @@ impl Shell {
                 (StageKind::Spawn, Stmt::Simple(cmd)) => {
                     let prepared = self.prepare_simple(cmd, &stage_io, ctx);
                     running.push(match prepared.child {
-                        Some(child) => Stage::Pid(child.id() as i32),
+                        Some((child, cap)) => {
+                            if let Some(c) = cap {
+                                pending_caps.push(c);
+                            }
+                            Stage::Pid(child.id() as i32)
+                        }
                         None => Stage::Done(prepared.flow.status),
                     });
                 }
@@ -381,20 +397,30 @@ impl Shell {
         assignments: &[(String, String)],
         io: &Io,
         default_path: bool,
-    ) -> Result<Child, (String, i32)> {
-        let mut cmd = self.external_command(words, assignments, io, default_path).map_err(|e| (format!("{}: {}", words[0], e), 127))?;
+    ) -> Result<(Child, ChildCapture), (String, i32)> {
+        let (mut cmd, mut cap) = self.external_command(words, assignments, io, default_path).map_err(|e| (format!("{}: {}", words[0], e), 127))?;
+        let prog_name = from_os(cmd.get_program());
         let spawned = match cmd.spawn() {
             // POSIX: an executable without a `#!` line (ENOEXEC) is run as a
             // shell script by a new shell.
             Err(e) if e.raw_os_error() == Some(ENOEXEC) => {
+                drop(cmd);
+                drop(cap);
                 let exe = std::env::current_exe().map_err(|e| (e.to_string(), 126))?;
-                let path = from_os(cmd.get_program());
-                let mut script = vec![from_os(exe.as_os_str()), path];
+                let mut script = vec![from_os(exe.as_os_str()), prog_name.clone()];
                 script.extend_from_slice(&words[1..]);
-                self.external_command(&script, assignments, io, false).map_err(|e| (e, 126))?.spawn()
+                let (mut fallback_cmd, fallback_cap) = self.external_command(&script, assignments, io, false).map_err(|e| (e, 126))?;
+                cap = fallback_cap;
+                let res = fallback_cmd.spawn();
+                drop(fallback_cmd);
+                res
             }
-            other => other,
+            other => {
+                drop(cmd);
+                other
+            }
         };
+        let reader_cap = cap.take().map(|(r, b, _guard)| (r, b));
         // POSIX: 127 when the command is not found, 126 when it cannot run.
         let child = spawned.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename => (format!("{}: not found", words[0]), 127),
@@ -405,9 +431,9 @@ impl Shell {
         self.profile.forks += 1;
         if !words[0].contains('/') && !default_path && !assignments.iter().any(|(k, _)| k == "PATH") {
             self.hash_table_for_path();
-            self.hashed.insert(words[0].clone(), from_os(cmd.get_program()));
+            self.hashed.insert(words[0].clone(), prog_name);
         }
-        Ok(child)
+        Ok((child, reader_cap))
     }
 
 
@@ -434,7 +460,7 @@ impl Shell {
         assignments: &[(String, String)],
         io: &Io,
         default_path: bool,
-    ) -> Result<Command, String> {
+    ) -> Result<(Command, CmdCapture), String> {
         // `command -p`: resolve explicitly against the fixed POSIX PATH so a
         // broken or hostile PATH in the parent cannot affect lookup.
         // PATH lookup is done here so directories and non-executables on
@@ -468,9 +494,10 @@ impl Shell {
                 }
                 if let Some(v) = self.var_str(k) {
                     cmd.env(&*os(k), &*os(v));
-                } else if k == "LINENO" {
-                    let ln = self.lineno.to_string();
-                    cmd.env("LINENO", &ln);
+                } else if matches!(k.as_str(), "LINENO" | "EPOCHSECONDS" | "EPOCHREALTIME") {
+                    if let Some(val) = self.var(k) {
+                        cmd.env(&*os(k), &*os(&val));
+                    }
                 }
             }
             for (k, v) in assignments {
@@ -483,11 +510,44 @@ impl Shell {
             InputStream::Pipe(s) => cmd.stdin(stream_stdio(s)),
             InputStream::Bytes(data) => cmd.stdin(Stdio::from(bytes_file(data)?)),
         };
-        cmd.stdout(out_stdio(&io.stdout));
-        cmd.stderr(out_stdio(&io.stderr));
+        let active_capture = match (&io.stdout, &io.stderr) {
+            (OutputStream::Capture(c), _) | (_, OutputStream::Capture(c)) => Some(c.clone()),
+            _ => io.extra.iter().rev().find_map(|&(n, _)| {
+                let latest = io.extra.iter().rev().find(|(k, _)| *k == n)?.1.as_ref()?;
+                match latest {
+                    ExtraFd::Capture(c) => Some(c.clone()),
+                    ExtraFd::Fd(_) => None,
+                }
+            }),
+        };
+        let mut shared_cap: Option<(io::PipeReader, Capture, OwnedFd)> = None;
+        if let Some(cap_buf) = active_capture {
+            let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
+            let writer_fd: OwnedFd = writer.into();
+            let high_writer = if writer_fd.as_raw_fd() < 10 {
+                dup_raw_fd(writer_fd.as_raw_fd()).unwrap_or(writer_fd)
+            } else {
+                writer_fd
+            };
+            if matches!(io.stdout, OutputStream::Capture(_)) {
+                cmd.stdout(Stdio::from(high_writer.try_clone().map_err(|e| e.to_string())?));
+            } else {
+                cmd.stdout(out_stdio(&io.stdout));
+            }
+            if matches!(io.stderr, OutputStream::Capture(_)) {
+                cmd.stderr(Stdio::from(high_writer.try_clone().map_err(|e| e.to_string())?));
+            } else {
+                cmd.stderr(out_stdio(&io.stderr));
+            }
+            shared_cap = Some((reader, cap_buf, high_writer));
+        } else {
+            cmd.stdout(out_stdio(&io.stdout));
+            cmd.stderr(out_stdio(&io.stderr));
+        }
         // Install fds above 2 (and truly close `<&-` / `>&-` on 0..=2) in the
         // child. The source fds are close-on-exec and stay open in `io` until
         // the command is spawned.
+        let cap_raw_fd = shared_cap.as_ref().map_or(-1, |c| c.2.as_raw_fd());
         let mut extra: Vec<(i32, i32)> = Vec::new();
         if matches!(io.stdin, InputStream::Closed) {
             extra.push((0, -1));
@@ -501,7 +561,14 @@ impl Shell {
         extra.extend(
             io.extra
                 .iter()
-                .map(|(n, f)| (*n as i32, f.as_ref().map_or(-1, |f| f.as_raw_fd()))),
+                .map(|(n, f)| {
+                    let src = match f {
+                        None => -1,
+                        Some(ExtraFd::Fd(fd)) => fd.as_raw_fd(),
+                        Some(ExtraFd::Capture(_)) => cap_raw_fd,
+                    };
+                    (*n as i32, src)
+                }),
         );
         // Job control: join the job's process group (and take the terminal)
         // before exec, and reset ignored signals, which survive exec.
@@ -544,7 +611,7 @@ impl Shell {
                 });
             }
         }
-        Ok(cmd)
+        Ok((cmd, shared_cap))
     }
 
 }

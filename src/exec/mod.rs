@@ -269,6 +269,10 @@ pub struct Shell {
     pub profile: Profile,
     /// Line editor, when an interactive shell reads from a terminal.
     editor: Option<Rc<RefCell<crate::editor::Editor>>>,
+    /// Reentrancy guard for interactive `command_not_found_handler`.
+    in_cnf: bool,
+    /// True while reading the primary `PS1` line (false on `PS2` continuations).
+    pub(crate) at_ps1: bool,
 }
 
 impl Default for Shell {
@@ -334,6 +338,8 @@ impl Default for Shell {
             opts: Options::default(),
             profile: Profile::default(),
             editor: None,
+            in_cnf: false,
+            at_ps1: false,
         }
     }
 }
@@ -402,7 +408,7 @@ struct ExecCtx {
 
 struct Prepared {
     flow: Flow,
-    child: Option<Child>,
+    child: Option<(Child, pipeline::ChildCapture)>,
 }
 
 impl Prepared {
@@ -500,12 +506,16 @@ impl Shell {
             let prompt = match (interactive, buf.is_empty()) {
                 (false, _) => None,
                 (true, true) => {
+                    self.at_ps1 = true;
                     self.notify_jobs();
                     self.check_mail();
                     self.run_hook("precmd", &[], &io);
                     Some(self.prompt("PS1"))
                 }
-                (true, false) => Some(self.prompt("PS2")),
+                (true, false) => {
+                    self.at_ps1 = false;
+                    Some(self.prompt("PS2"))
+                }
             };
             let line = self.read_line(prompt.as_deref());
             if interactive && INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1173,7 +1183,7 @@ impl Shell {
                 let id = self.next_job_id();
                 self.jobs.push(Job { id, procs, pgid, cmd: job_text(inner), pipefail: self.opts.pipefail, changed: false });
                 self.last_bg_pid = Some(last);
-                if self.opts.interactive && self.job_control() {
+                if self.opts.interactive && self.job_control() && self.subshell_undo.is_none() {
                     eprintln!("[{}] {}", id, last); // POSIX 2.9.3.1
                 }
                 self.status = 0;
@@ -1262,8 +1272,8 @@ impl Shell {
         let prepared = self.prepare_simple(cmd, io, ctx);
         let pg = if job { self.job_pg.take() } else { None };
         let mut flow = prepared.flow;
-        if let Some(mut child) = prepared.child {
-            if let (OutputStream::Capture(buf), Some(mut out)) = (&io.stdout, child.stdout.take()) {
+        if let Some((child, cap)) = prepared.child {
+            if let Some((mut out, buf)) = cap {
                 let _ = out.read_to_end(&mut buf.borrow_mut());
             }
             let status = self.wait_fg(&[Stage::Pid(child.id() as i32)], pg, || job_text(&Stmt::Simple(cmd.clone())));
@@ -1605,13 +1615,57 @@ impl Shell {
             let flow = self.builtin_with(name, args, assignments, keep, cmd_io);
             return Prepared { flow, child: None };
         }
+        let has_cnf = self.opts.interactive && !self.in_cnf && self.functions.contains_key("command_not_found_handler");
+        if has_cnf && std::fs::metadata(&*os(name)).is_ok_and(|m| m.is_dir()) {
+            return self.invoke_cnf_handler(words, &assignments, cmd_io, ctx);
+        }
         match self.spawn_external(words, &assignments, cmd_io, false) {
             Ok(child) => Prepared { flow: Flow::normal(self.status), child: Some(child) },
+            Err((_e, 127)) if has_cnf && !name.contains('/') => {
+                self.invoke_cnf_handler(words, &assignments, cmd_io, ctx)
+            }
             Err((e, status)) => {
                 self.error(&e, cmd_io);
                 Prepared::normal(status)
             }
         }
+    }
+
+    fn invoke_cnf_handler(
+        &mut self,
+        words: &[String],
+        assignments: &[(String, String)],
+        cmd_io: &Io,
+        ctx: &mut ExecCtx,
+    ) -> Prepared {
+        let Some(body) = self.functions.get("command_not_found_handler").cloned() else {
+            return Prepared::normal(127);
+        };
+        let saved_positional = std::mem::replace(&mut self.positional, words.to_vec());
+        if !assignments.is_empty() {
+            self.push_local_frame();
+            for (k, v) in assignments {
+                self.make_local(k);
+                self.set_var(k, v.clone());
+                self.mark_exported(k.clone());
+            }
+        }
+        self.push_local_frame();
+        let saved_in_fn = ctx.in_function;
+        let saved_cnf = self.in_cnf;
+        ctx.in_function = true;
+        self.in_cnf = true;
+        let flow = self.exec_list(&body, cmd_io, ctx);
+        self.in_cnf = saved_cnf;
+        ctx.in_function = saved_in_fn;
+        self.pop_locals();
+        if !assignments.is_empty() {
+            self.pop_locals();
+        }
+        self.positional = saved_positional;
+        self.status = flow.status;
+        let flow = if flow.kind == FlowKind::Return { Flow::normal(flow.status) } else { flow };
+        Prepared { flow, child: None }
     }
 
 
@@ -1821,7 +1875,7 @@ impl Shell {
                         (raw, false)
                     };
                     let name = inner_s.strip_prefix('$')?;
-                    if name == "LINENO" || !valid_name(name) || self.is_array(name) {
+                    if matches!(name, "LINENO" | "EPOCHSECONDS" | "EPOCHREALTIME") || !valid_name(name) || self.is_array(name) {
                         return None;
                     }
                     match self.var_str(name) {

@@ -14,6 +14,12 @@ pub(super) enum Undo {
 }
 
 
+#[derive(Clone)]
+pub(super) enum ExtraFd {
+    Fd(Rc<OwnedFd>),
+    Capture(Capture),
+}
+
 /// Point shell fd `fd` of `io` at `file`. 0–2 replace the standard streams;
 /// higher fds are recorded and installed in external children.
 pub(super) fn set_fd(io: &mut Io, fd: u8, file: OwnedFd) {
@@ -24,7 +30,25 @@ pub(super) fn set_fd(io: &mut Io, fd: u8, file: OwnedFd) {
         0 => io.stdin = InputStream::File(file.into()),
         1 => io.stdout = OutputStream::File(file.into()),
         2 => io.stderr = OutputStream::File(file.into()),
-        n => io.extra.push((n, Some(Rc::new(file)))),
+        n => io.extra.push((n, Some(ExtraFd::Fd(Rc::new(file))))),
+    }
+}
+
+pub(super) fn capture_of(io: &Io, n: u8) -> Option<Capture> {
+    match n {
+        0 => None,
+        1 => match &io.stdout {
+            OutputStream::Capture(c) => Some(c.clone()),
+            _ => None,
+        },
+        2 => match &io.stderr {
+            OutputStream::Capture(c) => Some(c.clone()),
+            _ => None,
+        },
+        _ => match io.extra.iter().rev().find(|(k, _)| *k == n) {
+            Some((_, Some(ExtraFd::Capture(c)))) => Some(c.clone()),
+            _ => None,
+        },
     }
 }
 
@@ -46,7 +70,8 @@ pub(super) fn fd_of(io: &Io, n: u8) -> Result<OwnedFd, String> {
             OutputStream::Closed => return Err(format!("bad file descriptor {}", n)),
         },
         _ => match io.extra.iter().rev().find(|(k, _)| *k == n) {
-            Some((_, Some(f))) => f.try_clone(),
+            Some((_, Some(ExtraFd::Fd(f)))) => f.try_clone(),
+            Some((_, Some(ExtraFd::Capture(_)))) => return Err(format!("fd {} is captured and cannot be duplicated", n)),
             Some((_, None)) => return Err(format!("bad file descriptor {}", n)),
             None => return dup_raw(n),
         },
@@ -85,10 +110,19 @@ pub(super) fn dup_fd(src: u8, target: &str, io: &mut Io) -> Result<(), String> {
         }
     }
     let target: u8 = target.parse().map_err(|_| format!("bad fd number '{}'", target))?;
+    if src == target {
+        return Ok(());
+    }
+    if let Some(cap) = capture_of(io, target) {
+        match src {
+            0 => return Err(format!("fd {} is captured and cannot be duplicated to stdin", target)),
+            1 => io.stdout = OutputStream::Capture(cap),
+            2 => io.stderr = OutputStream::Capture(cap),
+            n => io.extra.push((n, Some(ExtraFd::Capture(cap)))),
+        }
+        return Ok(());
+    }
     match (src, target) {
-        _ if src == target => {}
-        // Moving between 1 and 2 keeps in-process streams such as captures.
-        // `Inherit` names the slot's own fd, so it becomes an explicit dup.
         (1, 2) => io.stdout = match &io.stderr {
             OutputStream::Inherit => OutputStream::File(dup_raw(2)?.into()),
             s => s.clone(),
@@ -168,7 +202,7 @@ pub(super) struct Io {
     pub(super) stdout: OutputStream,
     pub(super) stderr: OutputStream,
     /// Redirected fds above 2, latest last; `None` means closed (`3>&-`).
-    pub(super) extra: Vec<(u8, Option<Rc<OwnedFd>>)>,
+    pub(super) extra: Vec<(u8, Option<ExtraFd>)>,
 }
 
 impl Default for Io {
