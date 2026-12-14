@@ -4,8 +4,20 @@ version = "0.1.0"
 edition = "2021"
 description = "Zero-dependency POSIX.1-2024 compliant shell in Rust"
 license = "MIT"
+homepage = "https://github.com/mikan-919/zrsh"
 repository = "https://github.com/mikan-919/zrsh"
 readme = "README.md"
+keywords = ["shell", "posix", "cli", "unix", "terminal"]
+categories = ["command-line-utilities"]
+exclude = [
+    ".github/",
+    "benches/",
+    "tests/",
+    "flake.nix",
+    "flake.lock",
+    "examples/oils_spec.rs",
+    "examples/bench_parse.rs",
+]
 
 [lib]
 name = "zrsh"

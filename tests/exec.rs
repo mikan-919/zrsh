@@ -1102,7 +1102,7 @@ bindkey
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "~/d1 ~\n~/d2 ~/d1 ~\n~/d1 ~/d2 ~\n~/d2 ~\n~\ncomplete cargo _complete_cargo\ncomplete git _complete_git\nbindkey '^T' _fzf_insert_file\nbindkey '^[s' _toggle_sudo\ncomplete -D _complete_cargo\ncomplete cargo _complete_cargo\nbindkey '^T' _fzf_insert_file\n"
+        "~/d1 ~\n~/d2 ~/d1 ~\n~/d1 ~/d2 ~\n~/d2 ~\n~\ncomplete cargo _complete_cargo\ncomplete git _complete_git\ncomplete nix _complete_nix\nbindkey '^T' _fzf_insert_file\nbindkey '^[c' _fzf_cd_dir\nbindkey '^[s' _toggle_sudo\ncomplete -D _complete_cargo\ncomplete cargo _complete_cargo\ncomplete nix _complete_nix\nbindkey '^T' _fzf_insert_file\nbindkey '^[c' _fzf_cd_dir\n"
     );
 }
 

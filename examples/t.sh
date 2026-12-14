@@ -1,2 +1,0 @@
-echo hi
-{ echo inside; }

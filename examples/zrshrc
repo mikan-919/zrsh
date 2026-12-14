@@ -130,6 +130,38 @@ _complete_cargo() {
 }
 complete cargo _complete_cargo
 
+_complete_nix() {
+    local args=("$@")
+    case $# in
+        2)
+            reply=(build bundle copy daemon derivation develop doctor edit eval flake fmt hash log path-info print-dev-env profile realization registry repl run search shell store upgrade-nix why-depends)
+            ;;
+        3)
+            case "$2" in
+                flake)
+                    reply=(archive check clone info init lock metadata new prefetch show update)
+                    ;;
+                profile)
+                    reply=(diff-closures history install list remove rollback upgrade wipe-history)
+                    ;;
+                *)
+                    case "${args[${#args}]}" in
+                        -*) reply=(--accept-flake-config --builders --cores --debugger --extra-experimental-features --file --flake --help --impure --json --keep-going --max-jobs --no-link --no-write-lock-file --offline --option --override-input --print-build-logs --print-out-paths --quiet --rebuild --refresh --show-trace --system --update-input --verbose --version) ;;
+                        *) return 1 ;;
+                    esac
+                    ;;
+            esac
+            ;;
+        *)
+            case "${args[${#args}]}" in
+                -*) reply=(--accept-flake-config --cores --extra-experimental-features --help --impure --json --keep-going --max-jobs --no-link --no-write-lock-file --offline --option --override-input --print-build-logs --quiet --refresh --show-trace --system --update-input --verbose) ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+}
+complete nix _complete_nix
+
 # ------------------------------------------------------------------
 # 4. 行エディタ拡張ウィジェット (bindkey <key> <func>)
 #    BUFFER（編集中の行）, CURSOR（文字位置）, ACCEPT（1 で即時実行）
@@ -151,3 +183,18 @@ _fzf_insert_file() {
     [ -n "$picked" ] && BUFFER="${BUFFER}${picked}"
 }
 bindkey '^T' _fzf_insert_file
+
+# Alt-C: zrsh の再帰グロブ修飾子 + fzf でサブディレクトリを選んで即 cd 実行
+_fzf_cd_dir() {
+    command -v fzf >/dev/null 2>&1 || return 0
+    local dirs=(*(recursive & dir; nomatch: empty))
+    [ "${#dirs}" -gt 0 ] || return 0
+    local picked
+    picked=$(printf '%s\n' "${dirs[@]}" | fzf --height=40% --reverse </dev/tty) || return 0
+    if [ -n "$picked" ]; then
+        BUFFER="cd -- '$picked'"
+        CURSOR="${#BUFFER}"
+        ACCEPT=1
+    fi
+}
+bindkey 'Alt-c' _fzf_cd_dir
